@@ -573,13 +573,14 @@ def main():
     validate_vehicle_compatibility(args.source, native_data)
     out = args.root.resolve()/'mods/skate2/livingworld-v1'
     out.mkdir(parents=True, exist_ok=True)
-    (out/'LIVINGWORLD_COMPLETE_V1').unlink(missing_ok=True)
+    for old in ('LIVINGWORLD_COMPLETE_V1', 'LIVINGWORLD_COMPLETE_V2'):  # V2: v0.3.0 (reaction copy)
+        (out/old).unlink(missing_ok=True)
     recipes = prepare_assets(args.source, out)
     counts = prepare_records(recipes, out, args.source, bam_stream, native_data)
     counts.update(recipes=len(recipes), traffic_banks=prepare_traffic_audio(args.source, out, native_data),
                   pedestrian_models_enabled=True, original_pedestrian_speech=True, original_bank_registration=True)
     json_file(out/'summary.json', counts)
-    put(out/'LIVINGWORLD_COMPLETE_V1', b'NSV original actors; full original vehicles and traffic banks\n')
+    put(out/'LIVINGWORLD_COMPLETE_V2', b'NSV original actors; full original vehicles and traffic banks\n')
     print(json.dumps(counts, indent=2))
 
 

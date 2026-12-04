@@ -31,6 +31,7 @@
 /portable.txt
 /settings.toml
 skate3.toml
+!steamdeck/skate3.toml
 skate3_ultrawide_targets*.toml
 CMakeUserPresets.json
 

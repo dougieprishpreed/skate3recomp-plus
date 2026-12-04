@@ -26,11 +26,20 @@ enum class NsvInstallState {
   kUpdateRequired,  // installed, but some components are older than this build needs
 };
 
+// The Skate 2 files saved in the installation since v0.3.0 (tools/skate2_source_backup.py), under
+// mods/skate2: an update rebuilds from them instead of asking for the disc and DLC again.
+inline constexpr const char* kSkate2SavedFolder = "skate2-source-v1";
+inline constexpr const char* kSkate2SavedMarker = "skate2-source-v1/SKATE2_SOURCE_COMPLETE_V1";
+inline constexpr const char* kSkate2DlcSavedFolder = "skate2-dlc-source-v1";
+inline constexpr const char* kSkate2DlcSavedMarker = "skate2-dlc-source-v1/SKATE2_DLC_SOURCE_COMPLETE_V1";
+
 struct NsvStatus {
   NsvInstallState state = NsvInstallState::kMissing;
   std::vector<std::string> components;  // out of date, plus their dependents, in build order
   bool needs_skate2 = false;
   bool needs_skate2_dlc = false;
+  bool skate2_saved = false;      // the saved Skate 2 files are complete
+  bool skate2_dlc_saved = false;  // the saved Skate 2 DLC is complete
 };
 
 NsvStatus GetNewSanVanStatus(const std::filesystem::path& app_root,

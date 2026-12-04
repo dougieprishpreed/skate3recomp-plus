@@ -53,6 +53,7 @@ void QueueSyntheticInput(uint16_t,int){++queued;}
 void SetSyntheticAutoTap(uint16_t n,bool on){tapping=on?n:0;}
 }
 namespace skate3::world_loading {uint64_t RenderWorldIdentity(){return world;}}
+namespace skate3::benchmark {bool AutoBootRequested(){return false;}}
 union Reg {uint64_t u64;uint32_t u32;};
 struct PPCContext {Reg r3{},r4{},r5{};Reg r6{};uint32_t lr=0;};
 #define REX_FUNC(n) void n(PPCContext& ctx,uint8_t* base)

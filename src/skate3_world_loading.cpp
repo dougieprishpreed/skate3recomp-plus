@@ -87,12 +87,13 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_original_proxy, true, "Skate 3",
                     "Load prepared original Skate 2 distant proxies with guest visibility switching; restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_original_sky_water, true, "Skate 3",
                     "Load Skate 2's original skydome and bay/open ocean models in New San Van; restart required");
-REXCVAR_DEFINE_BOOL(skate3_skate2_ped_anims, false, "Skate 3",
+REXCVAR_DEFINE_BOOL(skate3_skate2_ped_anims, true, "Skate 3",
                     "Pedestrians use Skate 2's pedestrian animation bank (PedestrianSkeletonPres.abin: its "
                     "bench sitting clips, which Skate 3's bank dropped). The game loads one bank at boot for "
-                    "every map; restart required. Needs mods/skate2/ped-anims-v1 "
-                    "(tools/build_skate2_ped_anims.py)");
-REXCVAR_DEFINE_BOOL(skate3_skate2_guard_patrols, false, "Skate 3",
+                    "every map; restart required. Needs mods/skate2/ped-anims-v1 (prepared by the New San "
+                    "Van install since v0.3.0; tools/build_skate2_ped_anims.py); without it Skate 3's bank "
+                    "loads");
+REXCVAR_DEFINE_BOOL(skate3_skate2_guard_patrols, true, "Skate 3",
                     "New San Van's security guards patrol their no-skate zones as in Skate 2: the pedestrian AI "
                     "graph gains Skate 2's Patrol, zone boundary and return-to-zone states (only patrolling "
                     "guards enter them). Loaded at boot with Skate 2's pedestrian animation bank (needs "
@@ -161,11 +162,11 @@ REXCVAR_DEFINE_BOOL(skate3_nsv_autosave_hold, true, "Skate 3",
                     "in Skate 3's Downtown). False = autosave as usual (test only: return to a "
                     "Skate 3 map and let it autosave before quitting)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(skate3_skate2_goal_arrows, false, "Skate 3",
+REXCVAR_DEFINE_BOOL(skate3_skate2_goal_arrows, true, "Skate 3",
                     "New San Van: count the Skate 2 goals as unlocked for Skate 3's career prerequisite "
                     "check. Log 357: with this on every goal passed the goal-arrow query on arrival, yet "
                     "arrows still appeared only on 'spot found' (Skate 3's per-spot discovery, kept as "
-                    "the user wants). Off by default; found spots need New San Van saves to persist")
+                    "intended). On by default since v0.3.0; found spots need New San Van saves to persist")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_skate2_goals_challenge_map, true, "Skate 3",
                     "New San Van: the pause menu's Challenge Map lists the Skate 2 goals (Own the "
@@ -667,7 +668,7 @@ void InstallOriginalLivingWorld(rex::filesystem::VirtualFileSystem* vfs,
   const auto refuse = [&](const std::string& reason) {
     REXLOG_ERROR("skate2-lw: original traffic install refused: {}; folder={}", reason, folder.string());
   };
-  if (!std::filesystem::is_regular_file(folder / "LIVINGWORLD_COMPLETE_V1")) {
+  if (!std::filesystem::is_regular_file(folder / "LIVINGWORLD_COMPLETE_V2")) {
     refuse("missing completion marker"); return;
   }
   std::ifstream ids(folder / "texture_ids.txt");
@@ -8126,9 +8127,15 @@ void skate3::world_loading::NotePedRequestLookup(int which, bool found) {
   if (slot < 0) slot = found ? 1 : 0;
 }
 
+namespace skate3::draw_distance {
+void EvaluateCensusForBenchmark(PPCContext& ctx, uint8_t* base);  // skate3_draw_distance.cpp
+}
+// Sk8::LivingWorld::CensusMan::EvaluateCensus: the population for the census
+// diagnostics, then the game's call (around the benchmark camera while a
+// benchmark run takes the camera over).
 extern "C" REX_FUNC(sub_826B71F0) {
   lw_population.store(ctx.r3.u32, std::memory_order_relaxed);
-  __imp__sub_826B71F0(ctx, base);
+  skate3::draw_distance::EvaluateCensusForBenchmark(ctx, base);
 }
 extern "C" REX_FUNC(sub_8269B130) { TracePopulationEnable(ctx, base, __imp__sub_8269B130, "pedestrians"); }
 extern "C" REX_FUNC(sub_8269B148) { TracePopulationEnable(ctx, base, __imp__sub_8269B148, "pedestrian-census"); }

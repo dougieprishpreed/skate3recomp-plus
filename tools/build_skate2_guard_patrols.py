@@ -115,9 +115,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
     ap.add_argument('--source', type=Path, default=REPO.parent / 'Skate 2' / 'data')
+    # Skate 3's data folder (default <root>/game/data) and the installation holding the prepared
+    # mods/skate2/ped-anims-v1 (default --root): the installer passes both.
+    ap.add_argument('--native-data', type=Path)
+    ap.add_argument('--ped-anims-root', type=Path)
     args = ap.parse_args()
-    native = args.root / 'game' / 'data' / 'big' / 'miscload.big'
-    anims = args.root / 'mods' / 'skate2' / 'ped-anims-v1' / 'miscload.big'
+    native = (args.native_data or args.root / 'game' / 'data') / 'big' / 'miscload.big'
+    anims = (args.ped_anims_root or args.root) / 'mods' / 'skate2' / 'ped-anims-v1' / 'miscload.big'
     if not anims.is_file():
         raise SystemExit(f'{anims} missing: run tools/build_skate2_ped_anims.py first')
     s3 = G.read_archive(native, lambda n: n.startswith(PED))

@@ -1836,7 +1836,13 @@ def generated_boundary_xml(points, margin=60.0):
     return ('\r\n'.join(lines) + '\r\n').encode('ascii')
 
 
-def build_package(source, native, root=None, dlc_source=None):
+def build_package(source, native, root=None, dlc_source=None, inputs=None):
+    """inputs: where prepared data is read from (default: root, else the installation holding native):
+    content (the folder holding 0000000000000000: installed content packages), city (mods/skate2/
+    world-support-gvr-v1) and livingworld (mods/skate2/livingworld-v1). The installer's stage holds only
+    what it rebuilds, so it passes the installed copies of the rest."""
+    base = root or native.parent.parent
+    inputs = dict(dict(content=base, city=base, livingworld=base), **(inputs or {}))
     s2, s2_missions, s2_misc, s2_locators, s2_boot, s3db, s3_boot = gather(source, native)
     main = vault_pair(s3db, 'data/db/challengebanks/main', 'skate3:challengebanks/main')
     framework = vault_pair(s3db, 'data/db/challenge_local_data_framework', 'skate3:challenge_local_data_framework')
@@ -2013,7 +2019,7 @@ def build_package(source, native, root=None, dlc_source=None):
             if lost:
                 kept.remove(x)
                 out[x.source] = f'locator(s) {lost} in no hull or arena'
-    newest = newest_scene_files(native, root or native.parent.parent)
+    newest = newest_scene_files(native, inputs['content'])
     # Race and follow-the-leader intros (the FTL pro challenge intros) merge like the film intros.
     # Contest rounds' cutscenes (besttrick_<contest>_<n>) merge the same way, one entry per round.
     contest_scenes = contest.round_intros(contests)
@@ -2161,7 +2167,7 @@ def build_package(source, native, root=None, dlc_source=None):
     known = s3_collections(s3db)
     # The goal givers the New San Van package adds (build_nsv_dlc.GIVER_CHARACTERS, when this install has their
     # model): their goals keep Skate 2's spawn lists. Rebuild the NSV package with the same root.
-    known |= dlc.giver_character_keys(root or native.parent.parent)
+    known |= dlc.giver_character_keys(base, native, inputs['content'])
     # Each goal's challenge/start locator (and its spawn children) from the global arenas, for its fixed
     # camera (photo.fixed_camera; races, follow-the-leader and contests since round 372).
     arena_named = {}
@@ -2187,7 +2193,7 @@ def build_package(source, native, root=None, dlc_source=None):
     zone_patrols = []
     for z_name, z_blob, z_type, z_flags in zones_mod.s2_zones(s2):
         elems = zones_mod.spawn_elements(z_blob)
-        pos = zones_mod.waypoint_positions(root or native.parent.parent, [w for _, w, _, _ in elems])
+        pos = zones_mod.waypoint_positions(inputs['city'], [w for _, w, _, _ in elems])
         zone_patrols.append((z_name, z_blob, z_type, z_flags, list(pos.values())))
     for f in films:
         loc = arena_named.get(f.location)
@@ -2203,7 +2209,7 @@ def build_package(source, native, root=None, dlc_source=None):
     # New San Van's no-skate / high-alert paint (Skate 2 WorldPainter layer 6) at 1 m for src/: Skate 3's zone
     # guard code (sub_826B8038) asks for it at each zone guard's position (skate3_world_loading.cpp).
     no_skate_raster, raster_order, raster_in, raster_n = zones_mod.no_skate_raster(
-        root or native.parent.parent, [p for *_, pts in zone_patrols for p in pts])
+        inputs['city'], [p for *_, pts in zone_patrols for p in pts])
     fm_bank, fm_fw, fm_locals = film.build_film_records(main, framework, film_local, films, ai_characters, known)
     afm_local = vault_pair(s3db, f'data/db/challenge_local_data/{anyw.TEMPLATE}', f'skate3:{anyw.TEMPLATE}')
     af_bank, af_fw, af_locals = anyw.build_anywhere_film_records(main, framework, afm_local, afilms)
@@ -2266,7 +2272,7 @@ def build_package(source, native, root=None, dlc_source=None):
         for k, n, _, m in locs:
             if k == 'G' and (n.startswith('F_') or n.startswith('Z_')):
                 markers.setdefault(n, (a_name, m))
-    zone_locations = zones.zone_markers(s2, root or native.parent.parent, {n: m for n, (_, m) in markers.items()})
+    zone_locations = zones.zone_markers(s2, inputs['city'], {n: m for n, (_, m) in markers.items()})
     for marker in sorted(set(zone_locations.values()) | {x.marker for x in homs}):
         a_name = markers[marker][0]
         if a_name not in used_arenas:
@@ -2276,8 +2282,8 @@ def build_package(source, native, root=None, dlc_source=None):
             used_arenas.add(a_name)
     zone_bank, zone_fw, zone_locals, zone_rows = zones.build_zone_records(main, framework, s2, zone_locations)
     # Zone guards and the goal givers both ship in the NSV records package (build_nsv_dlc).
-    lw_records = zones.prepared_guards(root or native.parent.parent) | \
-        dlc.giver_character_keys(root or native.parent.parent)
+    lw_records = zones.prepared_guards(inputs['livingworld']) | \
+        dlc.giver_character_keys(base, native, inputs['content'])
     bank += zone_bank
     fw += zone_fw
     locals_.update(zone_locals)
@@ -3050,6 +3056,12 @@ def main():
     ap.add_argument('--native-data', type=Path, help='Skate 3 data directory (default: <root>/game/data)')
     ap.add_argument('--dlc-source', type=Path, help='folder holding the Skate 2 DLC packages (searched '
                     'recursively): adds the DLC map Own the Spots')
+    # Prepared inputs read from elsewhere than --root (the installer's stage holds only what it rebuilds):
+    # the folder holding the installed content packages (0000000000000000), and the installations holding
+    # mods/skate2/world-support-gvr-v1 and mods/skate2/livingworld-v1.
+    ap.add_argument('--content-root', type=Path)
+    ap.add_argument('--city-root', type=Path)
+    ap.add_argument('--livingworld-root', type=Path)
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--dry-run', action='store_true', help='build and validate without installing')
     args = ap.parse_args()
@@ -3059,7 +3071,9 @@ def main():
     native = args.native_data or args.root / 'game' / 'data'
     if not (args.source / 'db/db.big').is_file() or not (native / 'big/db.big').is_file():
         ap.error('original Skate 2 data and Skate 3 game data are required')
-    files, manifest, context = build_package(args.source, native, args.root, args.dlc_source)
+    inputs = {k: v for k, v in (('content', args.content_root), ('city', args.city_root),
+                                 ('livingworld', args.livingworld_root)) if v is not None}
+    files, manifest, context = build_package(args.source, native, args.root, args.dlc_source, inputs)
     findings = validate(files, manifest, context)
     clash = collision_report(native, files)
     for kind in ('volumes', 'guids', 'cells'):

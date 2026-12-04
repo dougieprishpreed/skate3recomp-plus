@@ -106,16 +106,40 @@ class ComponentTableTest(unittest.TestCase):
                     'audio-v1/AUDIO_COMPLETE_V2', 'livingworld-v1/LIVINGWORLD_COMPLETE_V1',
                     'nsv_spawns.txt',
                     'CONTENT/00000002/4E53564D4F442D4E455753414E56414E2D534B3245/newsanvan_00000000.big'}
-        # Since then the navigation bake changed (V5: interaction waypoints reachable) and round 393 added
-        # the Training Facility stream (a new component: existing installs prepare only it).
+        # Since then the navigation build changed (V5: interaction waypoints reachable) and round 393 added
+        # the Training Facility stream (a new component: existing installs prepare only it). v0.3.0 rebuilt
+        # the living world (V2) and added ped animations, guard patrols, area looks and the goals package.
         current = {m.replace('NAVIGATION_COMPLETE_V4', 'NAVIGATION_COMPLETE_V5') for m in previous}
-        current.add('training-facility-v1/TRAINING_FACILITY_COMPLETE_V1')
+        current.remove('livingworld-v1/LIVINGWORLD_COMPLETE_V1')
+        current |= {'training-facility-v1/TRAINING_FACILITY_COMPLETE_V1', 'livingworld-v1/LIVINGWORLD_COMPLETE_V2',
+                    'ped-anims-v1/PED_ANIMS_COMPLETE_V1', 'guard-patrols-v1/GUARD_PATROLS_COMPLETE_V1',
+                    'area-looks-v1/AREA_LOOKS_COMPLETE_V1', 'goals-v1/GOALS_COMPLETE_V1',
+                    f'CONTENT/00000002/{nsv_components.GOALS_PACKAGE}/nsvgoals_00000000.big'}
         self.assertEqual({m for c in nsv_components.COMPONENTS for m in c.markers}, current)
+
+    def test_v02e_install_updates_the_v030_components(self):
+        # v0.2e's markers (the v0.2a set with the old navigation and living world): the v0.3.0 update
+        # rebuilds the city and DLC maps (navigation V5), adds the Training Facility and the new parts, and
+        # leaves the sky, skyline, audio and jumbotron as installed.
+        v02e = {'world-support-gvr-v1/BAM_COMPLETE_V2', 'world-support-gvr-v1/NAVIGATION_COMPLETE_V4',
+                'proxy-v1/manifest.json', 'sky-water-v1/SKY_WATER_COMPLETE_V1', 'jumbotron/attract.s2jv',
+                'dlc-maps-v1/DLC_MAPS_COMPLETE_V1',
+                *(f'dlc-maps-v1/{s}/NAVIGATION_COMPLETE_V4' for s in nsv_components.DLC_STREAMS),
+                *(f'dlc-maps-v1/{s}/LIVINGWORLD_COMPLETE_V9' for s in nsv_components.DLC_STREAMS),
+                'audio-v1/AUDIO_COMPLETE_V2', 'livingworld-v1/LIVINGWORLD_COMPLETE_V1', 'nsv_spawns.txt',
+                'CONTENT/00000002/4E53564D4F442D4E455753414E56414E2D534B3245/newsanvan_00000000.big'}
+        stale = [c.id for c in nsv_components.COMPONENTS if any(m not in v02e for m in c.markers)]
+        self.assertEqual(nsv_components.closure(stale),
+                         ['city', 'dlc_maps', 'training_facility', 'livingworld', 'menu', 'ped_anims',
+                          'guard_patrols', 'area_looks', 'goals'])
+        self.assertEqual(nsv_components.needs(nsv_components.closure(stale)), dict(skate2=True, skate2_dlc=True))
 
     def test_closure_and_needs(self):
         self.assertEqual(nsv_components.parse('dlc_maps'), ['dlc_maps'])
         self.assertEqual(nsv_components.parse('audio'), ['audio', 'menu'])
-        self.assertEqual(nsv_components.parse('sky'), ['sky', 'city', 'dlc_maps', 'livingworld', 'menu'])
+        self.assertEqual(nsv_components.parse('sky'),
+                         ['sky', 'city', 'dlc_maps', 'livingworld', 'menu', 'area_looks', 'goals'])
+        self.assertEqual(nsv_components.parse('ped_anims'), ['ped_anims', 'guard_patrols'])
         self.assertEqual(nsv_components.parse('all'), list(nsv_components.ORDER))
         self.assertEqual(nsv_components.needs(['menu']), dict(skate2=False, skate2_dlc=False))
         self.assertEqual(nsv_components.needs(['dlc_maps']), dict(skate2=True, skate2_dlc=True))
@@ -185,11 +209,21 @@ class SelectivePublishTest(unittest.TestCase):
             stage, root = Path(tmp) / 's', Path(tmp) / 'r'
             for branch in ('00000002', 'Headers/00000002'):
                 (stage / install.CONTENT / branch / 'X').mkdir(parents=True)
+            (stage / 'mods/skate2' / install.saved.FOLDER).mkdir(parents=True)
             pairs = install.publish_pairs(stage, root, root, None)
-            expected = [(stage / 'mods/skate2' / n, root / 'mods/skate2' / n)
-                        for n in (*install.FOLDERS, 'nsv_spawns.txt', 'install-manifest.json')]
+            # Every component's own folders and files (the Training Facility, ped animations, guard
+            # patrols, area looks and goals included), every staged content package, the saved Skate 2
+            # copy when this run made it, and the install manifest last.
+            outputs = [o for c in nsv_components.COMPONENTS for o in c.outputs if not o.startswith('CONTENT/')]
+            self.assertEqual(sorted(outputs), sorted((*install.FOLDERS, *install.FILES)))
+            self.assertIn('training-facility-v1', outputs)
+            self.assertIn('goals-v1', outputs)
+            self.assertIn('extra_skaters.txt', outputs)
+            expected = [(stage / 'mods/skate2' / n, root / 'mods/skate2' / n) for n in outputs]
             expected += [(stage / install.CONTENT / b / 'X', root / install.CONTENT / b / 'X')
                          for b in ('00000002', 'Headers/00000002')]
+            expected += [(stage / 'mods/skate2' / install.saved.FOLDER, root / 'mods/skate2' / install.saved.FOLDER),
+                         (stage / 'mods/skate2' / 'install-manifest.json', root / 'mods/skate2' / 'install-manifest.json')]
             self.assertEqual(pairs, expected)
 
 
@@ -232,7 +266,7 @@ int main(int,char** argv){
         self.assertEqual(lines['empty'], 'missing [] s2=0 dlc=0')
         self.assertEqual(lines['complete'], 'complete [] s2=0 dlc=0')
         self.assertEqual(lines['v02'], 'update [dlc_maps] s2=1 dlc=1')
-        self.assertEqual(lines['sky'], 'update [sky,city,dlc_maps,livingworld,menu] s2=1 dlc=1')
+        self.assertEqual(lines['sky'], 'update [sky,city,dlc_maps,livingworld,menu,area_looks,goals] s2=1 dlc=1')
         self.assertEqual(lines['journal'], 'missing [] s2=0 dlc=0')
 
 
@@ -247,7 +281,11 @@ int main(int, char**){
   std::printf("%d", ParseTag("v0.2a", v)); std::printf(" %d.%d.%d", v[0],v[1],v[2]);
   std::printf(" %d", ParseTag("v0.2", v)); std::printf(" %d.%d.%d", v[0],v[1],v[2]);
   std::printf(" %d", ParseTag("V1.10c", v)); std::printf(" %d.%d.%d", v[0],v[1],v[2]);
-  std::printf(" %d%d%d%d", ParseTag("v0.2-dev", v), ParseTag("0.2.1", v), ParseTag("latest", v), ParseTag("v.2", v));
+  std::printf(" %d%d%d%d%d%d", ParseTag("v0.2-dev", v), ParseTag("v0.2.1a", v), ParseTag("latest", v),
+              ParseTag("v.2", v), ParseTag("v0.3.", v), ParseTag("v0.3.1.2", v));
+  std::printf(" %d", ParseTag("v0.3.12", v)); std::printf(" %d.%d.%d", v[0],v[1],v[2]);
+  ParseTag("v0.3", v); std::printf(" %s", Display(v).c_str());
+  ParseNumeric("0.3.0", b); std::printf(" same=%d", Newer(v, b));
   ParseNumeric("0.2.1", b); ParseTag("v0.2a", v); std::printf(" newer=%d", Newer(v, b));
   ParseTag("v0.2b", v); std::printf(" %d %s %s", Newer(v, b), Display(v).c_str(), Display(Version{0,2,0}).c_str());
   std::printf(" %d", ParseNumeric("0.2a-dev", b));
@@ -265,7 +303,7 @@ int main(int, char**){
 }
 '''
         out = compile_run(self, source).strip()
-        self.assertEqual(out, '1 0.2.1 1 0.2.0 1 1.10.3 0000 newer=0 1 v0.2b v0.2 0 '
+        self.assertEqual(out, '1 0.2.1 1 0.2.0 1 1.10.3 000000 1 0.3.12 v0.3.0 same=0 newer=0 1 v0.2b v0.2 0 '
                               'w=110 l=10 m=10 '
                               '[242088af958070ff81dc0e79f01b2f8644e2596bf525178dfcb4289685aef515] []')
 

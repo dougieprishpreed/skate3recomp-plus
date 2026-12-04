@@ -52,7 +52,7 @@ class PortableInputs(unittest.TestCase):
             base = Path(tmp).resolve()
             root, content, stage = base / 'city-é', base / 'content-other', base / 'stage'
             for owner in (root, stage):
-                for name in (*install.FOLDERS, 'nsv_spawns.txt', 'install-manifest.json'):
+                for name in (*install.FOLDERS, *install.FILES, 'install-manifest.json'):
                     p = owner / 'mods/skate2' / name
                     if '.' not in name:
                         p = p / 'asset'

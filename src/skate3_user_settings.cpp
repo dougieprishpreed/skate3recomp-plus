@@ -15,7 +15,7 @@
 REXCVAR_DEFINE_INT32(skate3_settings_revision, 0, "Skate 3",
                      "One-time settings corrections already applied to this settings.toml "
                      "(managed by the game; 1 = v0.2a present-mode reset, 2 = v0.2b menu "
-                     "skater portraits off)")
+                     "skater portraits off, 3 = v0.3.0 New San Van features on)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace skate3 {
@@ -101,7 +101,7 @@ void EnsureDiagnosticSettings(const std::filesystem::path& path) {
 }
 
 void ApplySettingsRevisions(const std::filesystem::path& path) {
-  constexpr int32_t kCurrentRevision = 2;
+  constexpr int32_t kCurrentRevision = 3;
   const int32_t revision = REXCVAR_GET(skate3_settings_revision);
   if (revision >= kCurrentRevision) {
     return;
@@ -128,7 +128,19 @@ void ApplySettingsRevisions(const std::filesystem::path& path) {
   // skate3_native_render_scene_menu_rtt_passes): Edit Skater froze, then
   // closed, for a skater whose portrait had to be generated. Earlier
   // releases saved the setting on; a choice made afterwards is kept.
-  set("skate3_native_render_scene_menu_rtt_passes", "false");
+  if (revision < 2) {
+    set("skate3_native_render_scene_menu_rtt_passes", "false");
+  }
+  // 3 (v0.3.0): New San Van features that were off while in testing, saved
+  // off by earlier releases: Skate 2's pedestrian animations and guard
+  // patrols (the v0.3.0 city update prepares both), goal arrows, and photo
+  // goal covers drawn from the native shot.
+  if (revision < 3) {
+    set("skate3_skate2_ped_anims", "true");
+    set("skate3_skate2_guard_patrols", "true");
+    set("skate3_skate2_goal_arrows", "true");
+    set("skate3_native_render_scene_photo_nsv_native_shot", "true");
+  }
   REXCVAR_SET(skate3_settings_revision, kCurrentRevision);
   names.push_back("skate3_settings_revision");
   rex::cvar::SaveConfigValues(path, names);

@@ -24,48 +24,6 @@ index 0000000..2daea18
 +bool SaveOutputTap(const std::string& path_utf8);
 +
 +}  // namespace rex::audio
-diff --git a/include/rex/audio/sdl/sdl_audio_driver.h b/include/rex/audio/sdl/sdl_audio_driver.h
-index 67064f8..009f0ee 100644
---- a/include/rex/audio/sdl/sdl_audio_driver.h
-+++ b/include/rex/audio/sdl/sdl_audio_driver.h
-@@ -11,11 +11,13 @@
- 
- #pragma once
- 
-+#include <atomic>
- #include <condition_variable>
- #include <cstdint>
- #include <mutex>
- #include <queue>
- #include <stack>
-+#include <thread>
- 
- #include <rex/audio/audio_driver.h>
- #include <rex/thread.h>
-@@ -46,6 +48,23 @@ class SDLAudioDriver : public AudioDriver {
-   // number of credits actually released to the guest.
-   uint64_t ReleasePacedCredits(uint32_t new_credits);
- 
-+  // Steady credit release (cvar audio_steady_credit_release). Frames the
-+  // device consumed are owed back to the guest as credits; instead of handing
-+  // them over in one burst per device callback, a pacer thread releases one
-+  // per guest frame period (256 samples = 5.33 ms), the cadence of the real
-+  // hardware's audio interrupt.
-+  void SteadyPacerThreadMain();
-+  void StartSteadyPacer();
-+  void StopSteadyPacer();
-+  uint64_t TakeSteadyCredits(uint64_t max_credits);
-+
-+  std::atomic<uint64_t> steady_pending_{0};
-+  std::atomic<uint32_t> stats_steady_emergency_{0};
-+  std::thread steady_thread_;
-+  std::mutex steady_mutex_;
-+  std::condition_variable steady_cv_;
-+  bool steady_running_ = false;
-+
-   rex::thread::Semaphore* semaphore_ = nullptr;
- 
-   SDL_AudioStream* sdl_stream_ = nullptr;
 diff --git a/include/rex/chrono/guest_tick_trace.h b/include/rex/chrono/guest_tick_trace.h
 new file mode 100644
 index 0000000..eaeb11a
@@ -242,21 +200,10 @@ index 47425f3..8ca8848 100644
  REXCVAR_DECLARE(bool, readback_memexport_fast);
  REXCVAR_DECLARE(bool, occlusion_query_enable);
 diff --git a/include/rex/graphics/native_rhi.h b/include/rex/graphics/native_rhi.h
-index d2bdcd4..4d1b9ae 100644
+index 819f0a0..89b4e3f 100644
 --- a/include/rex/graphics/native_rhi.h
 +++ b/include/rex/graphics/native_rhi.h
-@@ -140,6 +140,10 @@ enum class CompareFunc : uint32_t {
-   kAlways = 0,
-   kLess,
-   kLessEqual,
-+  // Reversed-Z depth (near = 1). Appended: existing values are unchanged.
-+  kGreater,
-+  kGreaterEqual,
-+  kEqual,
- };
- 
- enum class CullMode : uint32_t {
-@@ -197,6 +201,9 @@ enum class Visibility : uint32_t {
+@@ -200,6 +200,9 @@ enum class Visibility : uint32_t {
  class Buffer {
   public:
    virtual uint64_t size() const = 0;
@@ -266,7 +213,7 @@ index d2bdcd4..4d1b9ae 100644
  
   protected:
    virtual ~Buffer() = default;
-@@ -250,6 +257,11 @@ struct BufferDesc {
+@@ -253,6 +256,11 @@ struct BufferDesc {
    uint64_t size = 0;
    HeapKind heap = HeapKind::kDefault;
    BufferBindClass bind_class = BufferBindClass::kFull;
@@ -278,7 +225,7 @@ index d2bdcd4..4d1b9ae 100644
  };
  
  struct TextureDesc {
-@@ -378,6 +390,9 @@ struct GraphicsPipelineDesc {
+@@ -381,6 +389,9 @@ struct GraphicsPipelineDesc {
    DepthStateDesc depth;
    CullMode cull = CullMode::kNone;
    bool depth_clip = true;
@@ -288,7 +235,7 @@ index d2bdcd4..4d1b9ae 100644
    Format rtv_format = Format::kUnknown;  // kUnknown = no color target
    Format dsv_format = Format::kUnknown;  // kUnknown = no depth target
    uint32_t sample_count = 1;
-@@ -426,8 +441,18 @@ enum class ProfileStage : uint8_t {
+@@ -429,8 +440,18 @@ enum class ProfileStage : uint8_t {
  // root-constant and binding state.
  // ---------------------------------------------------------------------------
  
@@ -307,7 +254,7 @@ index d2bdcd4..4d1b9ae 100644
    virtual void SetBindingLayout(BindingLayout* layout) = 0;
    virtual void SetPipeline(Pipeline* pipeline) = 0;
  
-@@ -546,6 +571,25 @@ class Device {
+@@ -549,6 +570,25 @@ class Device {
    virtual uint64_t CurrentSubmission() const = 0;
    virtual uint64_t CompletedSubmission() const = 0;
  
@@ -564,164 +511,6 @@ index 849f271..a7c2884 100644
  
    bool depth_unorm24_vulkan_format_supported_ = false;
    bool depth_float24_round_ = false;
-diff --git a/include/rex/input/input.h b/include/rex/input/input.h
-index 450eb34..66208ed 100644
---- a/include/rex/input/input.h
-+++ b/include/rex/input/input.h
-@@ -10,6 +10,9 @@
-  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
-  */
- 
-+#include <atomic>
-+#include <cstdint>
-+
- #include <rex/assert.h>
- #include <rex/types.h>
- 
-@@ -100,4 +103,57 @@ struct X_INPUT_KEYSTROKE {
- };
- static_assert_size(X_INPUT_KEYSTROKE, 8);
- 
-+// Only player 1 (user index 0) has a signed-in profile, so the device the
-+// player uses must be player 1 whatever slot the host gives it. Windows
-+// numbers XInput pads in connection order: a second pad, a virtual pad (Steam
-+// Input, DS4Windows) or a reconnect can leave the player's pad in slot 2-4,
-+// the game then asks whether that player is signed in and its sign-in prompt
-+// loops. The first slot that presses a button becomes player 1 by swapping
-+// with slot 1 for the session; player 1's device gone for kReleaseMs releases
-+// the choice so the next device used takes over.
-+class PlayerOneMap {
-+ public:
-+  static constexpr uint32_t kSlots = 4;
-+  static constexpr uint64_t kReleaseMs = 2000;
-+
-+  // Host slot for a game player, and game player for a host slot (a swap).
-+  uint32_t Map(uint32_t index) const {
-+    const int slot = slot_.load(std::memory_order_acquire);
-+    if (index >= kSlots || slot <= 0) return index;
-+    if (index == 0) return uint32_t(slot);
-+    return index == uint32_t(slot) ? 0 : index;
-+  }
-+  // The first host slot with a button down becomes player 1. True when this
-+  // call made the choice.
-+  bool ObserveButtons(uint32_t host, uint16_t buttons) {
-+    if (!buttons || host >= kSlots || slot_.load(std::memory_order_acquire) >= 0) return false;
-+    int expected = -1;
-+    return slot_.compare_exchange_strong(expected, int(host), std::memory_order_acq_rel);
-+  }
-+  // Whether player 1's device answered this poll. True when this call
-+  // released the choice after kReleaseMs without it.
-+  bool ObservePlayerOneConnected(bool connected, uint64_t now_ms) {
-+    if (slot_.load(std::memory_order_acquire) < 0) return false;
-+    if (connected) {
-+      lost_since_ms_.store(0, std::memory_order_relaxed);
-+      return false;
-+    }
-+    const uint64_t since = lost_since_ms_.load(std::memory_order_relaxed);
-+    if (!since) {
-+      lost_since_ms_.store(now_ms ? now_ms : 1, std::memory_order_relaxed);
-+      return false;
-+    }
-+    if (now_ms - since < kReleaseMs) return false;
-+    lost_since_ms_.store(0, std::memory_order_relaxed);
-+    slot_.store(-1, std::memory_order_release);
-+    return true;
-+  }
-+  // Host slot of player 1's device, or -1 before any device was used.
-+  int player_one_slot() const { return slot_.load(std::memory_order_acquire); }
-+
-+ private:
-+  std::atomic<int> slot_{-1};
-+  std::atomic<uint64_t> lost_since_ms_{0};
-+};
-+
- }  // namespace rex::input
-diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 3b060a9..0c6a4d5 100644
---- a/include/rex/input/input_system.h
-+++ b/include/rex/input/input_system.h
-@@ -50,9 +50,16 @@ class InputSystem : public system::IInputSystem {
-   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
- 
-  private:
-+  // One host slot's state merged across drivers. any_connected counts every
-+  // driver, device_connected only real devices (not the NOP fallback pad).
-+  bool MergeHostState(uint32_t host, X_INPUT_STATE* merged, bool* any_connected,
-+                      bool* device_connected);
-+
-   rex::ui::Window* window_ = nullptr;
- 
-   std::vector<std::unique_ptr<InputDriver>> drivers_;
-+  // Game player numbers -> host slots (see PlayerOneMap).
-+  PlayerOneMap player_one_;
-   std::function<bool()> active_callback_ = nullptr;
-   std::function<void()> menu_chord_callback_ = nullptr;
-   bool menu_chord_down_ = false;
-diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index 5e4571d..acf486f 100644
---- a/include/rex/input/sdl/sdl_input_driver.h
-+++ b/include/rex/input/sdl/sdl_input_driver.h
-@@ -82,6 +82,16 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
-   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
-   void OnControllerDeviceButtonChangedLocked(const SDL_Event& event);
- 
-+  // Adopt every gamepad SDL already knows about, so controllers present before
-+  // the gamepad subsystem came up are registered even if SDL never emitted
-+  // SDL_EVENT_GAMEPAD_ADDED for them.
-+  void AdoptPresentControllers();
-+  // Throttled AdoptPresentControllers for the periodic update path.
-+  void MaybeAdoptPresentControllers();
-+  // Log how many gamepads and joysticks SDL can actually see, so a silent
-+  // "no controller" report has a diagnostic in the log.
-+  void LogDeviceInventory() const;
-+
-   inline uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const;
-   std::optional<size_t> GetControllerIndexFromInstanceID(SDL_JoystickID instance_id);
-   ControllerState* GetControllerState(uint32_t user_index);
-@@ -99,6 +109,8 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
-   std::mutex event_queue_mutex_;
-   std::vector<SDL_Event> pending_events_;
-   std::array<KeystrokeState, HID_SDL_USER_COUNT> keystroke_states_;
-+  // Host uptime (ms) of the last periodic controller re-adoption sweep.
-+  uint64_t last_adopt_ms_ = 0;
- };
- 
- }  // namespace rex::input::sdl
-diff --git a/include/rex/kernel/guest_presence.h b/include/rex/kernel/guest_presence.h
-index ebe104c..5925c5c 100644
---- a/include/rex/kernel/guest_presence.h
-+++ b/include/rex/kernel/guest_presence.h
-@@ -13,7 +13,9 @@ namespace rex::kernel::guest_presence {
- void NotifyContext(uint32_t user_index, uint32_t context_id, uint32_t value);
- 
- // Live value of the Skate 3 presence context 0x8001 (1 = in gameplay,
--// 0 = frontend / pause menu / loading).
-+// 0 = frontend / pause menu / loading, 7 = boot, set once by the title at
-+// startup). 0xFFFFFFFF until the title sets it, which compares like the boot
-+// value (neither 0 nor 1).
- uint32_t GameplayContextValue();
- 
- }  // namespace rex::kernel::guest_presence
-diff --git a/include/rex/memory/utils.h b/include/rex/memory/utils.h
-index 1c9fc65..87c1a1c 100644
---- a/include/rex/memory/utils.h
-+++ b/include/rex/memory/utils.h
-@@ -101,6 +101,15 @@ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocati
- bool Protect(void* base_address, size_t length, PageAccess access,
-              PageAccess* out_old_access = nullptr);
- 
-+// Linux: keep an in-process record of the host page protection of
-+// [base, base + length), seeded once from /proc/self/maps and updated by every
-+// Protect/AllocFixed/DeallocFixed/MapFileView/UnmapFileView call in that range,
-+// so QueryProtect answers from memory instead of re-parsing /proc/self/maps.
-+// Intended for the guest mapping (the MMIO/watch fault path queries it on
-+// every guest-memory fault). A new registration replaces the previous one.
-+// No-op on other platforms.
-+void RegisterProtectionShadow(void* base, size_t length);
-+
- // Queries a region of pages to get the access rights. This will modify the
- // length parameter to the length of pages with the same consecutive access
- // rights. The length will start from the first byte of the first page of
 diff --git a/include/rex/ui/d3d12/d3d12_presenter.h b/include/rex/ui/d3d12/d3d12_presenter.h
 index 529c421..63f5367 100644
 --- a/include/rex/ui/d3d12/d3d12_presenter.h
@@ -833,7 +622,7 @@ index e4d1c0c..412ab1a 100644
    bool rumble_ = true;
    float mnk_sensitivity_ = 1.0f;
 diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
-index cc6e25b..c34483b 100644
+index 9d63b01..c34483b 100644
 --- a/include/rex/ui/presenter.h
 +++ b/include/rex/ui/presenter.h
 @@ -370,6 +370,29 @@ class Presenter {
@@ -879,18 +668,10 @@ index cc6e25b..c34483b 100644
    enum class PaintResult {
      kPresented,
      kPresentedSuboptimal,
-@@ -1004,6 +1033,28 @@ class Presenter {
-   // connection as the next successful reconnection should be followed by a
-   // repaint request anyway.
-   std::atomic<bool> ui_thread_paint_requested_{false};
-+  // Steady clock milliseconds (never 0 once set) when the pending window paint
-+  // request was issued, for re-issuing requests that the window system has
-+  // dropped (otherwise ui_thread_paint_requested_ would stay set forever and
-+  // swallow every later request, freezing the picture).
-+  std::atomic<uint64_t> ui_thread_paint_request_time_ms_{0};
-+  // Re-issues during the current stall, for logging.
-+  std::atomic<uint32_t> ui_thread_paint_request_reissues_{0};
-+
+@@ -1012,6 +1041,21 @@ class Presenter {
+   // Re-issues during the current stall, for logging.
+   std::atomic<uint32_t> ui_thread_paint_request_reissues_{0};
+ 
 +  // Paint backlog (presenter_paint_backlog_skip_ms): steady clock milliseconds
 +  // (never 0 once set) when a paint last took a guest output image from the
 +  // mailbox (ConsumeGuestOutput with the paint configuration). With the GPU
@@ -905,9 +686,10 @@ index cc6e25b..c34483b 100644
 +  uint32_t guest_output_backlog_log_refreshes_ = 0;
 +  uint64_t guest_output_backlog_log_max_wait_ms_ = 0;
 +  uint64_t guest_output_backlog_log_start_ms_ = 0;
- 
++
    std::mutex guest_output_paint_config_mutex_;
    // UI thread: writable, guest output thread: read-only.
+   GuestOutputPaintConfig guest_output_paint_config_;
 diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
 index 4194c8c..ff89b83 100644
 --- a/include/rex/ui/vulkan/presenter.h
@@ -952,48 +734,11 @@ index 4194c8c..ff89b83 100644
    // Accessible only by painting and by surface connection lifetime management
    // (ConnectOrReconnectPaintingToSurfaceFromUIThread,
    // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
-diff --git a/include/rex/ui/window_gtk.h b/include/rex/ui/window_gtk.h
-index 2d9d4ba..438cf82 100644
---- a/include/rex/ui/window_gtk.h
-+++ b/include/rex/ui/window_gtk.h
-@@ -11,6 +11,7 @@
- 
- #pragma once
- 
-+#include <atomic>
- #include <memory>
- #include <string>
- 
-@@ -77,6 +78,24 @@ class GTKWindow : public Window {
-                                                gpointer user_data);
-   static gboolean DrawHandler(GtkWidget* widget, cairo_t* cr, gpointer data);
- 
-+  // Paint requests arrive from any thread: the presenter asks for a paint from
-+  // the guest output thread for every guest frame whenever presentation goes
-+  // through the UI thread (always the case with a FIFO swapchain). GTK is not
-+  // thread-safe, and a gtk_widget_queue_draw-driven "draw" depends on the GDK
-+  // frame clock, which can stay frozen when the compositor doesn't acknowledge
-+  // a frame. Either way a request could be lost, and the presenter then never
-+  // asks again, freezing the picture while the game keeps running. So
-+  // requests are marshalled to the main loop with g_idle_add (thread-safe) and
-+  // painted directly, without the frame clock.
-+  struct PaintRequestState {
-+    std::atomic<bool> pending{false};
-+    // UI thread only. Null once the window has been destroyed.
-+    GTKWindow* window = nullptr;
-+  };
-+  static gboolean PaintRequestIdleCallback(gpointer user_data);
-+  static void PaintRequestIdleDestroy(gpointer user_data);
-+  std::shared_ptr<PaintRequestState> paint_request_state_;
-+
-   // Non-owning (initially floating) references to the widgets.
-   GtkWidget* window_ = nullptr;
-   GtkWidget* box_ = nullptr;
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 0e7cfce..703e9b1 100644
+index 7be6273..703e9b1 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -13,20 +13,129 @@
+@@ -13,16 +13,22 @@
  #include <array>
  #include <chrono>
  #include <cstring>
@@ -1014,13 +759,9 @@ index 0e7cfce..703e9b1 100644
  #include <rex/perf/counter.h>
 +#include <rex/platform/fpscr.h>
  #include <SDL3/SDL.h>
-+#include <rex/platform.h>
-+
-+#include <algorithm>
-+#include <chrono>
-+#if REX_PLATFORM_LINUX
-+#include <pthread.h>
-+#endif
+ #include <rex/platform.h>
+ 
+@@ -34,6 +40,102 @@
  
  REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
  
@@ -1123,41 +864,7 @@ index 0e7cfce..703e9b1 100644
  REXCVAR_DEFINE_BOOL(audio_realtime_credit_pacing, true, "Audio",
                      "Limit the rate at which consumed audio frames release guest submission "
                      "credits to slightly above real time. Prevents a misbehaving audio device "
-@@ -42,6 +151,16 @@ REXCVAR_DEFINE_BOOL(audio_stats, false, "Audio",
-                     "crackling audio reports.")
-     .lifecycle(rex::cvar::Lifecycle::kHotReload);
- 
-+REXCVAR_DEFINE_BOOL(audio_steady_credit_release, true, "Audio",
-+                    "Hand frames back to the guest's audio engine at a steady one-per-5.33ms "
-+                    "cadence, like the console's audio hardware, instead of in one burst per "
-+                    "device callback. With a large device buffer (PipeWire quantum 1024+, "
-+                    "Bluetooth, HDMI) the burst made the game mix several frames back to back, "
-+                    "and its streamed music could not refill in time: the music skipped and "
-+                    "drifted off-tempo whenever sound effects played. Falls back to a burst "
-+                    "only when the device asks for more than is queued.")
-+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-+
- REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
-                      "Requested audio device buffer size in sample frames (0 = backend default). "
-                      "Larger values (e.g. 1024 or 2048) add latency but tolerate scheduling "
-@@ -64,6 +183,7 @@ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* s
-     : AudioDriver(memory), semaphore_(semaphore) {}
- 
- SDLAudioDriver::~SDLAudioDriver() {
-+  StopSteadyPacer();
-   assert_true(frames_queued_.empty());
-   assert_true(frames_unused_.empty());
- }
-@@ -132,6 +252,8 @@ bool SDLAudioDriver::Initialize() {
-     }
-   }
- 
-+  StartSteadyPacer();
-+
-   if (!SDL_ResumeAudioDevice(sdl_device)) {
-     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
-     return false;
-@@ -167,6 +289,7 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+@@ -187,6 +289,7 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
    }
  
    std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
@@ -1165,167 +872,6 @@ index 0e7cfce..703e9b1 100644
  
    static uint32_t sdl_submit_count = 0;
    if (sdl_submit_count < 10) {
-@@ -185,6 +308,7 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
- }
- 
- void SDLAudioDriver::Shutdown() {
-+  StopSteadyPacer();
-   if (sdl_stream_) {
-     SDL_DestroyAudioStream(sdl_stream_);
-     sdl_stream_ = nullptr;
-@@ -251,13 +375,30 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
-   int64_t wait_budget_ns =
-       std::min<int64_t>(15000000, request_chunks * int64_t(channel_samples_) * 1000000000ll /
-                                       int64_t(frame_frequency_) / 2);
-+  const bool steady = REXCVAR_GET(audio_steady_credit_release);
-   // Grant credits deferred by the real-time pacer once enough time has passed.
--  uint64_t credits_released = driver->ReleasePacedCredits(0);
-+  // In steady mode the pacer thread owns the release; nothing happens here
-+  // unless the queue runs dry (see below).
-+  uint64_t credits_released = steady ? 0 : driver->ReleasePacedCredits(0);
-   while (additional_amount > 0) {
-     static uint32_t sdl_callback_count = 0;
-     float* buffer = nullptr;
-     {
-       std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-+      if (driver->frames_queued_.empty() && steady) {
-+        // The device wants more than is queued: its buffer is larger than
-+        // the guest's credit pool, or the guest stalled. Hand over everything
-+        // still owed at once and wait for it, as the burst path always did.
-+        const uint64_t owed = driver->TakeSteadyCredits(UINT64_MAX);
-+        if (owed) {
-+          if (driver->semaphore_->Release(int(owed), nullptr)) {
-+            credits_released += owed;
-+            driver->stats_steady_emergency_.fetch_add(1, std::memory_order_relaxed);
-+          } else {
-+            driver->steady_pending_.fetch_add(owed, std::memory_order_relaxed);
-+          }
-+        }
-+      }
-       if (driver->frames_queued_.empty() && credits_released && wait_budget_ns > 0) {
-         const auto wait_start = std::chrono::steady_clock::now();
-         driver->frames_available_cv_.wait_for(guard, std::chrono::nanoseconds(wait_budget_ns),
-@@ -313,7 +454,11 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
-         break;
-       }
- 
--      credits_released += driver->ReleasePacedCredits(1);
-+      if (steady) {
-+        driver->steady_pending_.fetch_add(1, std::memory_order_relaxed);
-+      } else {
-+        credits_released += driver->ReleasePacedCredits(1);
-+      }
-       if (stats_enabled) {
-         driver->stats_frames_++;
-       }
-@@ -329,13 +474,15 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
-       REXAPU_INFO(
-           "Audio stats ({:.1f}s): callbacks={} frames={} ({:.1f}/s, real-time={:.1f}/s) "
-           "silence_chunks={} queue_depth={}..{} deferred_credits={} allowance={:.1f} "
--          "max_callback_gap={}ms",
-+          "max_callback_gap={}ms steady={} steady_pending={} steady_bursts={}",
-           window_s, driver->stats_callbacks_, driver->stats_frames_,
-           double(driver->stats_frames_) / window_s,
-           double(frame_frequency_) / double(channel_samples_), driver->stats_silence_chunks_,
-           driver->stats_queue_min_ == SIZE_MAX ? 0 : driver->stats_queue_min_,
--          driver->stats_queue_max_, driver->pace_deferred_credits_,
--          driver->pace_allowance_frames_, driver->stats_max_callback_gap_ns_ / 1000000ull);
-+          driver->stats_queue_max_, driver->pace_deferred_credits_, driver->pace_allowance_frames_,
-+          driver->stats_max_callback_gap_ns_ / 1000000ull, steady,
-+          driver->steady_pending_.load(std::memory_order_relaxed),
-+          driver->stats_steady_emergency_.exchange(0, std::memory_order_relaxed));
-       driver->stats_window_start_ns_ = now_ns;
-       driver->stats_callbacks_ = 0;
-       driver->stats_frames_ = 0;
-@@ -397,4 +544,88 @@ uint64_t SDLAudioDriver::ReleasePacedCredits(uint32_t new_credits) {
-   return releasable;
- }
- 
-+uint64_t SDLAudioDriver::TakeSteadyCredits(uint64_t max_credits) {
-+  uint64_t cur = steady_pending_.load(std::memory_order_relaxed);
-+  uint64_t take = 0;
-+  do {
-+    take = std::min(cur, max_credits);
-+    if (!take) {
-+      return 0;
-+    }
-+  } while (!steady_pending_.compare_exchange_weak(cur, cur - take, std::memory_order_acq_rel,
-+                                                  std::memory_order_relaxed));
-+  return take;
-+}
-+
-+void SDLAudioDriver::StartSteadyPacer() {
-+  std::lock_guard<std::mutex> lock(steady_mutex_);
-+  if (steady_running_) {
-+    return;
-+  }
-+  steady_running_ = true;
-+  steady_thread_ = std::thread([this] { SteadyPacerThreadMain(); });
-+}
-+
-+void SDLAudioDriver::StopSteadyPacer() {
-+  {
-+    std::lock_guard<std::mutex> lock(steady_mutex_);
-+    steady_running_ = false;
-+  }
-+  steady_cv_.notify_all();
-+  if (steady_thread_.joinable()) {
-+    steady_thread_.join();
-+  }
-+}
-+
-+void SDLAudioDriver::SteadyPacerThreadMain() {
-+#if REX_PLATFORM_LINUX
-+  pthread_setname_np(pthread_self(), "Audio Pacer");
-+#endif
-+  using clock = std::chrono::steady_clock;
-+  // One guest frame period, 0.5% short: the pacer can never release more than
-+  // the device consumed (it only hands back owed credits), so running a hair
-+  // fast only guarantees it cannot fall behind a device clock that runs fast.
-+  const auto period = std::chrono::nanoseconds(
-+      int64_t(1e9 * double(channel_samples_) / double(frame_frequency_) * 0.995));
-+  // Bounds the catch-up after this thread was delayed, so a late wake-up
-+  // cannot turn back into the burst this pacer exists to remove.
-+  constexpr int64_t kMaxCreditsPerWake = 4;
-+  constexpr int64_t kResyncAfterPeriods = 20;
-+
-+  auto next = clock::now() + period;
-+  std::unique_lock<std::mutex> lock(steady_mutex_);
-+  while (steady_running_) {
-+    steady_cv_.wait_until(lock, next, [this] { return !steady_running_; });
-+    if (!steady_running_) {
-+      break;
-+    }
-+    const auto now = clock::now();
-+    if (!REXCVAR_GET(audio_steady_credit_release)) {
-+      // Switched off at runtime: return anything still owed so the guest is
-+      // not left short, then idle.
-+      if (const uint64_t owed = TakeSteadyCredits(UINT64_MAX)) {
-+        if (!semaphore_->Release(int(owed), nullptr)) {
-+          steady_pending_.fetch_add(owed, std::memory_order_relaxed);
-+        }
-+      }
-+      next = now + period;
-+      continue;
-+    }
-+    int64_t due = 1;
-+    if (now > next) {
-+      due += (now - next) / period;
-+    }
-+    if (due > kResyncAfterPeriods) {
-+      next = now;
-+      due = 1;
-+    }
-+    if (const uint64_t take = TakeSteadyCredits(uint64_t(std::min(due, kMaxCreditsPerWake)))) {
-+      if (!semaphore_->Release(int(take), nullptr)) {
-+        steady_pending_.fetch_add(take, std::memory_order_relaxed);
-+      }
-+    }
-+    next += period * due;
-+  }
-+}
-+
- }  // namespace rex::audio::sdl
 diff --git a/src/core/clock.cpp b/src/core/clock.cpp
 index ae72b7a..1ebbdd4 100644
 --- a/src/core/clock.cpp
@@ -1476,666 +1022,11 @@ index 440f155..8f5bd63 100644
  uint64_t Clock::host_tick_frequency_platform() {
    LARGE_INTEGER frequency;
    QueryPerformanceFrequency(&frequency);
-diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
-index 9d304be..7c9accf 100644
---- a/src/core/cvar.cpp
-+++ b/src/core/cvar.cpp
-@@ -9,11 +9,14 @@
- #include <algorithm>
- #include <cctype>
- #include <charconv>
-+#include <cmath>
- #include <cstdlib>
- #include <filesystem>
- #include <fstream>
- #include <initializer_list>
-+#include <locale>
- #include <mutex>
-+#include <sstream>
- #include <unordered_map>
- 
- #include <CLI/CLI.hpp>
-@@ -146,6 +149,62 @@ bool WriteConfigValue(toml::table& config, const FlagEntry& entry, const std::st
-   return false;
- }
- 
-+// The shortest text that reads back as the same double through toml++'s
-+// float parser (a classic-locale stream wherever TOML_FLOAT_CHARCONV is off).
-+std::string FormatConfigDouble(double value) {
-+  if (!std::isfinite(value)) {
-+    return std::isnan(value) ? "nan" : (value < 0 ? "-inf" : "inf");
-+  }
-+  std::string text;
-+  for (int precision = 15; precision <= 17; ++precision) {
-+    std::ostringstream out;
-+    out.imbue(std::locale::classic());
-+    out.precision(precision);
-+    out << value;
-+    text = out.str();
-+    std::istringstream in(text);
-+    in.imbue(std::locale::classic());
-+    double parsed = 0.0;
-+    if ((in >> parsed) && parsed == value) {
-+      break;
-+    }
-+  }
-+  if (text.find_first_of(".eE") == std::string::npos) {
-+    text += ".0";
-+  }
-+  return text;
-+}
-+
-+bool IsBareConfigKey(std::string_view key) {
-+  return !key.empty() && std::all_of(key.begin(), key.end(), [](char c) {
-+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-+           c == '_' || c == '-';
-+  });
-+}
-+
-+// toml++ prints floats through std::to_chars only where it trusts the
-+// standard library; under Clang it falls back to a stream at max_digits10, so
-+// every save rewrote 0.1 as 0.10000000000000001 across the whole file. A flat
-+// file (every cvar config) is written key by key here instead: floats as
-+// FormatConfigDouble, everything else through toml++'s own formatter.
-+void WriteConfigTable(std::ostream& out, const toml::table& config) {
-+  for (auto&& [key, node] : config) {
-+    if (!IsBareConfigKey(key.str()) || node.is_table() || node.is_array()) {
-+      out << config;  // nested layouts keep toml++'s formatting
-+      return;
-+    }
-+  }
-+  for (auto&& [key, node] : config) {
-+    out << key.str() << " = ";
-+    if (const auto* value = node.as_floating_point()) {
-+      out << FormatConfigDouble(value->get());
-+    } else {
-+      out << toml::toml_formatter{node};
-+    }
-+    out << '\n';
-+  }
-+}
-+
- bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table& config) {
-   if (auto parent = config_path.parent_path(); !parent.empty()) {
-     std::error_code ec;
-@@ -168,7 +227,7 @@ bool WriteConfigFile(const std::filesystem::path& config_path, const toml::table
-       return false;
-     }
-     file << "# Auto-generated cvar configuration\n";
--    file << config;
-+    WriteConfigTable(file, config);
-     file.flush();
-     if (!file) {
-       REXLOG_ERROR("SaveConfig: failed to write {}", temp_path.string());
-diff --git a/src/core/guest_presence.cpp b/src/core/guest_presence.cpp
-index 644a6e5..bd5e84f 100644
---- a/src/core/guest_presence.cpp
-+++ b/src/core/guest_presence.cpp
-@@ -5,7 +5,17 @@
- namespace rex::kernel::guest_presence {
- namespace {
- 
--std::atomic<uint32_t> g_gameplay_context_value{0};
-+// Not 0 before the title has set the context: 0 means "frontend/loading" to
-+// the consumers, and the native renderer evaluates it from its first frame.
-+// When that frame came before the title's boot-time XUserSetContext(0x8001, 7)
-+// (an intermittent startup race), the renderer entered its native loading
-+// screen state at 0 and then flipped to native gameplay rendering at 7, in the
-+// middle of the intro movie, with nothing to draw: the boot stalled with no
-+// frames presented (seen in the stock build too). An unset value compares like
-+// the boot value 7 (!= 0 and != 1), so every boot now takes the path the
-+// winning side of the race always took.
-+constexpr uint32_t kContextUnset = 0xFFFFFFFFu;
-+std::atomic<uint32_t> g_gameplay_context_value{kContextUnset};
- 
- }  // namespace
- 
-diff --git a/src/core/logging.cpp b/src/core/logging.cpp
-index e5c89f6..d9c37b1 100644
---- a/src/core/logging.cpp
-+++ b/src/core/logging.cpp
-@@ -77,12 +77,16 @@ LogConfig g_config;
- 
- std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_dir,
-                                             std::string_view app_name) {
--  std::filesystem::create_directories(logs_dir);
-+  // Unwritable logs dir (read-only volume, macOS app translocation): return
-+  // an empty path and the caller skips the file sink instead of aborting.
-+  std::error_code ec;
-+  std::filesystem::create_directories(logs_dir, ec);
-+  if (ec)
-+    return {};
- 
-   int max_seq = 0;
-   std::string prefix = std::string(app_name) + "_";
-   std::vector<std::pair<int, std::filesystem::path>> session_files;
--  std::error_code ec;
-   for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
-     if (!entry.is_regular_file())
-       continue;
-@@ -249,12 +253,16 @@ void InitLogging(const LogConfig& config) {
-     resolved_path = NextSequentialLogPath(log_dir, config.app_name).string();
-   }
-   if (!resolved_path.empty()) {
--    auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
--        resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
--        static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
--    sink->set_level(spdlog::level::trace);
--    sink->set_pattern(config.file_pattern);
--    g_file_sink = sink;
-+    try {
-+      auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-+          resolved_path, static_cast<size_t>(REXCVAR_GET(log_max_file_size_mb)) * 1024 * 1024,
-+          static_cast<size_t>(REXCVAR_GET(log_max_files)), false);
-+      sink->set_level(spdlog::level::trace);
-+      sink->set_pattern(config.file_pattern);
-+      g_file_sink = sink;
-+    } catch (const spdlog::spdlog_ex&) {
-+      // Log file failed to open; keep the remaining sinks, never abort startup.
-+    }
-   }
- 
-   g_extra_sinks = config.extra_sinks;
-diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
-index 34a51a9..bb780a7 100644
---- a/src/core/memory_posix.cpp
-+++ b/src/core/memory_posix.cpp
-@@ -9,11 +9,14 @@
-  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
-  */
- 
-+#include <algorithm>
-+#include <atomic>
- #include <cerrno>
- #include <cstddef>
- #include <cstdio>
- #include <cstring>
- #include <fstream>
-+#include <memory>
- #include <string>
- 
- #include <fcntl.h>
-@@ -219,6 +222,118 @@ static PageAccess PermsToPageAccess(const char perms[5]) {
-   return w ? PageAccess::kReadWrite : PageAccess::kReadOnly;
- }
- 
-+// ---------------------------------------------------------------------------
-+// Protection shadow (see RegisterProtectionShadow in the header).
-+//
-+// One byte per host page of the registered range: the effective host access
-+// (0 none, 1 read, 2 read/write - execute requests are served without
-+// PROT_EXEC, see ToPosixProtectFlags) or kShadowUnknown, which makes
-+// QueryProtect fall back to /proc/self/maps for that page.
-+//
-+// Ordering: a page that gains access is recorded BEFORE the syscall, a page
-+// that loses access AFTER it. A racing reader (the MMIO handler re-checking
-+// whether a watch it hit has already been cleared) can therefore only see a
-+// page as accessible slightly early, in which case it retries the access and
-+// faults again until the change lands; it never sees a page as protected
-+// after access has been granted. A failed syscall marks the pages unknown.
-+constexpr uint8_t kShadowUnknown = 0xFF;
-+
-+struct ShadowTable {
-+  uintptr_t begin = 0;  // page-aligned
-+  uintptr_t end = 0;    // page-aligned, exclusive
-+  std::unique_ptr<std::atomic<uint8_t>[]> codes;
-+};
-+// Published whole, so readers never see a pointer and a range that disagree.
-+// A replaced table is intentionally leaked: a concurrent reader may still hold it.
-+std::atomic<ShadowTable*> g_shadow{nullptr};
-+
-+uint8_t ShadowCode(PageAccess access) {
-+  const uint32_t prot = ToPosixProtectFlags(access);
-+  if (prot & PROT_WRITE) {
-+    return 2;
-+  }
-+  return (prot & PROT_READ) ? 1 : 0;
-+}
-+
-+PageAccess ShadowAccess(uint8_t code) {
-+  return code == 2 ? PageAccess::kReadWrite
-+                   : (code == 1 ? PageAccess::kReadOnly : PageAccess::kNoAccess);
-+}
-+
-+// Host page indices [first, last) of the shadow touched by [address, +length).
-+ShadowTable* ShadowPages(const void* address, size_t length, size_t& first, size_t& last) {
-+  ShadowTable* shadow = g_shadow.load(std::memory_order_acquire);
-+  if (!shadow || !length) {
-+    return nullptr;
-+  }
-+  const uintptr_t page_mask = uintptr_t(page_size() - 1);
-+  uintptr_t begin = reinterpret_cast<uintptr_t>(address) & ~page_mask;
-+  uintptr_t end = reinterpret_cast<uintptr_t>(address) + length;
-+  if (end < begin) {
-+    end = UINTPTR_MAX;
-+  }
-+  begin = std::max(begin, shadow->begin);
-+  end = std::min(end, shadow->end);
-+  if (begin >= end) {
-+    return nullptr;
-+  }
-+  const size_t page_bytes = page_size();
-+  first = (begin - shadow->begin) / page_bytes;
-+  last = (end - shadow->begin + page_bytes - 1) / page_bytes;
-+  return shadow;
-+}
-+
-+void ShadowStore(const void* address, size_t length, uint8_t code) {
-+  size_t first, last;
-+  if (ShadowTable* shadow = ShadowPages(address, length, first, last)) {
-+    for (size_t i = first; i < last; ++i) {
-+      shadow->codes[i].store(code, std::memory_order_release);
-+    }
-+  }
-+}
-+
-+// Before a protection change: record pages that are about to become more
-+// accessible (unknown pages stay unknown).
-+void ShadowBeginChange(const void* address, size_t length, uint8_t code) {
-+  size_t first, last;
-+  if (ShadowTable* shadow = ShadowPages(address, length, first, last)) {
-+    for (size_t i = first; i < last; ++i) {
-+      const uint8_t old = shadow->codes[i].load(std::memory_order_relaxed);
-+      if (old != kShadowUnknown && code > old) {
-+        shadow->codes[i].store(code, std::memory_order_release);
-+      }
-+    }
-+  }
-+}
-+
-+// After a protection change: record the final state, or unknown on failure.
-+void ShadowEndChange(const void* address, size_t length, uint8_t code, bool succeeded) {
-+  ShadowStore(address, length, succeeded ? code : kShadowUnknown);
-+}
-+
-+bool ShadowQuery(const void* address, PageAccess& access_out, size_t& length_out) {
-+  size_t first, last;
-+  ShadowTable* shadow = ShadowPages(address, 1, first, last);
-+  if (!shadow) {
-+    return false;
-+  }
-+  const uint8_t code = shadow->codes[first].load(std::memory_order_acquire);
-+  if (code == kShadowUnknown) {
-+    return false;
-+  }
-+  // Length of the run of identically protected pages, like the extent of a
-+  // /proc/self/maps entry (bounded so the query stays O(1)-ish).
-+  const size_t total = (shadow->end - shadow->begin) / page_size();
-+  size_t run_end = first + 1;
-+  while (run_end < total && run_end - first < 4096 &&
-+         shadow->codes[run_end].load(std::memory_order_relaxed) == code) {
-+    ++run_end;
-+  }
-+  length_out = run_end * page_size() + shadow->begin - reinterpret_cast<uintptr_t>(address);
-+  access_out = ShadowAccess(code);
-+  return true;
-+}
-+
- }  // namespace
- #endif  // REX_PLATFORM_LINUX
- 
-@@ -268,7 +383,19 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
-   }
- #endif
- 
-+#if REX_PLATFORM_LINUX
-+  const uint8_t initial_code = prot_initial == PROT_NONE ? 0 : ShadowCode(access);
-+  if (base_address) {
-+    ShadowBeginChange(base_address, length, initial_code);
-+  }
-+#endif
-   void* result = mmap(base_address, length, prot_initial, flags, -1, 0);
-+#if REX_PLATFORM_LINUX
-+  if (base_address) {
-+    // EEXIST leaves the existing mapping as it was, so it is not a known state.
-+    ShadowEndChange(base_address, length, initial_code, result != MAP_FAILED);
-+  }
-+#endif
-   if (result != MAP_FAILED) {
-     return result;
-   }
-@@ -280,7 +407,11 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
-        allocation_type == AllocationType::kReserveCommit)) {
-     // Verify the entire range is mapped before using mprotect
-     if (IsRangeFullyMapped(base_address, length)) {
--      if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
-+      const uint8_t code = ShadowCode(access);
-+      ShadowBeginChange(base_address, length, code);
-+      const bool ok = mprotect(base_address, length, static_cast<int>(prot_requested)) == 0;
-+      ShadowEndChange(base_address, length, code, ok);
-+      if (ok) {
-         return base_address;
-       }
-     }
-@@ -298,15 +429,25 @@ bool DeallocFixed(void* base_address, size_t length, DeallocationType deallocati
-       AlignHostPageRange(base_address, length);
- #endif
-       if (mprotect(base_address, length, PROT_NONE) != 0) {
-+#if REX_PLATFORM_LINUX
-+        ShadowStore(base_address, length, kShadowUnknown);
-+#endif
-         return false;
-       }
-+#if REX_PLATFORM_LINUX
-+      ShadowStore(base_address, length, 0);
-+#endif
- #if defined(MADV_DONTNEED)
-       (void)madvise(base_address, length, MADV_DONTNEED);
- #endif
-       return true;
-     }
-     case DeallocationType::kRelease: {
--      return munmap(base_address, length) == 0;
-+      const bool ok = munmap(base_address, length) == 0;
-+#if REX_PLATFORM_LINUX
-+      ShadowStore(base_address, length, ok ? 0 : kShadowUnknown);
-+#endif
-+      return ok;
-     }
-     default:
-       // how we get here? :(
-@@ -327,9 +468,12 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
-   //             atomic in a mutli-threaded process either, but it's something to be aware of.
-   // Query old access before changing, if the caller needs it
-   if (out_old_access) {
--    LinuxMapEntry e;
--    if (FindEntryForAddress(base_address, e)) {
--      *out_old_access = PermsToPageAccess(e.perms);
-+    size_t unused_length = 0;
-+    if (!ShadowQuery(base_address, *out_old_access, unused_length)) {
-+      LinuxMapEntry e;
-+      if (FindEntryForAddress(base_address, e)) {
-+        *out_old_access = PermsToPageAccess(e.perms);
-+      }
-     }
-   }
- #endif
-@@ -338,7 +482,53 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
- #if REX_PLATFORM_MAC
-   AlignHostPageRange(base_address, length);
- #endif
-+#if REX_PLATFORM_LINUX
-+  const uint8_t code = ShadowCode(access);
-+  ShadowBeginChange(base_address, length, code);
-+  const bool ok = mprotect(base_address, length, prot) == 0;
-+  ShadowEndChange(base_address, length, code, ok);
-+  return ok;
-+#else
-   return mprotect(base_address, length, prot) == 0;
-+#endif
-+}
-+
-+void RegisterProtectionShadow(void* base, size_t length) {
-+#if REX_PLATFORM_LINUX
-+  if (!base || !length) {
-+    return;
-+  }
-+  const size_t page_bytes = page_size();
-+  const uintptr_t begin = reinterpret_cast<uintptr_t>(base) & ~uintptr_t(page_bytes - 1);
-+  const uintptr_t end = reinterpret_cast<uintptr_t>(base) + length;
-+  const size_t pages = (end - begin + page_bytes - 1) / page_bytes;
-+  auto* shadow = new ShadowTable;
-+  shadow->begin = begin;
-+  shadow->end = begin + pages * page_bytes;
-+  shadow->codes = std::make_unique<std::atomic<uint8_t>[]>(pages);
-+  // Unmapped holes read as no access, exactly like a failed maps lookup.
-+  for (size_t i = 0; i < pages; ++i) {
-+    shadow->codes[i].store(0, std::memory_order_relaxed);
-+  }
-+  std::ifstream maps("/proc/self/maps");
-+  std::string line;
-+  while (std::getline(maps, line)) {
-+    LinuxMapEntry e;
-+    if (!ParseProcMapsLine(line, e) || e.end <= begin || e.start >= end) {
-+      continue;
-+    }
-+    const uintptr_t s = std::max<uintptr_t>(e.start, begin);
-+    const uintptr_t t = std::min<uintptr_t>(e.end, end);
-+    const uint8_t code = ShadowCode(PermsToPageAccess(e.perms));
-+    for (uintptr_t a = s; a < t; a += page_bytes) {
-+      shadow->codes[(a - begin) / page_bytes].store(code, std::memory_order_relaxed);
-+    }
-+  }
-+  g_shadow.store(shadow, std::memory_order_release);
-+#else
-+  static_cast<void>(base);
-+  static_cast<void>(length);
-+#endif
- }
- 
- bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
-@@ -350,6 +540,10 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
-   access_out = PageAccess::kNoAccess;
-   length = 0;
- 
-+  if (ShadowQuery(base_address, access_out, length)) {
-+    return true;
-+  }
-+
-   LinuxMapEntry e;
-   if (!FindEntryForAddress(base_address, e)) {
-     return false;
-@@ -417,6 +611,15 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
-     shm_unlink(full_path.c_str());
-     return kFileMappingHandleInvalid;
-   }
-+  // Unlink the name straight away. The descriptor and the views mapped from
-+  // it keep the backing object alive, and the kernel frees it when the last
-+  // reference goes, whatever way the process ends. Leaving the name in place
-+  // until CloseFileMappingHandle meant a crash or SIGKILL left a
-+  // /dev/shm/xenia_memory_* file behind (hundreds of MB each, 4.5 GB sparse)
-+  // that kept counting against the shm tmpfs limit. A handful of leaked runs
-+  // filled it, after which every process that faulted in a fresh tmpfs page,
-+  // Steam's overlay and client included, died with SIGBUS.
-+  shm_unlink(full_path.c_str());
-   return static_cast<FileMappingHandle>(ret);
- #endif
- }
-@@ -424,6 +627,8 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
- void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path& path) {
-   close(static_cast<int>(handle));
- #if !REX_PLATFORM_ANDROID
-+  // The name was already unlinked in CreateFileMappingHandle; this is kept for
-+  // objects created by older code and is a harmless ENOENT otherwise.
-   auto full_path = MakeShmName(path);
-   shm_unlink(full_path.c_str());
- #endif
-@@ -447,8 +652,19 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
-   }
- 
-   uint32_t prot = ToPosixProtectFlags(access);
-+#if REX_PLATFORM_LINUX
-+  const uint8_t code = ShadowCode(access);
-+  if (base_address) {
-+    ShadowBeginChange(base_address, length, code);
-+  }
-+#endif
-   void* result = mmap64(base_address, length, prot, flags, static_cast<int>(handle),
-                         static_cast<off_t>(file_offset));
-+#if REX_PLATFORM_LINUX
-+  if (base_address) {
-+    ShadowEndChange(base_address, length, code, result == base_address);
-+  }
-+#endif
-   if (result == MAP_FAILED) {
-     return nullptr;
-   }
-@@ -463,7 +679,11 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
- }
- 
- bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t length) {
--  return munmap(base_address, length) == 0;
-+  const bool ok = munmap(base_address, length) == 0;
-+#if REX_PLATFORM_LINUX
-+  ShadowStore(base_address, length, ok ? 0 : kShadowUnknown);
-+#endif
-+  return ok;
- }
- 
- }  // namespace memory
-diff --git a/src/core/memory_win.cpp b/src/core/memory_win.cpp
-index 206bd5e..1495a1f 100644
---- a/src/core/memory_win.cpp
-+++ b/src/core/memory_win.cpp
-@@ -148,6 +148,12 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
-   return true;
- }
- 
-+void RegisterProtectionShadow(void* base, size_t length) {
-+  // The protection record is Linux-only (VirtualQuery needs no help).
-+  static_cast<void>(base);
-+  static_cast<void>(length);
-+}
-+
- bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
-   access_out = PageAccess::kNoAccess;
- 
-diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 2f528e6..650534a 100644
---- a/src/core/threading_posix.cpp
-+++ b/src/core/threading_posix.cpp
-@@ -393,9 +393,14 @@ class PosixConditionBase {
-       if (timeout == std::chrono::milliseconds::max()) {
-         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-       } else {
--        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
--        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
--        std::this_thread::sleep_for(sleep_time);
-+        // Sleep for the actual remaining time. Truncating it to whole
-+        // milliseconds made it 0 for any wait shorter than 2 ms, so the 1 ms
-+        // poll slices of alertable waits spun for their entire length and the
-+        // waiting thread (the audio worker, guest threads in alertable
-+        // multi-object waits) used a full CPU core while idle.
-+        const std::chrono::steady_clock::duration remaining = end_time - now;
-+        std::this_thread::sleep_for(
-+            std::min<std::chrono::steady_clock::duration>(remaining, std::chrono::milliseconds(1)));
-       }
-     }
-   }
-@@ -1372,12 +1377,19 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
-   {
-     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
-     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
-+    // Publish the suspend count together with the state, in the same critical
-+    // section. Resume() only waits for the state to leave kUninitialized, so if
-+    // the count were set in a separate critical section, a Resume() landing in
-+    // between would see a count of 0, do nothing, and the thread would then
-+    // wait for a resume that has already happened - forever.
-+    if (create_suspended) {
-+      thread->handle_.suspend_count_ = 1;
-+    }
-     thread->handle_.state_signal_.notify_all();
-   }
- 
-   if (create_suspended) {
-     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
--    thread->handle_.suspend_count_ = 1;
-     thread->handle_.state_signal_.wait(lock,
-                                        [thread] { return thread->handle_.suspend_count_ == 0; });
-   }
-diff --git a/src/core/timer_queue.cpp b/src/core/timer_queue.cpp
-index 5044c26..0260276 100644
---- a/src/core/timer_queue.cpp
-+++ b/src/core/timer_queue.cpp
-@@ -158,7 +158,13 @@ class TimerQueue {
-   std::jthread dispatch_thread_;
- };
- 
--rex::thread::TimerQueue timer_queue_;
-+// Created on first use, not as a global: a global's constructor runs while
-+// this module is loading, and the dispatch thread started there would run the
-+// host executable's TLS callbacks before that executable's CRT has started.
-+TimerQueue& timer_queue() {
-+  static TimerQueue queue;
-+  return queue;
-+}
- 
- void TimerQueueWaitItem::Disarm() {
-   State state;
-@@ -195,15 +201,15 @@ void TimerQueueWaitItem::Disarm() {
- 
- std::weak_ptr<WaitItem> QueueTimerOnce(std::move_only_function<void(void*)> callback,
-                                        void* userdata, WaitItem::clock::time_point due) {
--  return timer_queue_.QueueTimer(std::make_shared<WaitItem>(
--      std::move(callback), userdata, &timer_queue_, due, WaitItem::clock::duration::zero()));
-+  return timer_queue().QueueTimer(std::make_shared<WaitItem>(
-+      std::move(callback), userdata, &timer_queue(), due, WaitItem::clock::duration::zero()));
- }
- 
- std::weak_ptr<WaitItem> QueueTimerRecurring(std::move_only_function<void(void*)> callback,
-                                             void* userdata, WaitItem::clock::time_point due,
-                                             WaitItem::clock::duration interval) {
--  return timer_queue_.QueueTimer(
--      std::make_shared<WaitItem>(std::move(callback), userdata, &timer_queue_, due, interval));
-+  return timer_queue().QueueTimer(
-+      std::make_shared<WaitItem>(std::move(callback), userdata, &timer_queue(), due, interval));
- }
- 
- }  // namespace rex::thread
 diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
-index b56664b..a4dd935 100644
+index 2918210..a4dd935 100644
 --- a/src/filesystem/virtual_file_system.cpp
 +++ b/src/filesystem/virtual_file_system.cpp
-@@ -228,14 +228,30 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
-   return true;
- }
- 
-+namespace {
-+// Nested overlays must override a broader directory alias regardless of
-+// unordered-map iteration order. Match a complete component (or scheme),
-+// so an alias for "recipe" cannot capture "recipe_backup".
-+auto MostSpecificLink(const std::unordered_map<std::string, std::string>& links,
-+                      std::string_view path) {
-+  auto best = links.cend();
-+  for (auto it = links.cbegin(); it != links.cend(); ++it) {
-+    const auto& prefix = it->first;
-+    if (prefix.empty() || !rex::string::utf8_starts_with_case(path, prefix)) continue;
-+    const bool boundary = path.size() == prefix.size() || prefix.back() == ':' ||
-+        prefix.back() == '\\' || prefix.back() == '/' ||
-+        path[prefix.size()] == '\\' || path[prefix.size()] == '/';
-+    if (boundary && (best == links.cend() || prefix.size() > best->first.size())) best = it;
-+  }
-+  return best;
-+}
-+}  // namespace
-+
- bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
--  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
--    return rex::string::utf8_starts_with_case(path, s.first);
--  });
--  if (it == symlinks_.cend()) {
--    return false;
--  }
--  target = (*it).second;
-+  auto global_lock = global_critical_region_.Acquire();
-+  auto it = MostSpecificLink(symlinks_, path);
-+  if (it == symlinks_.cend()) return false;
-+  target = it->second;
-   return true;
- }
- 
-@@ -243,16 +259,10 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
-   result = path;
-   bool was_resolved = false;
-   while (true) {
--    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
--      return rex::string::utf8_starts_with_case(result, s.first);
--    });
--    if (it == symlinks_.cend()) {
--      break;
--    }
--    // Found symlink!
--    auto target_path = (*it).second;
--    auto relative_path = result.substr((*it).first.size());
--    result = target_path + relative_path;
-+    auto it = MostSpecificLink(symlinks_, result);
-+    if (it == symlinks_.cend()) break;
-+    const auto relative_path = result.substr(it->first.size());
-+    result = it->second + relative_path;
-     was_resolved = true;
-   }
-   return was_resolved;
-@@ -383,7 +393,24 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+@@ -393,7 +393,24 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
      }
  
      auto file_name = rex::string::utf8_find_name_from_guest_path(path);
@@ -2512,7 +1403,7 @@ index a9e0318..e17e206 100644
    {
      PROFILE_SCOPE_COUNTER(kCpuSwapUs);
 diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
-index 1f4f04c..f2ab799 100644
+index 4d48712..7b9d90e 100644
 --- a/src/graphics/d3d12/command_processor.cpp
 +++ b/src/graphics/d3d12/command_processor.cpp
 @@ -25,6 +25,7 @@
@@ -2585,10 +1476,10 @@ index 1f4f04c..f2ab799 100644
 +  const bool app_range =
 +      AppResolveReadbackRangeContains(uint32_t(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE]));
 +  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window && !app_range &&
-       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+       gameplay_state_active) {
      uint32_t written_address, written_length;
      // Time the whole resolve (render target dump, copy and clear) for the GPU
-@@ -3422,11 +3445,16 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -3424,11 +3447,16 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
          REXCVAR_GET(native_render_force_resolve_readback_max_length);
      const int32_t force_readback_min_length =
          REXCVAR_GET(native_render_force_resolve_readback_min_length);
@@ -2606,20 +1497,20 @@ index 1f4f04c..f2ab799 100644
      if (force_readback_max_length > 0) {
        // App-armed window diagnostics (Skate 3 photo flows): every resolve
        // that executes while the window is armed, and whether it takes the
-@@ -3449,7 +3477,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -3451,7 +3479,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
                                            : " (above window cap - GPU only)");
        }
      }
--    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy) {
+-    if (!force_preview_readback && !force_window_cpu_copy) {
 +    // App-registered range (rex/graphics/app_readback.h: Skate 3's crowd impostor atlas).
 +    const bool app_range_cpu_copy =
-+        !force_scaled_resolve_cpu_copy && !force_window_cpu_copy &&
++        !force_preview_readback && !force_window_cpu_copy &&
 +        AppResolveReadbackWanted(written_address, written_length, frame_current_);
-+    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !app_range_cpu_copy) {
++    if (!force_preview_readback && !force_window_cpu_copy && !app_range_cpu_copy) {
        return true;
      }
      readback_mode = ReadbackResolveMode::kFull;
-@@ -3647,6 +3679,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -3649,6 +3681,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
      uint8_t* destination = memory_->TranslatePhysical(written_address);
      if (destination) {
        std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
@@ -2628,86 +1519,10 @@ index 1f4f04c..f2ab799 100644
    }
  
 diff --git a/src/graphics/d3d12/native_rhi_d3d12.cpp b/src/graphics/d3d12/native_rhi_d3d12.cpp
-index cc9175e..9ced9ea 100644
+index d5aa4d3..ab5f61a 100644
 --- a/src/graphics/d3d12/native_rhi_d3d12.cpp
 +++ b/src/graphics/d3d12/native_rhi_d3d12.cpp
-@@ -17,6 +17,7 @@
- #include <mutex>
- #include <string>
- #include <thread>
-+#include <unordered_map>
- #include <unordered_set>
- #include <utility>
- #include <vector>
-@@ -260,6 +261,12 @@ D3D12_COMPARISON_FUNC ToCompare(nrhi::CompareFunc func) {
-       return D3D12_COMPARISON_FUNC_LESS;
-     case nrhi::CompareFunc::kLessEqual:
-       return D3D12_COMPARISON_FUNC_LESS_EQUAL;
-+    case nrhi::CompareFunc::kGreater:
-+      return D3D12_COMPARISON_FUNC_GREATER;
-+    case nrhi::CompareFunc::kGreaterEqual:
-+      return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-+    case nrhi::CompareFunc::kEqual:
-+      return D3D12_COMPARISON_FUNC_EQUAL;
-     case nrhi::CompareFunc::kAlways:
-     default:
-       return D3D12_COMPARISON_FUNC_ALWAYS;
-@@ -302,6 +309,13 @@ class NrTextureViewD3D12 : public nrhi::TextureView {
-   // SRV descriptor is copied from here into shader-visible binding slots.
-   uint32_t staging_slot = ~0u;
-   NrTextureD3D12* texture = nullptr;
-+  // Ids of the cached shader-visible bindings whose key holds this view
-+  // (render thread only), so destroying the view retires exactly those
-+  // bindings instead of sweeping the whole cache. Ids of bindings already
-+  // retired through another of their views go stale; they are skipped at
-+  // the flush and compacted away as the list grows.
-+  std::vector<uint64_t> binding_ids;
-+  size_t binding_ids_compact_at = 16;
- };
- 
- class NrBindingLayoutD3D12 : public nrhi::BindingLayout {
-@@ -652,30 +666,26 @@ class NrDeviceD3D12 : public nrhi::Device {
-     if (view == nullptr) return;
-     // Destruction is batched: the view object stays allocated (so its
-     // address cannot be reused while stale binding-cache keys still hold it)
--    // and FlushDissolvedViews sweeps the binding cache ONCE per frame for
--    // the whole batch instead of once per destroyed view.
-+    // and FlushDissolvedViews retires the batch once per frame.
-     dissolved_views_.push_back(static_cast<NrTextureViewD3D12*>(view));
-   }
- 
-   // Render thread, once per frame (and at device destruction): retire every
-   // shader-visible binding referencing a view destroyed since the last
--  // flush, then retire the views themselves.
-+  // flush, then retire the views themselves. Each view indexes its own
-+  // bindings, so the cost follows what was destroyed, not the cache size.
-   void FlushDissolvedViews() {
-     if (dissolved_views_.empty()) return;
--    std::unordered_set<const NrTextureViewD3D12*> dissolved(dissolved_views_.begin(),
--                                                            dissolved_views_.end());
-     std::lock_guard<std::mutex> lock(mutex_);
-     const uint64_t submission = cp_->GetCurrentSubmission();
--    std::erase_if(bindings_, [&](auto& entry) {
--      for (uint32_t i = 0; i < entry.first.count; ++i) {
--        if (dissolved.count(entry.first.views[i]) != 0) {
--          srv_slots_.Retire(entry.second.first_slot, entry.second.count, submission);
--          return true;
--        }
--      }
--      return false;
--    });
-     for (NrTextureViewD3D12* v : dissolved_views_) {
-+      for (uint64_t id : v->binding_ids) {
-+        const auto it = bindings_by_id_.find(id);
-+        if (it == bindings_by_id_.end()) continue;  // retired through another view
-+        srv_slots_.Retire(it->second->second.first_slot, it->second->second.count, submission);
-+        bindings_.erase(it->second);
-+        bindings_by_id_.erase(it);
-+      }
-       staging_slots_.Retire(v->staging_slot, 1, submission);
-       delete v;
-     }
-@@ -883,6 +893,8 @@ class NrDeviceD3D12 : public nrhi::Device {
+@@ -1019,6 +1019,8 @@ class NrDeviceD3D12 : public nrhi::Device {
                                    : desc.cull == nrhi::CullMode::kBack ? D3D12_CULL_MODE_BACK
                                                                         : D3D12_CULL_MODE_NONE;
      pd.RasterizerState.DepthClipEnable = desc.depth_clip;
@@ -2716,41 +1531,6 @@ index cc9175e..9ced9ea 100644
      pd.DepthStencilState.DepthEnable = desc.depth.test_enable;
      pd.DepthStencilState.DepthWriteMask = desc.depth.write_enable
                                                ? D3D12_DEPTH_WRITE_MASK_ALL
-@@ -1098,6 +1110,24 @@ class NrDeviceD3D12 : public nrhi::Device {
-                                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-       }
-       it = bindings_.emplace(key, Binding{first_slot, count}).first;
-+      const uint64_t id = next_binding_id_++;
-+      bindings_by_id_.emplace(id, it);
-+      for (uint32_t i = 0; i < count; ++i) {
-+        NrTextureViewD3D12* v = views[i];
-+        bool repeat = v == nullptr;
-+        for (uint32_t j = 0; j < i && !repeat; ++j) {
-+          repeat = views[j] == v;
-+        }
-+        if (repeat) continue;
-+        v->binding_ids.push_back(id);
-+        if (v->binding_ids.size() >= v->binding_ids_compact_at) {
-+          // Long-lived views pick up ids of bindings retired through other
-+          // views; drop those so the list tracks the live bindings.
-+          std::erase_if(v->binding_ids,
-+                        [&](uint64_t binding_id) { return !bindings_by_id_.contains(binding_id); });
-+          v->binding_ids_compact_at = std::max<size_t>(16, v->binding_ids.size() * 2);
-+        }
-+      }
-     }
-     *gpu_out = SrvGpuHandle(it->second.first_slot);
-     return true;
-@@ -1223,6 +1253,9 @@ class NrDeviceD3D12 : public nrhi::Device {
-   SlotAllocator dsv_slots_;
-   std::vector<RetiredObject> retired_;
-   std::map<BindingKey, Binding> bindings_;
-+  // Live bindings by id (NrTextureViewD3D12::binding_ids).
-+  std::unordered_map<uint64_t, std::map<BindingKey, Binding>::iterator> bindings_by_id_;
-+  uint64_t next_binding_id_ = 1;
-   // Views destroyed since the last FlushDissolvedViews (render thread only).
-   // The objects stay allocated until the flush so stale binding-cache keys
-   // can never collide with a newly created view at the same address.
 diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
 index 2743728..e8dd80e 100644
 --- a/src/graphics/pipeline/render_target/cache.cpp
@@ -2849,7 +1629,7 @@ index 2743728..e8dd80e 100644
  RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
      xenos::ColorRenderTargetFormat color_format) {
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 69863ce..10faf49 100644
+index bdc1d88..3efed46 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -40,6 +40,7 @@
@@ -3263,7 +2043,7 @@ index 69863ce..10faf49 100644
 +    }
 +  }
 +  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window && !app_range &&
-       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+       gameplay_state_active) {
      uint32_t written_address = 0;
      uint32_t written_length = 0;
 @@ -5261,6 +5545,7 @@ bool VulkanCommandProcessor::IssueCopy() {
@@ -3294,17 +2074,17 @@ index 69863ce..10faf49 100644
    auto log_readback_decision = [&](const char* decision, ReadbackResolveMode mode,
 @@ -5581,6 +5870,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    bool force_scaled_resolve_sync_only = false;
-   bool force_scaled_resolve_cpu_copy = false;
+   bool force_preview_readback = false;
    bool force_window_cpu_copy = false;
 +  bool app_range_async = false;  // an app range copy: delivered later (DeliverAppReadbacks)
    if (readback_mode == ReadbackResolveMode::kDisabled) {
-     constexpr uint32_t kImportSkaterPreviewResolveAddress = UINT32_C(0x04911000);
-     constexpr uint32_t kImportSkaterPreviewResolveLength = UINT32_C(0x2D0000);
-@@ -5618,10 +5908,27 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     // The game CPU-encodes this preview at every resolution scale.
+     // Without readback, 1x consumes empty guest memory too.
+@@ -5620,10 +5910,27 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
          REXCVAR_GET(native_render_force_resolve_readback_max_length);
      force_window_cpu_copy = force_readback_max_length > 0 &&
                              written_length <= uint32_t(force_readback_max_length);
--    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy) {
+-    if (!force_preview_readback && !force_window_cpu_copy) {
 +    const int32_t force_readback_skip_address =
 +        REXCVAR_GET(native_render_force_resolve_readback_skip_address);
 +    if (force_window_cpu_copy && force_readback_skip_address > 0 &&
@@ -3316,9 +2096,9 @@ index 69863ce..10faf49 100644
 +    }
 +    // App-registered range (rex/graphics/app_readback.h: Skate 3's crowd impostor atlas).
 +    const bool app_range_cpu_copy =
-+        !force_scaled_resolve_cpu_copy && !force_window_cpu_copy &&
++        !force_preview_readback && !force_window_cpu_copy &&
 +        AppResolveReadbackWanted(written_address, written_length, frame_current_);
-+    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !app_range_cpu_copy) {
++    if (!force_preview_readback && !force_window_cpu_copy && !app_range_cpu_copy) {
        log_readback_decision("disabled-after-resolve", readback_mode);
        return true;
      }
@@ -3329,22 +2109,22 @@ index 69863ce..10faf49 100644
      readback_mode = ReadbackResolveMode::kFull;
      force_scaled_resolve_sync_only = true;
      log_readback_decision(
-@@ -5634,9 +5941,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5636,9 +5943,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
      // composes from exactly these CPU copies; visibility here is the whole
      // diagnosis when the card is wrong (mirrors the D3D12 readback-window
      // log).
 -    REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X} -> CPU copy (kFull{})",
 -                written_address, written_length,
--                force_scaled_resolve_cpu_copy ? ", targeted" : ", forced window");
+-                force_preview_readback ? ", targeted" : ", forced window");
 +    if (!app_range_cpu_copy) {
 +      REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X} -> CPU copy (kFull{})",
 +                  written_address, written_length,
-+                  force_scaled_resolve_cpu_copy ? ", targeted" : ", forced window");
++                  force_preview_readback ? ", targeted" : ", forced window");
 +    }
    }
  
    const int32_t max_readback_length = REXCVAR_GET(vulkan_readback_resolve_max_length);
-@@ -5721,6 +6030,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5723,6 +6032,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    };
  
    uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);
@@ -3362,7 +2142,7 @@ index 69863ce..10faf49 100644
    ReadbackBuffer& readback = readback_buffers_[resolve_key];
    readback.last_used_frame = frame_current_;
    uint32_t write_index = readback.current_index;
-@@ -5918,6 +6238,22 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5920,6 +6240,22 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
  
@@ -3385,7 +2165,7 @@ index 69863ce..10faf49 100644
    bool use_delayed_sync =
        readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
    uint32_t read_index = write_index;
-@@ -5956,11 +6292,54 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5958,11 +6294,54 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
      uint8_t* destination = memory_->TranslatePhysical(written_address);
      if (destination) {
        std::memcpy(destination, readback.mapped_data[read_index], written_length);
@@ -3437,10 +2217,10 @@ index 69863ce..10faf49 100644
 +                      written_length, name);
 +        }
 +      }
-       if (force_window_cpu_copy || force_scaled_resolve_cpu_copy) {
+       if (force_window_cpu_copy || force_preview_readback) {
          // App-armed window content probe (the photo display card composes
          // from exactly these bytes): strided sample of hash + zero fraction
-@@ -5986,6 +6365,83 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -5988,6 +6367,83 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
    return true;
  }
  
@@ -3524,7 +2304,7 @@ index 69863ce..10faf49 100644
  void VulkanCommandProcessor::EvictOldReadbackBuffers(
      std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map) {
    if (buffer_map.empty()) {
-@@ -6002,6 +6458,15 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
+@@ -6004,6 +6460,15 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
      ReadbackBuffer& readback = it->second;
      bool evict =
          buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
@@ -3540,7 +2320,7 @@ index 69863ce..10faf49 100644
      if (!evict) {
        ++it;
        continue;
-@@ -6140,6 +6605,7 @@ void VulkanCommandProcessor::BeginGpuTimestampFrame() {
+@@ -6142,6 +6607,7 @@ void VulkanCommandProcessor::BeginGpuTimestampFrame() {
    frame.buckets.clear();
    frame.bucket_start_queries.clear();
    frame.bucket_end_queries.clear();
@@ -3548,7 +2328,7 @@ index 69863ce..10faf49 100644
  
    // The frame-level start/end pair is measured only while a visible overlay or
    // explicit timestamp diagnostic needs it.
-@@ -6200,6 +6666,14 @@ void VulkanCommandProcessor::ResolveGpuTimestampFrame(VkCommandBuffer command_bu
+@@ -6202,6 +6668,14 @@ void VulkanCommandProcessor::ResolveGpuTimestampFrame(VkCommandBuffer command_bu
    }
  
    const ui::vulkan::VulkanDevice::Functions& dfn = GetVulkanDevice()->functions();
@@ -3563,7 +2343,7 @@ index 69863ce..10faf49 100644
    // Copying with the availability word instead of VK_QUERY_RESULT_WAIT_BIT:
    // waiting hangs the device forever if any query in the range never gets its
    // timestamp written (this happened with bucket timestamps at 3x resolution
-@@ -6311,6 +6785,13 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+@@ -6313,6 +6787,13 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
      uint64_t bucket_draw_us = 0;
      uint64_t bucket_resolve_us = 0;
      uint64_t bucket_dump_us = 0;
@@ -3577,7 +2357,7 @@ index 69863ce..10faf49 100644
      for (uint32_t i = 0; i < frame.buckets.size() && i < frame.bucket_start_queries.size() &&
                           i < frame.bucket_end_queries.size();
           ++i) {
-@@ -6340,6 +6821,15 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+@@ -6342,6 +6823,15 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
        if (size_t(frame.buckets[i]) < size_t(rex::perf::DrawBucket::kCount)) {
          gpu_profile_bucket_us_[size_t(frame.buckets[i])] += uint64_t(elapsed_us);
          ++gpu_profile_bucket_n_[size_t(frame.buckets[i])];
@@ -3593,7 +2373,7 @@ index 69863ce..10faf49 100644
        }
        rex::perf::CounterId counter_id;
        switch (frame.buckets[i]) {
-@@ -6396,6 +6886,45 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+@@ -6398,6 +6888,45 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
                                                         bucket_dump_us);
      }
  
@@ -3639,7 +2419,7 @@ index 69863ce..10faf49 100644
      // Periodic full attribution log - the per-bucket sums were accumulated
      // above for every bucket including ones not shown in the FPS overlay.
      if (frame_span_us > 0 && REXCVAR_GET(vulkan_gpu_timestamp_buckets)) {
-@@ -6426,6 +6955,53 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+@@ -6428,6 +6957,53 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
              span_avg_us > sum_avg_us ? span_avg_us - sum_avg_us : 0,
              gpu_profile_submissions_ / gpu_profile_frames_, frame.query_count,
              kMaxGpuTimestampQueriesPerFrame, breakdown);
@@ -3693,7 +2473,7 @@ index 69863ce..10faf49 100644
          std::memset(gpu_profile_bucket_us_, 0, sizeof(gpu_profile_bucket_us_));
          std::memset(gpu_profile_bucket_n_, 0, sizeof(gpu_profile_bucket_n_));
          gpu_profile_span_us_ = 0;
-@@ -6440,6 +7016,7 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+@@ -6442,6 +7018,7 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
      frame.buckets.clear();
      frame.bucket_start_queries.clear();
      frame.bucket_end_queries.clear();
@@ -3701,7 +2481,7 @@ index 69863ce..10faf49 100644
    }
  }
  
-@@ -6477,6 +7054,8 @@ uint32_t VulkanCommandProcessor::BeginGpuTimestampedDraw(rex::perf::DrawBucket b
+@@ -6479,6 +7056,8 @@ uint32_t VulkanCommandProcessor::BeginGpuTimestampedDraw(rex::perf::DrawBucket b
    frame.buckets.push_back(bucket);
    frame.bucket_start_queries.push_back(start_query);
    frame.bucket_end_queries.push_back(UINT32_MAX);
@@ -3710,7 +2490,7 @@ index 69863ce..10faf49 100644
    deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                                 gpu_timestamp_query_pool_,
                                                 frame.query_base + start_query);
-@@ -6487,6 +7066,256 @@ void VulkanCommandProcessor::EndGpuTimestampedDraw(uint32_t start_query) {
+@@ -6489,6 +7068,256 @@ void VulkanCommandProcessor::EndGpuTimestampedDraw(uint32_t start_query) {
    (void)start_query;
  }
  
@@ -3968,10 +2748,10 @@ index 69863ce..10faf49 100644
    active_occlusion_query_ = {};
    occlusion_query_cursor_ = 0;
 diff --git a/src/graphics/vulkan/native_rhi_vulkan.cpp b/src/graphics/vulkan/native_rhi_vulkan.cpp
-index 28fd5b0..cea6e92 100644
+index 9c0854d..d69efdf 100644
 --- a/src/graphics/vulkan/native_rhi_vulkan.cpp
 +++ b/src/graphics/vulkan/native_rhi_vulkan.cpp
-@@ -30,20 +30,33 @@
+@@ -30,21 +30,33 @@
  
  #include <algorithm>
  #include <chrono>
@@ -3982,7 +2762,7 @@ index 28fd5b0..cea6e92 100644
  #include <mutex>
  #include <string>
 +#include <thread>
-+#include <unordered_map>
+ #include <unordered_map>
  #include <unordered_set>
  #include <utility>
  #include <vector>
@@ -4005,20 +2785,7 @@ index 28fd5b0..cea6e92 100644
  namespace rex::graphics::vulkan {
  namespace {
  
-@@ -229,6 +242,12 @@ VkCompareOp ToVkCompare(nrhi::CompareFunc func) {
-       return VK_COMPARE_OP_LESS;
-     case nrhi::CompareFunc::kLessEqual:
-       return VK_COMPARE_OP_LESS_OR_EQUAL;
-+    case nrhi::CompareFunc::kGreater:
-+      return VK_COMPARE_OP_GREATER;
-+    case nrhi::CompareFunc::kGreaterEqual:
-+      return VK_COMPARE_OP_GREATER_OR_EQUAL;
-+    case nrhi::CompareFunc::kEqual:
-+      return VK_COMPARE_OP_EQUAL;
-     case nrhi::CompareFunc::kAlways:
-     default:
-       return VK_COMPARE_OP_ALWAYS;
-@@ -244,6 +263,7 @@ class NrDeviceVulkan;
+@@ -251,6 +263,7 @@ class NrDeviceVulkan;
  class NrBufferVulkan : public nrhi::Buffer {
   public:
    uint64_t size() const override { return size_; }
@@ -4026,7 +2793,7 @@ index 28fd5b0..cea6e92 100644
  
    VkBuffer buffer = VK_NULL_HANDLE;
    VmaAllocation allocation = VK_NULL_HANDLE;
-@@ -252,6 +272,8 @@ class NrBufferVulkan : public nrhi::Buffer {
+@@ -259,6 +272,8 @@ class NrBufferVulkan : public nrhi::Buffer {
    HeapKind heap = HeapKind::kDefault;
    nrhi::BufferBindClass bind_class = nrhi::BufferBindClass::kFull;
    bool device_local = false;  // memory-type DEVICE_LOCAL (diagnostics)
@@ -4035,7 +2802,7 @@ index 28fd5b0..cea6e92 100644
  };
  
  // Live-buffer placement totals (bimodal-FPS diagnosis): bytes of nrhi
-@@ -262,6 +284,8 @@ std::atomic<uint64_t> g_buf_bytes_upload_host{0};
+@@ -269,6 +284,8 @@ std::atomic<uint64_t> g_buf_bytes_upload_host{0};
  std::atomic<uint64_t> g_buf_bytes_default_dl{0};
  std::atomic<uint64_t> g_buf_bytes_default_host{0};
  
@@ -4044,7 +2811,7 @@ index 28fd5b0..cea6e92 100644
  class NrTextureVulkan : public nrhi::Texture {
   public:
    uint32_t width() const override { return desc.width; }
-@@ -283,6 +307,9 @@ class NrTextureVulkan : public nrhi::Texture {
+@@ -290,6 +307,9 @@ class NrTextureVulkan : public nrhi::Texture {
    VkImageView attachment_view = VK_NULL_HANDLE;
    bool attachment_view_owned = false;
    bool is_guest_output = false;
@@ -4054,23 +2821,15 @@ index 28fd5b0..cea6e92 100644
    // Latched pending clear, consumed as loadOp CLEAR at the next render pass
    // begin targeting this texture (or flushed as an empty CLEAR pass).
    bool pending_clear = false;
-@@ -297,7 +324,15 @@ class NrTextureVulkan : public nrhi::Texture {
+@@ -304,6 +324,7 @@ class NrTextureVulkan : public nrhi::Texture {
  class NrTextureViewVulkan : public nrhi::TextureView {
   public:
    VkImageView view = VK_NULL_HANDLE;
 +  bool owns_view = true;  // false only for the presenter-owned guest output view
    NrTextureVulkan* texture = nullptr;
-+  // Ids of the cached texture-table descriptor sets whose key holds this
-+  // view (render thread only), so destroying the view retires exactly those
-+  // sets instead of sweeping the whole cache. Ids of sets already retired
-+  // through another of their views go stale; they are skipped at the flush
-+  // and compacted away as the list grows.
-+  std::vector<uint64_t> table_set_ids;
-+  size_t table_set_ids_compact_at = 16;
- };
- 
- class NrBindingLayoutVulkan : public nrhi::BindingLayout {
-@@ -358,6 +393,8 @@ class NrPipelineVulkan : public nrhi::Pipeline {
+   // Ids of the cached texture-table descriptor sets whose key holds this
+   // view (render thread only), so destroying the view retires exactly those
+@@ -372,6 +393,8 @@ class NrPipelineVulkan : public nrhi::Pipeline {
    nrhi::DepthStateDesc depth;
    nrhi::CullMode cull = nrhi::CullMode::kNone;
    bool depth_clip = true;
@@ -4079,7 +2838,7 @@ index 28fd5b0..cea6e92 100644
    Format rtv_format = Format::kUnknown;
    Format dsv_format = Format::kUnknown;
    uint32_t sample_count = 1;
-@@ -370,11 +407,13 @@ class NrPipelineVulkan : public nrhi::Pipeline {
+@@ -384,11 +407,13 @@ class NrPipelineVulkan : public nrhi::Pipeline {
  // Per-frame render-thread CPU accounting for the backend's own work (the
  // app's timers cover RenderScene minus this layer; sustained multi-ms frames
  // here showed up as the "render=13ms, items=0.6ms" gap). Reported from
@@ -4094,7 +2853,7 @@ index 28fd5b0..cea6e92 100644
    };
    Bucket pass_open;
    Bucket flush_barriers;
-@@ -386,7 +425,14 @@ struct NrFrameProf {
+@@ -400,7 +425,14 @@ struct NrFrameProf {
    Bucket const_slice;
    Bucket pipeline_build;
    Bucket drain;
@@ -4110,7 +2869,7 @@ index 28fd5b0..cea6e92 100644
    uint64_t Total() const {
      return pass_open.us + flush_barriers.us + copies.us + table_miss.us + set0_miss.us +
             view_destroy.us + view_create.us + const_slice.us + pipeline_build.us + drain.us;
-@@ -395,22 +441,29 @@ struct NrFrameProf {
+@@ -409,22 +441,29 @@ struct NrFrameProf {
  
  class NrProfScope {
   public:
@@ -4148,7 +2907,7 @@ index 28fd5b0..cea6e92 100644
    void SetBindingLayout(nrhi::BindingLayout* layout) override;
    void SetPipeline(nrhi::Pipeline* pipeline) override;
    void SetRootConstants(uint32_t param, uint32_t count, const void* values,
-@@ -476,6 +529,8 @@ class NrCmdVulkan : public nrhi::Cmd {
+@@ -490,6 +529,8 @@ class NrCmdVulkan : public nrhi::Cmd {
    // Texture tables, by table index within the layout.
    NrTextureViewVulkan* table_views_[nrhi::kMaxBindingParams][nrhi::kMaxTextureTableSize] = {};
    bool table_dirty_[nrhi::kMaxBindingParams] = {};
@@ -4157,7 +2916,7 @@ index 28fd5b0..cea6e92 100644
  
    // Render target state.
    NrTextureVulkan* rt_color_ = nullptr;
-@@ -519,6 +574,7 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -533,6 +574,7 @@ class NrDeviceVulkan : public nrhi::Device {
      // Thread-safe allocator: nrhi creation APIs are called from decode
      // worker threads concurrently with the render thread.
      allocator_ = ui::vulkan::CreateVmaAllocator(vulkan_device_, /*externally_synchronized=*/false);
@@ -4165,7 +2924,7 @@ index 28fd5b0..cea6e92 100644
  
      // The internal root-constant ring UBO: kRingRegions regions cycled by
      // frame index (deeper than the CP's 3 frames in flight), persistently
-@@ -553,6 +609,16 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -567,6 +609,16 @@ class NrDeviceVulkan : public nrhi::Device {
      const VkDevice device = vulkan_device_->device();
      FlushDissolvedViews();
      DrainRetired(~0ull);
@@ -4182,7 +2941,7 @@ index 28fd5b0..cea6e92 100644
      for (auto& entry : set0_sets_) {
        dfn.vkFreeDescriptorSets(device, entry.second.pool, 1, &entry.second.set);
      }
-@@ -582,7 +648,7 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -596,7 +648,7 @@ class NrDeviceVulkan : public nrhi::Device {
            live_pipelines_.size(), live_shaders_.size());
      }
      for (NrTextureViewVulkan* v : live_views_) {
@@ -4191,7 +2950,7 @@ index 28fd5b0..cea6e92 100644
          dfn.vkDestroyImageView(device, v->view, nullptr);
        }
        delete v;
-@@ -662,6 +728,11 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -676,6 +728,11 @@ class NrDeviceVulkan : public nrhi::Device {
    // --- thread-safe creation / mapping ---
  
    nrhi::Buffer* CreateBuffer(const nrhi::BufferDesc& desc) override {
@@ -4203,7 +2962,7 @@ index 28fd5b0..cea6e92 100644
      VkBufferCreateInfo info = {};
      info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
      info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-@@ -841,6 +912,10 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -855,6 +912,10 @@ class NrDeviceVulkan : public nrhi::Device {
    void DestroyDeferred(nrhi::Buffer* buffer) override {
      if (buffer == nullptr) return;
      auto* b = static_cast<NrBufferVulkan*>(buffer);
@@ -4214,7 +2973,7 @@ index 28fd5b0..cea6e92 100644
      // Retire cached set-0 descriptor sets whose buffer tuple references this
      // buffer. set0_sets_ is render-thread-only, like the D3D12 backend's
      // bindings_: buffer destruction of bound buffers happens on the render
-@@ -907,10 +982,9 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -921,10 +982,9 @@ class NrDeviceVulkan : public nrhi::Device {
      if (view == nullptr) return;
      // Destruction is batched: the view object stays allocated (so its
      // address cannot be reused by a new view while stale cache keys still
@@ -4228,15 +2987,8 @@ index 28fd5b0..cea6e92 100644
      auto* v = static_cast<NrTextureViewVulkan*>(view);
      {
        std::lock_guard<std::mutex> lock(mutex_);
-@@ -921,34 +995,29 @@ class NrDeviceVulkan : public nrhi::Device {
- 
-   // Render thread, once per frame (and at device destruction): retire every
-   // cached texture descriptor set referencing a view destroyed since the
--  // last flush, then retire the views themselves.
-+  // last flush, then retire the views themselves. Each view indexes its own
-+  // sets, so the cost follows what was destroyed, not the cache size (the
-+  // cache grows with every texture combination a session draws; a full
-+  // sweep per flush grew into milliseconds per frame while streaming).
+@@ -939,6 +999,9 @@ class NrDeviceVulkan : public nrhi::Device {
+   // sets, so the cost follows what was destroyed, not the cache size.
    void FlushDissolvedViews() {
      if (dissolved_views_.empty()) return;
 +    // Clear logical validity BEFORE any descriptor retirement or view-address
@@ -4244,33 +2996,9 @@ index 28fd5b0..cea6e92 100644
 +    InvalidateTableLookupCache();
      NrProfScope prof_scope(prof_.view_destroy);
      const uint64_t submission = cp_->GetCurrentSubmission();
--    std::unordered_set<const NrTextureViewVulkan*> dissolved(dissolved_views_.begin(),
--                                                             dissolved_views_.end());
--    for (auto it = table_sets_.begin(); it != table_sets_.end();) {
--      bool references = false;
--      for (uint32_t i = 0; i < it->first.count; ++i) {
--        if (dissolved.count(it->first.views[i]) != 0) {
--          references = true;
--          break;
--        }
--      }
--      if (references) {
--        std::lock_guard<std::mutex> lock(mutex_);
--        RetireDescriptorSetLocked(it->second, submission);
--        it = table_sets_.erase(it);
--      } else {
--        ++it;
--      }
--    }
      std::lock_guard<std::mutex> lock(mutex_);
-     for (NrTextureViewVulkan* v : dissolved_views_) {
-+      for (uint64_t id : v->table_set_ids) {
-+        const auto it = table_sets_by_id_.find(id);
-+        if (it == table_sets_by_id_.end()) continue;  // retired through another view
-+        RetireDescriptorSetLocked(it->second->second, submission);
-+        table_sets_.erase(it->second);
-+        table_sets_by_id_.erase(it);
-+      }
+@@ -952,7 +1015,7 @@ class NrDeviceVulkan : public nrhi::Device {
+       }
        RetiredObject r;
        r.submission = submission;
 -      r.view = v->view;
@@ -4278,7 +3006,7 @@ index 28fd5b0..cea6e92 100644
        retired_.push_back(r);
        delete v;
      }
-@@ -985,6 +1054,44 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -989,6 +1052,44 @@ class NrDeviceVulkan : public nrhi::Device {
    nrhi::TextureView* CreateTextureView(nrhi::Texture* texture,
                                         const nrhi::TextureViewDesc& desc) override {
      NrProfScope prof_scope(prof_.view_create);
@@ -4323,7 +3051,7 @@ index 28fd5b0..cea6e92 100644
      auto* t = static_cast<NrTextureVulkan*>(texture);
      VkImageViewCreateInfo info = {};
      info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-@@ -1223,6 +1330,8 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1227,6 +1328,8 @@ class NrDeviceVulkan : public nrhi::Device {
      pipeline->depth = desc.depth;
      pipeline->cull = desc.cull;
      pipeline->depth_clip = desc.depth_clip;
@@ -4332,7 +3060,7 @@ index 28fd5b0..cea6e92 100644
      pipeline->rtv_format = desc.rtv_format;
      pipeline->dsv_format = desc.dsv_format;
      pipeline->sample_count = desc.sample_count;
-@@ -1268,20 +1377,20 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1272,20 +1375,20 @@ class NrDeviceVulkan : public nrhi::Device {
    // --- frame handling (called from the command processor) ---
  
    nrhi::Cmd* BeginFrame(VkImage guest_output_image, VkImageView guest_output_image_view,
@@ -4360,7 +3088,7 @@ index 28fd5b0..cea6e92 100644
        // Periodic VRAM budget attribution (bimodal-FPS diagnosis): log every
        // heap's VMA usage vs the driver-reported budget, flagging device-local.
        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
-@@ -1298,18 +1407,21 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1302,18 +1405,21 @@ class NrDeviceVulkan : public nrhi::Device {
                               (unsigned long long)(budgets[i].budget >> 20));
        }
        size_t retired_backlog = 0;
@@ -4384,7 +3112,7 @@ index 28fd5b0..cea6e92 100644
      }
      ring_region_base_ = uint32_t(frame_index_ % kRingRegions) * kRingRegionSize;
      ring_region_offset_ = 0;
-@@ -1325,10 +1437,11 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1329,10 +1435,11 @@ class NrDeviceVulkan : public nrhi::Device {
  
      NrTextureVulkan*& wrapper = guest_outputs_[guest_output_image];
      if (wrapper != nullptr &&
@@ -4399,7 +3127,7 @@ index 28fd5b0..cea6e92 100644
        // presenter-owned) and its framebuffers.
        DestroyGuestOutputWrapper(wrapper);
        wrapper = nullptr;
-@@ -1345,6 +1458,7 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1349,6 +1456,7 @@ class NrDeviceVulkan : public nrhi::Device {
        wrapper->attachment_view = guest_output_image_view;
        wrapper->attachment_view_owned = false;
        wrapper->is_guest_output = true;
@@ -4407,7 +3135,7 @@ index 28fd5b0..cea6e92 100644
        // The presenter keeps a small guest-output mailbox; evict wrappers of
        // images it has replaced.
        if (guest_outputs_.size() > 6) {
-@@ -1676,15 +1790,27 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1680,15 +1788,27 @@ class NrDeviceVulkan : public nrhi::Device {
    // Cached texture-table set for (per-param set layout, ordered view tuple)
    // with white-fallback substitution already applied by the caller.
    VkDescriptorSet GetTableSet(VkDescriptorSetLayout set_layout,
@@ -4437,34 +3165,15 @@ index 28fd5b0..cea6e92 100644
  
      NrProfScope prof_scope(prof_.table_miss);
      SetEntry entry;
-@@ -1705,7 +1831,25 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1727,6 +1847,7 @@ class NrDeviceVulkan : public nrhi::Device {
+         v->table_set_ids_compact_at = std::max<size_t>(16, v->table_set_ids.size() * 2);
+       }
      }
-     vulkan_device_->functions().vkUpdateDescriptorSets(vulkan_device_->device(), count, writes, 0,
-                                                        nullptr);
--    table_sets_.emplace(key, entry);
-+    const uint64_t id = next_table_set_id_++;
-+    table_sets_by_id_.emplace(id, table_sets_.emplace(key, entry).first);
-+    for (uint32_t i = 0; i < count; ++i) {
-+      NrTextureViewVulkan* v = views[i];
-+      bool repeat = v == nullptr;  // white fallback: device-owned, never dissolved
-+      for (uint32_t j = 0; j < i && !repeat; ++j) {
-+        repeat = views[j] == v;
-+      }
-+      if (repeat) continue;
-+      v->table_set_ids.push_back(id);
-+      if (v->table_set_ids.size() >= v->table_set_ids_compact_at) {
-+        // Long-lived views pick up ids of sets retired through other views;
-+        // drop those so the list tracks the live sets (amortized O(1)).
-+        std::erase_if(v->table_set_ids,
-+                      [&](uint64_t set_id) { return !table_sets_by_id_.contains(set_id); });
-+        v->table_set_ids_compact_at = std::max<size_t>(16, v->table_set_ids.size() * 2);
-+      }
-+    }
 +    if (lookup_stats != nullptr) RememberTableLookup(key, entry.set);
      return entry.set;
    }
  
-@@ -1720,6 +1864,38 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1741,6 +1862,38 @@ class NrDeviceVulkan : public nrhi::Device {
    std::vector<NrTextureVulkan*>& pending_clear_textures() { return pending_clear_textures_; }
  
   private:
@@ -4503,7 +3212,7 @@ index 28fd5b0..cea6e92 100644
    struct RetiredObject {
      uint64_t submission = 0;
      VkBuffer buffer = VK_NULL_HANDLE;
-@@ -1795,6 +1971,69 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1816,6 +1969,69 @@ class NrDeviceVulkan : public nrhi::Device {
      }
    };
  
@@ -4573,7 +3282,7 @@ index 28fd5b0..cea6e92 100644
    bool AllocateDescriptorSet(VkDescriptorSetLayout layout, SetEntry* out) {
      const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device_->functions();
      const VkDevice device = vulkan_device_->device();
-@@ -1846,32 +2085,88 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -1867,32 +2083,88 @@ class NrDeviceVulkan : public nrhi::Device {
      retired_.push_back(r);
    }
  
@@ -4679,7 +3388,7 @@ index 28fd5b0..cea6e92 100644
      RetireFramebuffersForView(wrapper->attachment_view);
      if (cmd_.rt_color_ == wrapper) cmd_.rt_color_ = nullptr;
      std::erase(pending_clear_textures_, wrapper);
-@@ -2028,6 +2323,9 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -2049,6 +2321,9 @@ class NrDeviceVulkan : public nrhi::Device {
      // winding is unchanged.
      raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
      raster.lineWidth = 1.0f;
@@ -4689,7 +3398,7 @@ index 28fd5b0..cea6e92 100644
  
      VkPipelineMultisampleStateCreateInfo multisample = {};
      multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-@@ -2130,6 +2428,14 @@ class NrDeviceVulkan : public nrhi::Device {
+@@ -2151,6 +2426,14 @@ class NrDeviceVulkan : public nrhi::Device {
    // destruction are thread-safe); the caches below are render-thread-only.
    std::mutex mutex_;
    std::vector<RetiredObject> retired_;
@@ -4704,17 +3413,7 @@ index 28fd5b0..cea6e92 100644
    // Every app-created object still alive (inserted at Create*, erased at
    // DestroyDeferred). The app holds its caches (meshes, texture store,
    // rings, PSOs) across the whole session and has no device-teardown
-@@ -2152,6 +2458,9 @@ class NrDeviceVulkan : public nrhi::Device {
-   std::vector<VkDescriptorPool> descriptor_pools_;
-   std::map<Set0Key, SetEntry> set0_sets_;
-   std::map<TableKey, SetEntry> table_sets_;
-+  // Live texture-table sets by id (NrTextureViewVulkan::table_set_ids).
-+  std::unordered_map<uint64_t, std::map<TableKey, SetEntry>::iterator> table_sets_by_id_;
-+  uint64_t next_table_set_id_ = 1;
-   std::vector<NrBindingLayoutVulkan*> layouts_;  // owned; no destroy API on the interface
-   std::map<VkImage, NrTextureVulkan*> guest_outputs_;
-   std::vector<NrTextureVulkan*> pending_clear_textures_;
-@@ -2175,6 +2484,8 @@ void NrCmdVulkan::ResetFrameState() {
+@@ -2199,6 +2482,8 @@ void NrCmdVulkan::ResetFrameState() {
    set0_bound_ = VK_NULL_HANDLE;
    std::memset(table_views_, 0, sizeof(table_views_));
    std::memset(table_dirty_, 0, sizeof(table_dirty_));
@@ -4723,7 +3422,7 @@ index 28fd5b0..cea6e92 100644
    rt_color_ = nullptr;
    rt_depth_ = nullptr;
    if (render_pass_open_) {
-@@ -2366,7 +2677,8 @@ bool NrCmdVulkan::EnsureDrawState() {
+@@ -2390,7 +2675,8 @@ bool NrCmdVulkan::EnsureDrawState() {
      if (p.kind != nrhi::BindingParamKind::kTextureTable) continue;
      if (!table_dirty_[p.table_index]) continue;
      VkDescriptorSet set = device->GetTableSet(layout_->table_layouts[p.table_index],
@@ -4733,7 +3432,7 @@ index 28fd5b0..cea6e92 100644
      if (set != VK_NULL_HANDLE) {
        cmd.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout_->pipeline_layout,
                                    p.set_index, 1, &set, 0, nullptr);
-@@ -2522,11 +2834,36 @@ void NrCmdVulkan::SetScissor(const nrhi::Rect& rect) {
+@@ -2546,11 +2832,36 @@ void NrCmdVulkan::SetScissor(const nrhi::Rect& rect) {
    device->cp()->deferred_command_buffer().CmdVkSetScissor(0, 1, &scissor);
  }
  
@@ -4770,7 +3469,7 @@ index 28fd5b0..cea6e92 100644
    VkBuffer vk_buffer = static_cast<NrBufferVulkan*>(buffer)->buffer;
    VkDeviceSize vk_offset = offset;
    device->cp()->deferred_command_buffer().CmdVkBindVertexBuffers(0, 1, &vk_buffer, &vk_offset);
-@@ -2534,6 +2871,7 @@ void NrCmdVulkan::SetVertexBuffer(nrhi::Buffer* buffer, uint64_t offset, uint32_
+@@ -2558,6 +2869,7 @@ void NrCmdVulkan::SetVertexBuffer(nrhi::Buffer* buffer, uint64_t offset, uint32_
  
  void NrCmdVulkan::SetIndexBuffer(nrhi::Buffer* buffer, uint64_t offset, uint32_t size_bytes) {
    (void)size_bytes;
@@ -4778,7 +3477,7 @@ index 28fd5b0..cea6e92 100644
    device->cp()->deferred_command_buffer().CmdVkBindIndexBuffer(
        static_cast<NrBufferVulkan*>(buffer)->buffer, offset, VK_INDEX_TYPE_UINT16);
  }
-@@ -2745,10 +3083,12 @@ void DestroyNativeRhiDevice(nrhi::Device* device) {
+@@ -2769,10 +3081,12 @@ void DestroyNativeRhiDevice(nrhi::Device* device) {
  
  nrhi::Cmd* NativeRhiBeginFrame(nrhi::Device* device, VkImage guest_output_image,
                                 VkImageView guest_output_image_view,
@@ -4919,165 +3618,11 @@ index c7be36d..263e492 100644
  void VulkanRenderTargetCache::DeferResolveClear(VulkanRenderTarget& render_target,
                                                  const Transfer::Rectangle& clear_rectangle,
                                                  uint64_t clear_value) {
-diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index a1f41cc..0a46d0b 100644
---- a/src/input/input_system.cpp
-+++ b/src/input/input_system.cpp
-@@ -16,6 +16,7 @@
- #include <string>
- #include <string_view>
- 
-+#include <rex/chrono/clock.h>
- #include <rex/cvar.h>
- #include <rex/dbg.h>
- #include <rex/input/flags.h>
-@@ -52,6 +53,9 @@ REXCVAR_DEFINE_STRING(menu_chord, "rb+start", "Input",
-                       "Controller chord that toggles the settings menu. Buttons joined by '+': "
-                       "a, b, x, y, lb, rb, l3, r3, back, start, dpad_up, dpad_down, dpad_left, "
-                       "dpad_right. Empty disables the chord.");
-+REXCVAR_DEFINE_BOOL(hid_player_one_follows_first_input, true, "Input",
-+                    "The first controller (or keyboard) used becomes player 1, the only player "
-+                    "with a signed-in profile, whatever slot the host gives it");
- REXCVAR_DEFINE_BOOL(hid_rumble_enabled, true, "Input", "Enable controller vibration");
- REXCVAR_DEFINE_UINT32(hid_rumble_min_motor_speed, 0x1000, "Input",
-                       "Minimum XInput motor speed forwarded to host controllers")
-@@ -144,6 +148,9 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
-                                       X_INPUT_CAPABILITIES* out_caps) {
-   SCOPE_profile_cpu_f("hid");
- 
-+  if (REXCVAR_GET(hid_player_one_follows_first_input)) {
-+    user_index = player_one_.Map(user_index);
-+  }
-   bool any_connected = false;
-   for (auto& driver : drivers_) {
-     X_RESULT result = driver->GetCapabilities(user_index, flags, out_caps);
-@@ -157,18 +164,19 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
-   return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
- }
- 
--X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
--  SCOPE_profile_cpu_f("hid");
--
--  bool any_connected = false;
-+bool InputSystem::MergeHostState(uint32_t host, X_INPUT_STATE* out_merged, bool* any_connected,
-+                                 bool* device_connected) {
-   bool first_result = true;
-   X_INPUT_STATE merged = {};
- 
-   for (auto& driver : drivers_) {
-     X_INPUT_STATE state = {};
--    X_RESULT result = driver->GetState(user_index, &state);
-+    X_RESULT result = driver->GetState(host, &state);
-     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
--      any_connected = true;
-+      *any_connected = true;
-+      if (!dynamic_cast<nop::NopInputDriver*>(driver.get())) {
-+        *device_connected = true;
-+      }
-     }
-     if (result == X_ERROR_SUCCESS) {
-       if (first_result) {
-@@ -198,8 +206,44 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-       }
-     }
-   }
-+  *out_merged = merged;
-+  return !first_result;
-+}
-+
-+X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
-+  SCOPE_profile_cpu_f("hid");
- 
--  if (first_result) {
-+  const bool follow = REXCVAR_GET(hid_player_one_follows_first_input);
-+  uint32_t host = follow ? player_one_.Map(user_index) : user_index;
-+  bool any_connected = false;
-+  bool device_connected = false;
-+  X_INPUT_STATE merged = {};
-+  bool have_state = MergeHostState(host, &merged, &any_connected, &device_connected);
-+
-+  if (follow && have_state && (!active_callback_ || active_callback_()) &&
-+      player_one_.ObserveButtons(host, static_cast<uint16_t>(merged.gamepad.buttons))) {
-+    if (host != 0) {
-+      REXLOG_WARN(
-+          "Input: the device in slot {} was used first and is now player 1 (slots 1 and {} "
-+          "swapped); only player 1 has a signed-in profile",
-+          host + 1, host + 1);
-+      // This poll asked for the pressing device's old player number. Answer
-+      // with slot 1's device instead, so the game never sees the press as
-+      // that player's; its next player-1 poll reads the pressing device.
-+      host = player_one_.Map(user_index);
-+      merged = {};
-+      any_connected = false;
-+      device_connected = false;
-+      have_state = MergeHostState(host, &merged, &any_connected, &device_connected);
-+    }
-+  }
-+  if (follow && user_index == 0 &&
-+      player_one_.ObservePlayerOneConnected(device_connected,
-+                                            rex::chrono::Clock::QueryHostUptimeMillis())) {
-+    REXLOG_WARN("Input: player 1's device disconnected; the next device used becomes player 1");
-+  }
-+
-+  if (!have_state) {
-     return any_connected ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
-   }
- 
-@@ -273,6 +317,9 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
-         filter_motor(static_cast<uint16_t>(vibration->right_motor_speed));
-   }
- 
-+  if (REXCVAR_GET(hid_player_one_follows_first_input)) {
-+    user_index = player_one_.Map(user_index);
-+  }
-   bool any_connected = false;
-   for (auto& driver : drivers_) {
-     X_RESULT result = driver->SetState(user_index, &filtered_vibration);
-@@ -290,13 +337,30 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
-                                    X_INPUT_KEYSTROKE* out_keystroke) {
-   SCOPE_profile_cpu_f("hid");
- 
-+  const bool follow = REXCVAR_GET(hid_player_one_follows_first_input);
-+  const uint32_t host = follow ? player_one_.Map(user_index) : user_index;
-   bool any_connected = false;
-   for (auto& driver : drivers_) {
--    X_RESULT result = driver->GetKeystroke(user_index, flags, out_keystroke);
-+    X_RESULT result = driver->GetKeystroke(host, flags, out_keystroke);
-     if (result != X_ERROR_DEVICE_NOT_CONNECTED) {
-       any_connected = true;
-     }
-     if (result == X_ERROR_SUCCESS || result == X_ERROR_EMPTY) {
-+      if (follow && result == X_ERROR_SUCCESS && out_keystroke) {
-+        // Drivers stamp the host slot; the game must see its player number.
-+        const uint32_t slot = out_keystroke->user_index;
-+        if ((static_cast<uint16_t>(out_keystroke->flags) & X_INPUT_KEYSTROKE_KEYDOWN) &&
-+            (!active_callback_ || active_callback_()) && player_one_.ObserveButtons(slot, 1) &&
-+            slot != 0) {
-+          REXLOG_WARN(
-+              "Input: the device in slot {} was used first and is now player 1 (slots 1 and {} "
-+              "swapped); only player 1 has a signed-in profile",
-+              slot + 1, slot + 1);
-+        }
-+        if (slot < PlayerOneMap::kSlots) {
-+          out_keystroke->user_index = static_cast<uint8_t>(player_one_.Map(slot));
-+        }
-+      }
-       return result;
-     }
-   }
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index 99caf39..4169989 100644
+index 2a36277..4169989 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
-@@ -11,6 +11,7 @@
- 
- #include <algorithm>
- #include <array>
-+#include <chrono>
- #include <filesystem>
- 
- #include <rex/assert.h>
-@@ -24,6 +25,11 @@
+@@ -25,6 +25,11 @@
  
  REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                        "Path to SDL gamecontroller mappings file");
@@ -5089,157 +3634,24 @@ index 99caf39..4169989 100644
  REXCVAR_DEFINE_UINT32(hid_sdl_rumble_duration_ms, 100, "Input",
                        "SDL rumble pulse duration for nonzero XInput vibration");
  
-@@ -92,7 +98,10 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
- 
-       // Initialize game controller subsystem
-       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
--        REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
-+        REXLOG_ERROR(
-+            "SDL: Failed to init gamepad subsystem: {}. Controller input will be "
-+            "unavailable for this session (keyboard/mouse may still work).",
-+            SDL_GetError());
-         return;
-       }
-       SDL_Gamepad_initialized_ = true;
-@@ -119,6 +128,13 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
-           }
-         }
-       }
-+      // Adopt whatever is already attached. SDL surfaces devices through
-+      // SDL_EVENT_GAMEPAD_ADDED only, so a controller that was present before
-+      // this subsystem came up, or a backend that never emits that event, would
-+      // otherwise stay invisible for the whole session.
-+      LogDeviceInventory();
-+      AdoptPresentControllers();
-+
-       REXLOG_INFO("SDL input driver initialized successfully");
-     });
-   }
-@@ -474,6 +490,19 @@ void SDLInputDriver::StopRumbleLocked(ControllerState& state) {
+@@ -751,7 +756,7 @@ void SDLInputDriver::QueueControllerUpdate() {
  }
  
- void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
-+  // The same physical device can be announced twice: the startup enumeration
-+  // sweep adopts whatever SDL already reports, and SDL's queued
-+  // SDL_EVENT_GAMEPAD_ADDED for that same instance is drained afterwards.
-+  // Without this guard the one pad ends up occupying two player slots, which
-+  // reads to the game as a second controller being connected. Skip devices we
-+  // already track, and do it before opening a handle so nothing is leaked.
-+  if (auto existing = GetControllerIndexFromInstanceID(event.cdevice.which)) {
-+    REXLOG_INFO(
-+        "SDL OnControllerDeviceAdded: instance {} is already tracked at player index "
-+        "{}, ignoring duplicate announcement.",
-+        static_cast<int>(event.cdevice.which), *existing);
-+    return;
-+  }
-   // Open the controller.
-   const auto controller = SDL_OpenGamepad(event.cdevice.which);
-   if (!controller) {
-@@ -710,6 +739,11 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
- }
- 
- void SDLInputDriver::QueueControllerUpdate() {
-+  // A controller connected after startup, or an SDL_EVENT_GAMEPAD_ADDED that
-+  // never arrived, would otherwise leave every slot empty for the whole
-+  // session. Sweep at most once per second, and only while a slot is free.
-+  MaybeAdoptPresentControllers();
-+
-   // Pump SDL events to ensure controller state is up to date.
-   bool is_queued = false;
-   sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
-@@ -721,6 +755,92 @@ void SDLInputDriver::QueueControllerUpdate() {
-   }
- }
- 
-+void SDLInputDriver::AdoptPresentControllers() {
+ void SDLInputDriver::AdoptPresentControllers() {
+-  if (!SDL_Gamepad_initialized_) {
 +  if (!SDL_Gamepad_initialized_ || !REXCVAR_GET(hid_sdl_adopt_present_controllers)) {
-+    return;
-+  }
-+  int gamepad_count = 0;
-+  SDL_JoystickID* gamepads = SDL_GetGamepads(&gamepad_count);
-+  std::vector<SDL_JoystickID> present;
-+  if (gamepads) {
-+    present.reserve(static_cast<size_t>(gamepad_count));
-+    for (int i = 0; i < gamepad_count; i++) {
-+      present.push_back(gamepads[i]);
-+    }
-+    SDL_free(gamepads);
-+  }
-+  if (present.empty()) {
-+    return;
-+  }
-+  for (SDL_JoystickID instance_id : present) {
-+    std::lock_guard<std::mutex> guard(controllers_mutex_);
-+    if (GetControllerIndexFromInstanceID(instance_id)) {
-+      continue;  // Already tracked.
-+    }
-+    // Route through the added-device path so slot picking, player index and
-+    // capability reporting stay identical to the event-driven path.
-+    SDL_Event synthetic{};
-+    synthetic.type = SDL_EVENT_GAMEPAD_ADDED;
-+    synthetic.cdevice.which = instance_id;
-+    OnControllerDeviceAddedLocked(synthetic);
-+  }
-+}
-+
-+void SDLInputDriver::MaybeAdoptPresentControllers() {
+     return;
+   }
+   int gamepad_count = 0;
+@@ -782,7 +787,7 @@ void SDLInputDriver::AdoptPresentControllers() {
+ }
+ 
+ void SDLInputDriver::MaybeAdoptPresentControllers() {
+-  if (!SDL_Gamepad_initialized_) {
 +  if (!SDL_Gamepad_initialized_ || !REXCVAR_GET(hid_sdl_adopt_present_controllers)) {
-+    return;
-+  }
-+  {
-+    std::lock_guard<std::mutex> guard(controllers_mutex_);
-+    bool has_free_slot = false;
-+    for (const auto& controller : controllers_) {
-+      if (!controller.sdl) {
-+        has_free_slot = true;
-+        break;
-+      }
-+    }
-+    if (!has_free_slot) {
-+      return;
-+    }
-+  }
-+  const uint64_t now_ms =
-+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-+                                std::chrono::steady_clock::now().time_since_epoch())
-+                                .count());
-+  if (last_adopt_ms_ != 0 && now_ms - last_adopt_ms_ < 1000) {
-+    return;
-+  }
-+  last_adopt_ms_ = now_ms;
-+  AdoptPresentControllers();
-+}
-+
-+void SDLInputDriver::LogDeviceInventory() const {
-+  int gamepad_count = 0;
-+  int joystick_count = 0;
-+  SDL_JoystickID* gamepads = SDL_GetGamepads(&gamepad_count);
-+  if (gamepads) {
-+    SDL_free(gamepads);
-+  }
-+  SDL_JoystickID* joysticks = SDL_GetJoysticks(&joystick_count);
-+  if (joysticks) {
-+    SDL_free(joysticks);
-+  }
-+  REXLOG_INFO("SDL HID inventory: {} gamepad(s) and {} joystick(s) visible to SDL.", gamepad_count,
-+              joystick_count);
-+  if (gamepad_count == 0 && joystick_count > 0) {
-+    REXLOG_WARN(
-+        "SDL HID: {} joystick(s) are visible but none is recognized as a gamepad, "
-+        "so controller input cannot be delivered. Supply mappings through the "
-+        "hid_mappings_file cvar (gamecontrollerdb.txt).",
-+        joystick_count);
-+  } else if (gamepad_count == 0) {
-+    REXLOG_WARN(
-+        "SDL HID: no gamepad and no joystick is visible to SDL. On Linux this "
-+        "usually means the SDL build in use cannot enumerate the device (no udev "
-+        "backend), or this user cannot read the input device nodes.");
-+  }
-+}
-+
- // Check if the analog inputs exceed their thresholds to become a button press
- // and build the bitfield.
- inline uint64_t SDLInputDriver::AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const {
+     return;
+   }
+   {
 diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
 index bfd3446..44a8ec6 100644
 --- a/src/kernel/xam/apps/xgi_app.cpp
@@ -5259,25 +3671,6 @@ index bfd3446..44a8ec6 100644
        auto old_value = kernel_state_->GetUserContext(user_index, context_id);
        kernel_state_->SetUserContext(user_index, context_id, context_value);
        rex::kernel::guest_presence::NotifyContext(user_index, context_id, context_value);
-diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
-index 578533b..34a62dd 100644
---- a/src/kernel/xam/xam_user.cpp
-+++ b/src/kernel/xam/xam_user.cpp
-@@ -539,6 +539,14 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
-   // Showing sign-in is a system-UI operation. It should not imply that a local
-   // profile has signed in; titles observe the UI notification and then continue
-   // along their signed-out path.
-+  // Only player 1 has a profile and nothing can sign one in here, so a title
-+  // that keeps asking is being played from another player number.
-+  static std::atomic<int> logged{0};
-+  if (logged.fetch_add(1, std::memory_order_relaxed) < 3) {
-+    REXLOG_WARN(
-+        "XamShowSigninUI: the game asked to sign in a profile; only player 1 has one (the "
-+        "first controller or keyboard used is player 1)");
-+  }
-   kernel_state->BroadcastNotification(0x00000009, 1);
-   ++xam_dialogs_shown_;
- 
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
 index ab2afbc..8ea4a81 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
@@ -5442,10 +3835,10 @@ index 73f5c99..709a459 100644
    // Fill the rest of the buffer with NOP packets.
    for (uint32_t i = offset; i < 64; i++) {
 diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
-index 67f7070..86e644f 100644
+index bfd0b16..59fe996 100644
 --- a/src/system/function_dispatcher.cpp
 +++ b/src/system/function_dispatcher.cpp
-@@ -23,6 +23,9 @@
+@@ -26,6 +26,9 @@
  #include <rex/system/function_dispatcher.h>
  #include <rex/system/thread_state.h>
  
@@ -5455,11 +3848,10 @@ index 67f7070..86e644f 100644
  namespace rex::runtime {
  
  namespace {
-@@ -34,7 +37,41 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+@@ -141,8 +144,42 @@ void LogGuestCall(PPCContext& ctx, uint8_t* base) {
  
  }  // namespace
  
--static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
 +// Reads a big-endian guest word; 0 outside the 32-bit guest space or below 64 KB.
 +static uint32_t TrapGuestWord(const uint8_t* base, uint64_t address) {
 +  if (!base || address < 0x10000 || address > 0xFFFFFFFCull) return 0;
@@ -5468,7 +3860,8 @@ index 67f7070..86e644f 100644
 +  return rex::byte_swap(value);
 +}
 +
-+static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
+ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
+   LogGuestCall(ctx, base);
 +  // The call site and what it called through: lr is the guest return address
 +  // of the failing bctrl/bctr; r3 is usually the object of a virtual call and
 +  // r11/r12/ctr the loaded vtable slot. The back chain (0(r1)) with each
@@ -5498,97 +3891,8 @@ index 67f7070..86e644f 100644
    REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
              ctx.last_indirect_target);
  }
-diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
-index 0c542aa..ef4437f 100644
---- a/src/system/xmemory.cpp
-+++ b/src/system/xmemory.cpp
-@@ -154,6 +154,12 @@ Memory::~Memory() {
-   physical_membase_ = nullptr;
- }
- 
-+namespace {
-+
-+constexpr size_t kGuestMappingLength = 0x120000000ull;
-+
-+}  // namespace
-+
- bool Memory::Initialize() {
-   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
- 
-@@ -193,6 +199,9 @@ bool Memory::Initialize() {
-     return false;
-   }
-   virtual_membase_ = mapping_base_;
-+  // Every guest-memory fault re-checks host page protection (MMIO handler);
-+  // keep that an in-memory lookup instead of a /proc/self/maps parse.
-+  rex::memory::RegisterProtectionShadow(mapping_base_, kGuestMappingLength);
-   physical_membase_ = mapping_base_ + 0x100000000ull;
-   // Prepare virtual heaps.
-   heaps_.v00000000.Initialize(this, virtual_membase_, memory::HeapType::kGuestVirtual, 0x00000000,
-@@ -342,12 +351,6 @@ static const struct {
-     },
- };
- 
--namespace {
--
--constexpr size_t kGuestMappingLength = 0x120000000ull;
--
--}  // namespace
--
- int Memory::MapViews(uint8_t* mapping_base) {
-   assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
- 
-diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index e60111b..4369788 100644
---- a/src/system/xthread.cpp
-+++ b/src/system/xthread.cpp
-@@ -36,8 +36,10 @@
- #include <rex/system/xthread.h>
- #include <rex/thread.h>
- 
--REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
--                    "Ignores game-specified thread priorities");
-+REXCVAR_DEFINE_BOOL(ignore_thread_priorities, false, "Kernel",
-+                    "Ignores game-specified thread priorities (Skate 3 raises its audio, "
-+                    "streaming and file threads; ignoring that leaves them at normal "
-+                    "priority against background load)");
- 
- REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
-                     "Ignores game-specified thread affinities");
-@@ -828,21 +830,28 @@ void XThread::SetPriority(int32_t increment) {
-   // sets its RwAudioCore Dac audio thread to 16 - flattening that to host
-   // normal made it lose its ~5ms deadline against the emulation threads,
-   // which surfaced as silent-block audio crackle).
-+  // (+2 is highest, as the comment says: Skate 3's simulation tick loop and
-+  // file threads ask +2; mapped to above normal they woke late under load.)
-   int32_t target_priority = 0;
--  if (increment >= 15) {
-+  if (increment >= 2) {
-     target_priority = rex::thread::ThreadPriority::kHighest;
-   } else if (increment >= 1) {
-     target_priority = rex::thread::ThreadPriority::kAboveNormal;
--  } else if (increment <= -15) {
-+  } else if (increment <= -2) {
-     target_priority = rex::thread::ThreadPriority::kLowest;
-   } else if (increment <= -1) {
-     target_priority = rex::thread::ThreadPriority::kBelowNormal;
-   } else {
-     target_priority = rex::thread::ThreadPriority::kNormal;
-   }
--  if (!REXCVAR_GET(ignore_thread_priorities)) {
-+  const bool apply = !REXCVAR_GET(ignore_thread_priorities);
-+  if (apply) {
-     thread_->set_priority(target_priority);
-   }
-+  if (increment != 0) {
-+    REXSYS_INFO("thread {} asks for priority {:+d} -> host {} ({})", thread_name_, increment,
-+                target_priority, apply ? "applied" : "ignored: ignore_thread_priorities");
-+  }
- }
- 
- void XThread::SetAffinity(uint32_t affinity) {
 diff --git a/src/ui/d3d12/d3d12_presenter.cpp b/src/ui/d3d12/d3d12_presenter.cpp
-index 146c021..59a85d3 100644
+index a8e9d95..2a5f8a8 100644
 --- a/src/ui/d3d12/d3d12_presenter.cpp
 +++ b/src/ui/d3d12/d3d12_presenter.cpp
 @@ -14,7 +14,11 @@
@@ -5719,7 +4023,7 @@ index 146c021..59a85d3 100644
    guest_output_resource_refresher_submission_tracker_.Shutdown();
    ui_submission_tracker_.Shutdown();
  #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
-@@ -709,6 +817,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+@@ -712,6 +820,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
    GuestOutputProperties guest_output_properties;
    GuestOutputPaintConfig guest_output_paint_config;
    Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
@@ -5727,7 +4031,7 @@ index 146c021..59a85d3 100644
    {
      PROFILE_SCOPE_COUNTER(kCpuD3D12PaintConsumeUs);
      uint32_t guest_output_mailbox_index;
-@@ -716,6 +825,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+@@ -719,6 +828,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
          guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
      if (guest_output_mailbox_index != UINT32_MAX) {
        guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
@@ -5735,7 +4039,7 @@ index 146c021..59a85d3 100644
      }
      // Incremented the reference count of the guest output resource - safe to
      // leave the consumer critical section now as everything here either will be
-@@ -1307,6 +1417,24 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
+@@ -1311,6 +1421,24 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
      PROFILE_SCOPE_COUNTER(kCpuD3D12PresentUs);
      present_result = paint_context_.swap_chain->Present(sync_interval, present_flags);
    }
@@ -5761,7 +4065,7 @@ index 146c021..59a85d3 100644
    // internally before the failure according to Jesse Natalie from the DirectX
    // Discord server.
 diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
-index 50a26d0..4f54345 100644
+index ea453ae..4f54345 100644
 --- a/src/ui/imgui_drawer.cpp
 +++ b/src/ui/imgui_drawer.cpp
 @@ -24,6 +24,7 @@
@@ -5772,25 +4076,20 @@ index 50a26d0..4f54345 100644
  #include <rex/ui/ui_event.h>
  #include <rex/ui/window.h>
  #include <rex/ui/windowed_app_context.h>
-@@ -387,7 +388,6 @@ void ImGuiDrawer::SetupFonts() {
-     // DirectWrite white-on-black edge
-     // profiles (identity was measurably thinner/dimmer). The *_on_light_
-     // variants below keep gamma 1.0 - dark-on-light needs no correction.
--    config.RasterizerGamma = 0.62f;
+@@ -381,6 +382,12 @@ void ImGuiDrawer::SetupFonts() {
+     config.OversampleV = 1;
+     config.PixelSnapH = false;
+     config.RasterizerMultiply = 1.0f;
++    // Light-on-dark coverage gamma (rexglue imgui patch): browsers blend text
++    // gamma-aware, which renders light glyphs on dark backgrounds fatter and
++    // brighter than plain sRGB alpha blending: alpha^0.62 matches
++    // DirectWrite white-on-black edge
++    // profiles (identity was measurably thinner/dimmer). The *_on_light_
++    // variants below keep gamma 1.0 - dark-on-light needs no correction.
      config.FontLoaderFlags = ImGuiFreeTypeBuilderFlags_NoHinting;
      ui_font_ = io.Fonts->AddFontFromMemoryCompressedBase85TTF(
          GetInterRegularCompressedBase85(), 18.0f, &config);
-@@ -406,9 +406,6 @@ void ImGuiDrawer::SetupFonts() {
-     // experiment read as "lighter, not sharper" in playtest. Kept as the
-     // per-polarity tuning knob.
-     config_on_light.RasterizerMultiply = 1.0f;
--    // Dark-on-light matches the browser with NO coverage curve (harness fit:
--    // identity beat every contrast/gamma variant once bake==draw size).
--    config_on_light.RasterizerGamma = 1.0f;
-     ui_font_on_light_ = io.Fonts->AddFontFromMemoryCompressedBase85TTF(
-         GetInterRegularCompressedBase85(), 18.0f, &config_on_light);
-     ui_font_semibold_on_light_ = io.Fonts->AddFontFromMemoryCompressedBase85TTF(
-@@ -502,6 +499,15 @@ void ImGuiDrawer::SetupFonts() {
+@@ -492,6 +499,15 @@ void ImGuiDrawer::SetupFonts() {
                (void*)io.Fonts, io.Fonts->Fonts.Size, (void*)ui_font_, (void*)ui_font_semibold_);
  }
  
@@ -5806,7 +4105,7 @@ index 50a26d0..4f54345 100644
  void ImGuiDrawer::SetupFontTexture() {
    if (font_texture_ || !immediate_drawer_) {
      return;
-@@ -908,6 +914,12 @@ void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
+@@ -898,6 +914,12 @@ void ImGuiDrawer::OnKey(KeyEvent& e, bool is_down) {
    // the game (typing a name must not toggle overlays or drive MnK input).
    // Releases always propagate so lower listeners can't get stuck keys.
    if (is_down && io.WantTextInput) {
@@ -6496,20 +4795,13 @@ index c22345f..551dca0 100644
          RowSpec row;
          row.kind = RowSpec::kEnum;
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 72d7c07..26ab2b4 100644
+index df2acc1..26ab2b4 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
-@@ -35,6 +35,33 @@
- REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
-                     "Allow presentation from non-UI thread");
+@@ -42,6 +42,26 @@ REXCVAR_DEFINE_UINT32(presenter_paint_request_reissue_ms, 250, "UI/Presenter",
+                       "the picture while the game keeps running")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
  
-+REXCVAR_DEFINE_UINT32(presenter_paint_request_reissue_ms, 250, "UI/Presenter",
-+                      "Re-issue a window paint request that has been pending for this many "
-+                      "milliseconds without the window painting (0 = never). Recovers from "
-+                      "paint requests dropped by the window system, which otherwise freeze "
-+                      "the picture while the game keeps running")
-+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-+
 +REXCVAR_DEFINE_UINT32(presenter_paint_backlog_skip_ms, 40, "UI/Presenter",
 +                      "When no window paint has taken a guest output image for this many "
 +                      "milliseconds while a newer one waits (the GPU is saturated by guest "
@@ -6533,7 +4825,7 @@ index 72d7c07..26ab2b4 100644
  REXCVAR_DEFINE_BOOL(presenter_strict_guest_output_backpressure, false, "UI/Presenter",
                      "Block guest output when it would replace an unpresented frame in the "
                      "presenter mailbox")
-@@ -296,11 +323,65 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
+@@ -303,11 +323,65 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
    return config;
  }
  
@@ -6599,12 +4891,12 @@ index 72d7c07..26ab2b4 100644
  void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
                                                [[maybe_unused]] bool statically_from_ui_thread) {
    rex::FatalError("Graphics device lost (probably due to an internal error)");
-@@ -474,6 +555,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
-   // for example.
-   if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
+@@ -483,8 +557,13 @@ void Presenter::PaintFromUIThread(bool force_paint) {
      do_paint = true;
-+    uint32_t reissues = ui_thread_paint_request_reissues_.exchange(0, std::memory_order_relaxed);
-+    if (reissues) {
+     uint32_t reissues = ui_thread_paint_request_reissues_.exchange(0, std::memory_order_relaxed);
+     if (reissues) {
+-      REXLOG_INFO("Presenter: window painting resumed after {} paint request re-issue(s)",
+-                  reissues);
 +      // Warning level, like the re-issue messages, so a stall's end shows in
 +      // the default log too.
 +      const uint64_t stall_ms = UIPaintStallMs();
@@ -6612,11 +4904,10 @@ index 72d7c07..26ab2b4 100644
 +      REXLOG_WARN("Presenter: window painting resumed after {} paint request re-issue(s), {} ms "
 +                  "without a paint",
 +                  reissues, stall_ms);
-+    }
+     }
    }
    PaintResult paint_result = PaintResult::kNotPresented;
-   bool request_repaint_at_tick = false;
-@@ -584,6 +675,59 @@ bool Presenter::RefreshGuestOutput(
+@@ -596,6 +675,59 @@ bool Presenter::RefreshGuestOutput(
    writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
    writable_properties.is_8bpc = false;
    bool is_active = writable_properties.IsActive();
@@ -6676,7 +4967,7 @@ index 72d7c07..26ab2b4 100644
    if (is_active) {
      if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
                                  frontbuffer_height, refresher, writable_properties.is_8bpc)) {
-@@ -646,7 +790,13 @@ bool Presenter::RefreshGuestOutput(
+@@ -658,7 +790,13 @@ bool Presenter::RefreshGuestOutput(
      guest_output_active_last_refresh_ = false;
    }
  
@@ -6691,7 +4982,7 @@ index 72d7c07..26ab2b4 100644
      const int32_t timeout_ms =
          REXCVAR_GET(presenter_strict_guest_output_backpressure_timeout_ms);
      std::unique_lock<std::mutex> producer_wait_lock(
-@@ -996,6 +1146,14 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+@@ -1008,6 +1146,14 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
      // UI thread.
      std::unique_lock<std::mutex> config_lock(guest_output_paint_config_mutex_);
      *paint_config_out = guest_output_paint_config_;
@@ -6706,7 +4997,7 @@ index 72d7c07..26ab2b4 100644
    }
  
    // Lock the mutex to make sure the image that will be acquired now is owned
-@@ -1537,6 +1695,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
+@@ -1549,6 +1695,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
    }
    surface_paint_connection_state_ = new_state;
    surface_paint_connection_has_implicit_vsync_ = false;
@@ -6714,94 +5005,19 @@ index 72d7c07..26ab2b4 100644
    surface_width_in_paint_connection_ = 0;
    surface_height_in_paint_connection_ = 0;
  }
-@@ -1619,10 +1778,45 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
-   if (force_ui_thread_paint_tick) {
-     ForceUIThreadPaintTick();
-   }
-+  const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-+                                       std::chrono::steady_clock::now().time_since_epoch())
-+                                       .count()) +
-+                          1;
-   if (ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed)) {
--    // Invalidation pending already, no need to do it twice.
--    return false;
-+    // Invalidation pending already, no need to do it twice - unless it has
-+    // been pending for so long that the window system has evidently dropped
-+    // it. Nothing else would ever clear ui_thread_paint_requested_ then, and
-+    // the picture would freeze for good while the guest keeps rendering.
-+    const uint32_t reissue_ms = REXCVAR_GET(presenter_paint_request_reissue_ms);
-+    if (!reissue_ms) {
-+      return false;
-+    }
-+    uint64_t requested_ms = ui_thread_paint_request_time_ms_.load(std::memory_order_relaxed);
-+    if (!requested_ms || now_ms - requested_ms < reissue_ms) {
-+      return false;
-+    }
-+    // Only one caller re-issues per interval.
-+    if (!ui_thread_paint_request_time_ms_.compare_exchange_strong(requested_ms, now_ms,
-+                                                                  std::memory_order_relaxed)) {
-+      return false;
-+    }
+@@ -1653,6 +1800,10 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
+                                                                   std::memory_order_relaxed)) {
+       return false;
+     }
 +    // The first re-issue of a stall still holds the original request time.
 +    uint64_t no_stall = 0;
 +    g_ui_paint_stall_since_ms.compare_exchange_strong(no_stall, requested_ms,
 +                                                      std::memory_order_relaxed);
-+    const uint32_t reissue =
-+        ui_thread_paint_request_reissues_.fetch_add(1, std::memory_order_relaxed) + 1;
-+    // 1, 2, 4, 8... so a long stall (such as a minimized window) doesn't spam.
-+    if (!(reissue & (reissue - 1))) {
-+      REXLOG_WARN(
-+          "Presenter: window paint request pending for {} ms without a paint, re-issuing "
-+          "(re-issue {} of this stall)",
-+          now_ms - requested_ms, reissue);
-+    }
-+    window_->RequestPaint();
-+    return true;
-   }
-+  ui_thread_paint_request_time_ms_.store(now_ms, std::memory_order_relaxed);
-   window_->RequestPaint();
-   return true;
- }
-diff --git a/src/ui/renderdoc_api.cpp b/src/ui/renderdoc_api.cpp
-index ce81e1b..e860589 100644
---- a/src/ui/renderdoc_api.cpp
-+++ b/src/ui/renderdoc_api.cpp
-@@ -10,8 +10,13 @@
-  */
- 
- #include <rex/logging.h>
-+#include <rex/platform.h>
- #include <rex/ui/renderdoc_api.h>
- 
-+#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
-+#include <dlfcn.h>
-+#endif
-+
- namespace rex {
- namespace ui {
- 
-@@ -20,6 +25,19 @@ std::unique_ptr<RenderDocAPI> RenderDocAPI::CreateIfConnected() {
- 
-   pRENDERDOC_GetAPI get_api = nullptr;
- 
-+#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
-+  // "Connected" means RenderDoc injected its library before we started. Only
-+  // accept a library that is already mapped: a plain dlopen would also load a
-+  // system-wide librenderdoc.so (SteamOS ships one in /usr/lib), which then
-+  // hooks the Vulkan entry points of every run, turns on GPU debug markers
-+  // and sits in the present path for no benefit.
-+  if (void* already = dlopen(platform::lib_names::kRenderDoc, RTLD_LAZY | RTLD_NOLOAD)) {
-+    dlclose(already);
-+  } else {
-+    return nullptr;
-+  }
-+#endif
-+
-   // Try to load the RenderDoc library. If RenderDoc is attached, the library
-   // should already be loaded into the process and this will increment the
-   // reference count. If not attached, the load will fail and we return nullptr.
+     const uint32_t reissue =
+         ui_thread_paint_request_reissues_.fetch_add(1, std::memory_order_relaxed) + 1;
+     // 1, 2, 4, 8... so a long stall (such as a minimized window) doesn't spam.
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 30ac56f..2365aa9 100644
+index 3f3d731..2365aa9 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -212,6 +212,7 @@ void LogLinuxRuntimeDiagnostics() {
@@ -6831,23 +5047,6 @@ index 30ac56f..2365aa9 100644
      TerminateProcess(GetCurrentProcess(), EXIT_SUCCESS);
  #else
      ssize_t written = write(STDERR_FILENO, msg, std::strlen(msg));
-@@ -417,7 +418,15 @@ bool ReXApp::SetupEnvironment() {
-                                         log_level_str, category_levels);
-   if (log_file_cvar.empty()) {
-     log_config.app_name = std::string(GetName());
--    log_config.log_dir = (exe_dir / "logs").string();
-+    // Prefer logs beside the app; if that folder is read-only (macOS app
-+    // translocation, DMG), fall back to the user data root.
-+    auto logs_dir = exe_dir / "logs";
-+    std::error_code logs_ec;
-+    std::filesystem::create_directories(logs_dir, logs_ec);
-+    if (logs_ec && !user_data_root_.empty()) {
-+      logs_dir = user_data_root_ / "logs";
-+    }
-+    log_config.log_dir = logs_dir.string();
-   }
- 
-   rex::InitLogging(log_config);
 diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
 index b404ec8..1266b1e 100644
 --- a/src/ui/vulkan/vulkan_presenter.cpp
@@ -7161,88 +5360,10 @@ index b404ec8..1266b1e 100644
    const auto timing_present_end = std::chrono::steady_clock::now();
    AccumulateAndMaybeLogPresentTiming(
        execute_ui_drawers, ElapsedUs(timing_acquire_start, timing_acquire_end),
-diff --git a/src/ui/window_gtk.cpp b/src/ui/window_gtk.cpp
-index 6cb9254..d2743a7 100644
---- a/src/ui/window_gtk.cpp
-+++ b/src/ui/window_gtk.cpp
-@@ -355,12 +355,16 @@ std::unique_ptr<Window> Window::Create(WindowedAppContext& app_context,
- 
- GTKWindow::GTKWindow(WindowedAppContext& app_context, const std::string_view title,
-                      uint32_t desired_logical_width, uint32_t desired_logical_height)
--    : Window(app_context, title, desired_logical_width, desired_logical_height) {
-+    : Window(app_context, title, desired_logical_width, desired_logical_height),
-+      paint_request_state_(std::make_shared<PaintRequestState>()) {
-+  paint_request_state_->window = this;
-   dpi_ = QueryWidgetDpi(nullptr);
- }
- 
- GTKWindow::~GTKWindow() {
-   EnterDestructor();
-+  // A paint idle callback may still be queued, make it a no-op.
-+  paint_request_state_->window = nullptr;
-   if (cursor_auto_hide_timer_) {
-     g_source_remove(cursor_auto_hide_timer_);
-     cursor_auto_hide_timer_ = 0;
-@@ -684,7 +688,54 @@ std::unique_ptr<Surface> GTKWindow::CreateSurfaceImpl(Surface::TypeFlags allowed
- }
- 
- void GTKWindow::RequestPaintImpl() {
--  gtk_widget_queue_draw(drawing_area_);
-+  // May be called from any thread - see PaintRequestState in the header.
-+  PaintRequestState& state = *paint_request_state_;
-+  bool expected = false;
-+  if (!state.pending.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
-+                                             std::memory_order_acquire)) {
-+    // Already queued, the queued paint will pick up the latest guest output.
-+    return;
-+  }
-+  // Default idle priority (the same as WindowedAppContext's deferred UI thread
-+  // functions), so continuous painting can't starve those, and input events
-+  // (default priority) are still handled first.
-+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, PaintRequestIdleCallback,
-+                  new std::shared_ptr<PaintRequestState>(paint_request_state_),
-+                  PaintRequestIdleDestroy);
-+}
-+
-+gboolean GTKWindow::PaintRequestIdleCallback(gpointer user_data) {
-+  PaintRequestState& state = **static_cast<std::shared_ptr<PaintRequestState>*>(user_data);
-+  // Clear before painting, so a request made during the paint queues another
-+  // one rather than being dropped.
-+  state.pending.store(false, std::memory_order_release);
-+  GTKWindow* window = state.window;
-+  if (!window || !window->drawing_area_) {
-+    return G_SOURCE_REMOVE;
-+  }
-+  // Don't paint into a window that isn't shown (unmapped or minimized). GTK
-+  // emits "draw" (DrawHandler) when it's shown again, and the presenter also
-+  // re-issues requests that stay pending for too long.
-+  if (!gtk_widget_is_drawable(window->drawing_area_)) {
-+    return G_SOURCE_REMOVE;
-+  }
-+  if (window->window_) {
-+    GdkWindow* gdk_window = gtk_widget_get_window(window->window_);
-+    if (gdk_window && (gdk_window_get_state(gdk_window) &
-+                       (GDK_WINDOW_STATE_ICONIFIED | GDK_WINDOW_STATE_WITHDRAWN))) {
-+      return G_SOURCE_REMOVE;
-+    }
-+  }
-+  if (window->batched_size_update_depth_) {
-+    window->batched_size_update_contained_draw_ = true;
-+  } else {
-+    window->OnPaint();
-+  }
-+  return G_SOURCE_REMOVE;
-+}
-+
-+void GTKWindow::PaintRequestIdleDestroy(gpointer user_data) {
-+  delete static_cast<std::shared_ptr<PaintRequestState>*>(user_data);
- }
- 
- void GTKWindow::HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver) {
 diff --git a/thirdparty/imgui b/thirdparty/imgui
-index cdda623..e0a2f6d 160000
+index 6d910d5..e0a2f6d 160000
 --- a/thirdparty/imgui
 +++ b/thirdparty/imgui
 @@ -1 +1 @@
--Subproject commit cdda62349d6068e906c2e0ee340d6ec31eedbb9c
+-Subproject commit 6d910d5487d11ca567b61c7824b0c78c569d62f0
 +Subproject commit e0a2f6dea98f76a793a6e62a2bdb7ee9b29f5add

@@ -4,6 +4,8 @@
 #include "skate3_install_paths.h"
 #include "skate3_setup_sources.h"
 #include "skate3_title_update_installer.h"
+#include "skate3_update_version.h"
+#include "skate3_version.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -193,6 +195,9 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
     if (rows_[0].ready) rows_[0].detail = "Already installed";
     rows_[2].ready = IsTitleUpdateInstalled(paths_.game_data_root);
     if (rows_[2].ready) { rows_[2].detail = "Verified and installed"; inputs_.verified_tu = paths_.game_data_root; }
+    // Since v0.3.0 the installation keeps the Skate 2 files an update needs.
+    use_saved_s2_ = update_.skate2_saved;
+    use_saved_dlc_ = update_.skate2_dlc_saved;
   }
   void Join() { if (worker_.joinable()) worker_.join(); }
   void Shutdown() {
@@ -322,19 +327,31 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
     const char* hints[] = {"Xbox 360 ISO or extracted disc folder", "Xbox 360 ISO or extracted disc folder",
         "Download the update or use your own file", "Optional  /  packages or extracted content",
         "Required  /  Throwback, Maloof and Fantasy Plaza"};
-    ImGui::BeginDisabled(busy_ || installed_);
+    ImGui::BeginDisabled(busy_ || installed_ || went_back_);
     // A city update shows only the sources the changed parts need.
     std::vector<int> visible;
     for (int i=0;i<5;++i)
-      if (!Updating() || (i==1 && update_.needs_skate2) || (i==4 && update_.needs_skate2_dlc))
+      if (!Updating() || (i==1 && update_.needs_skate2 && !use_saved_s2_) ||
+          (i==4 && update_.needs_skate2_dlc && !use_saved_dlc_))
         visible.push_back(i);
+    const bool go_back = GoBackOffered() && !visible.empty() && !installed_ && !went_back_;
     if (Updating()) {
+      const bool saved = (update_.needs_skate2 && use_saved_s2_) || (update_.needs_skate2_dlc && use_saved_dlc_);
       ImGui::SetCursorScreenPos(point(90,300.f+visible.size()*57.f+8.f));
       ImGui::PushTextWrapPos(point(1186,0).x);
-      ImGui::TextColored(ImVec4(.66f,.75f,.80f,1), "%s", visible.empty()
-          ? "No files are needed. Only the parts of the city that changed are updated."
-          : "Select the same files you used when you installed. Only the parts of the city that "
-            "changed are updated; your Skate 3 files, settings and saves stay as they are.");
+      ImGui::TextColored(ImVec4(.66f,.75f,.80f,1), "%s", !visible.empty()
+          ? "Select the same files you used when you installed. They are kept with your city this "
+            "time, so later updates won't ask for them again. Only the parts of the city that "
+            "changed are updated; your Skate 3 files, settings and saves stay as they are."
+          : saved ? "Nothing to select: the Skate 2 files kept with your city are used. Only the parts "
+                    "of the city that changed are updated."
+                  : "No files are needed. Only the parts of the city that changed are updated.");
+      if (go_back) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(.66f,.75f,.80f,1), "%s",
+            "Not ready to select your Skate 2 files? Go back to v0.2e: it starts with the city you "
+            "have now, and offers this update again when you start the game.");
+      }
       ImGui::PopTextWrapPos();
     }
     for (size_t slot=0;slot<visible.size();++slot) {
@@ -385,19 +402,26 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
                          ImVec2(1096*s,12*s), "");
     } else {
       const bool ready = Updating()
-          ? (!update_.needs_skate2 || rows_[1].ready) && (!update_.needs_skate2_dlc || rows_[4].ready)
+          ? (!update_.needs_skate2 || use_saved_s2_ || rows_[1].ready) &&
+                (!update_.needs_skate2_dlc || use_saved_dlc_ || rows_[4].ready)
           : rows_[0].ready && rows_[1].ready && rows_[2].ready && rows_[4].ready && rows_[3].error.empty();
-      ImGui::PushTextWrapPos(point(844,0).x);
+      ImGui::PushTextWrapPos(point(go_back ? 594 : 844,0).x);
       ImGui::TextColored(error_.empty()?ImVec4(.66f,.75f,.80f,1):ImVec4(.96f,.60f,.53f,1), "%s",
           error_.empty() ? installed_ ? (Updating() ? "Your city is up to date." : "Your city is ready.")
                                       : ready ? "All required files are ready." : "Add the required files to continue."
                          : error_.c_str());
       ImGui::PopTextWrapPos();
+      if (go_back) {
+        ImGui::SetCursorScreenPos(point(610,610));
+        if (ImGui::Button("Go back to v0.2e",ImVec2(244*s,44*s))) StartGoBack();
+      }
       ImGui::SetCursorScreenPos(point(864,610));
-      ImGui::BeginDisabled(!ready && !installed_);
+      ImGui::BeginDisabled(!ready && !installed_ && !went_back_);
       ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.18f,.49f,.37f,1));
-      if (ImGui::Button(installed_ ? "Start skating" : Updating() ? "Update city" : "Install",ImVec2(318*s,44*s))) {
-        if (installed_) { *finished_=true; Close(); }
+      if (ImGui::Button(went_back_ ? "Quit" : installed_ ? "Start skating" : Updating() ? "Update city" : "Install",
+                        ImVec2(318*s,44*s))) {
+        if (went_back_) { *finished_=false; Close(); }
+        else if (installed_) { *finished_=true; Close(); }
         else if (Updating()) StartUpdate();
         else {
           // The sky choice, then installation. Night is offered only when the
@@ -430,13 +454,46 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
     return false;
   }
   bool Updating() const { return !update_.components.empty(); }
+  // v0.3.x only: v0.3.0 asks once more for the Skate 2 files (it keeps them for later updates); a
+  // player not ready to select them can reinstall v0.2e, whose city they still have.
+  static constexpr const char* kGoBackTag = "v0.2e";
+  bool GoBackOffered() const {
+    update_version::Version v{};
+    return Updating() && update_version::ParseNumeric(SKATE3_VERSION_NUMERIC, v) && v[0] == 0 && v[1] == 3;
+  }
+  void StartGoBack() {
+    Job("Downloading v0.2e...", [this] {
+      std::string error;
+      if (!updater::CanInstallInPlace(error)) throw std::runtime_error(error);
+      updater::Release release;
+      if (!updater::FindRelease(kGoBackTag, release, error)) throw std::runtime_error(error);
+      std::atomic<int> phase{0};
+      if (!updater::DownloadAndInstall(release, copied_, total_, phase, error))
+        throw std::runtime_error(error);
+      REXLOG_INFO("New San Van update: went back to {}", release.display);
+      return [this] {
+        std::string error;
+        if (updater::Relaunch(error)) { *finished_ = false; Close(); return; }
+        went_back_ = true;  // v0.2e starts on the next launch
+        error_ = "v0.2e is installed. Close the game and start it again. " + error;
+      };
+    });
+  }
   void StartUpdate() {
     const auto input=inputs_; const auto paths=paths_; const auto components=update_.components;
-    Job("Updating New San Van. This may take a few minutes...", [this,input,paths,components] {
+    const bool used_saved=(update_.needs_skate2 && use_saved_s2_) || (update_.needs_skate2_dlc && use_saved_dlc_);
+    Job("Updating New San Van. This may take a few minutes...", [this,input,paths,components,used_saved] {
       std::string error; const bool ok=UpdateNewSanVan(input,paths,components,copied_,total_,error);
       if (!ok) REXLOG_ERROR("New San Van update failed: {}",error);
       else REXLOG_INFO("New San Van update completed ({})",JoinNsvComponents(components));
-      return [this,ok,error] { installed_=ok; error_=error; };
+      return [this,ok,error,used_saved] {
+        installed_=ok; error_=error;
+        // The kept Skate 2 files couldn't be used: ask for the originals.
+        if (!ok && used_saved) {
+          use_saved_s2_=use_saved_dlc_=false;
+          error_+=" Select your Skate 2 files to try again.";
+        }
+      };
     });
   }
   void StartInstall() {
@@ -509,6 +566,7 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
   std::array<Row,5> rows_{};
   bool busy_=false,installed_=false,background_attempted_=false;
   bool sky_step_=false,night_available_=false;
+  bool use_saved_s2_=false,use_saved_dlc_=false,went_back_=false;
   int sky_choice_=0;  // 0 = Skate 2 sky, 1 = Skate 3 sky, 2 = Night
   std::string status_,error_;
   std::thread worker_;
@@ -795,10 +853,12 @@ bool RunNewSanVanUpdate(rex::ui::WindowedAppContext& context, rex::ui::Window* w
                         rex::ui::ImGuiDrawer* drawer, const rex::PathConfig& paths,
                         const std::filesystem::path& settings_path, NsvStatus status) {
 #if defined(_WIN32)
-  auto finished=std::make_shared<bool>(false);
-  auto* dialog=new SetupDialog(drawer,paths,settings_path,finished,{},std::move(status));
-  RunModal(context,window,[&] { return *finished; });
-  if (!*finished) dialog->Shutdown();
+  auto finished=std::make_shared<bool>(false), closed=std::make_shared<bool>(false);
+  // closed: the dialog closed itself without finishing (it went back to v0.2e and restarted).
+  auto* dialog=new SetupDialog(drawer,paths,settings_path,finished,[closed](bool) { *closed=true; },
+                               std::move(status));
+  RunModal(context,window,[&] { return *finished || *closed; });
+  if (!*finished && !*closed) dialog->Shutdown();
   return *finished;
 #else
   return false;

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 CONTENT = '0000000000000000/454108E6'
 MENU_PACKAGE = '4E53564D4F442D4E455753414E56414E2D534B3245'
+GOALS_PACKAGE = '4E53564D4F442D474F414C532D534B322D4F545345'  # tools/build_skate2_goals.py PACKAGE_DIR
 DLC_STREAMS = ('DLC_School', 'DLC_Community_Center', 'DLC_Parkade')
 
 
@@ -35,7 +36,7 @@ COMPONENTS: tuple[Component, ...] = (
               needs_skate2=True, dependents=('city', 'dlc_maps')),
     Component('city', ('world-support-gvr-v1',),
               ('world-support-gvr-v1/BAM_COMPLETE_V2', 'world-support-gvr-v1/NAVIGATION_COMPLETE_V5'),
-              needs_skate2=True, dependents=('livingworld',)),
+              needs_skate2=True, dependents=('livingworld', 'area_looks')),
     Component('skyline', ('proxy-v1',), ('proxy-v1/manifest.json',), needs_skate2=True),
     Component('dlc_maps', ('dlc-maps-v1',),
               ('dlc-maps-v1/DLC_MAPS_COMPLETE_V1',
@@ -47,12 +48,28 @@ COMPONENTS: tuple[Component, ...] = (
               ('training-facility-v1/TRAINING_FACILITY_COMPLETE_V1',), needs_skate2=True),
     Component('audio', ('audio-v1',), ('audio-v1/AUDIO_COMPLETE_V2',),
               needs_skate2=True, needs_skate2_dlc=True, dependents=('menu',)),
-    Component('livingworld', ('livingworld-v1',), ('livingworld-v1/LIVINGWORLD_COMPLETE_V1',),
-              needs_skate2=True, dependents=('menu',)),
+    Component('livingworld', ('livingworld-v1',), ('livingworld-v1/LIVINGWORLD_COMPLETE_V2',),
+              needs_skate2=True, dependents=('menu', 'goals')),
     Component('jumbotron', ('jumbotron',), ('jumbotron/attract.s2jv',), needs_skate2=True),
-    Component('menu', ('nsv_spawns.txt', f'CONTENT/00000002/{MENU_PACKAGE}',
+    # The New San Van records package: Locations, extra playable skaters, peds, goal givers.
+    Component('menu', ('nsv_spawns.txt', 'extra_skaters.txt', 'ped_tints.txt',
+                       f'CONTENT/00000002/{MENU_PACKAGE}',
                        f'CONTENT/Headers/00000002/{MENU_PACKAGE}.header'),
               ('nsv_spawns.txt', f'CONTENT/00000002/{MENU_PACKAGE}/newsanvan_00000000.big')),
+    # Skate 2's pedestrian animation bank in Skate 3's miscload.big (bench sitting), and the same copy
+    # with Skate 2's guard patrol states in the pedestrian AI graph.
+    Component('ped_anims', ('ped-anims-v1',), ('ped-anims-v1/PED_ANIMS_COMPLETE_V1',),
+              needs_skate2=True, dependents=('guard_patrols',)),
+    Component('guard_patrols', ('guard-patrols-v1',), ('guard-patrols-v1/GUARD_PATROLS_COMPLETE_V1',),
+              needs_skate2=True),
+    # Skate 2's area-to-area colour, fog, sky, exposure and bloom, painted over the city cells.
+    Component('area_looks', ('area-looks-v1',), ('area-looks-v1/AREA_LOOKS_COMPLETE_V1',),
+              needs_skate2=True),
+    # Skate 2's goals (New San Van and the DLC maps): records package, intros, cameras, routes.
+    Component('goals', ('goals-v1', f'CONTENT/00000002/{GOALS_PACKAGE}',
+                        f'CONTENT/Headers/00000002/{GOALS_PACKAGE}.header'),
+              ('goals-v1/GOALS_COMPLETE_V1', f'CONTENT/00000002/{GOALS_PACKAGE}/nsvgoals_00000000.big'),
+              needs_skate2=True, needs_skate2_dlc=True),
 )
 BY_ID = {c.id: c for c in COMPONENTS}
 ORDER = tuple(c.id for c in COMPONENTS)

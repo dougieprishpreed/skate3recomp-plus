@@ -12,6 +12,7 @@
 #include <rex/logging.h>
 #include <rex/ui/presenter.h>
 
+#include "skate3_benchmark.h"
 #include "skate3_native_scene.h"
 #include "skate3_demo_path.h"
 
@@ -1307,6 +1308,9 @@ void NativeDebugDialog::OnDraw(ImGuiIO& io) {
                            "native output is active (perf). Small-surface passes "
                            "(lightmap page composition) always run."));
 
+  if (ImGui::CollapsingHeader("Benchmark", ImGuiTreeNodeFlags_DefaultOpen)) {
+    skate3::benchmark::DrawDebugDialogSection();
+  }
   if (ImGui::CollapsingHeader("Showcase & capture",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
     DrawShowcaseCaptureSection();

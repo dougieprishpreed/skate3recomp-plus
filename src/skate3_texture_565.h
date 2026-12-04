@@ -12,6 +12,6 @@ inline void Decode565(uint16_t v, uint8_t* rgba) {
   rgba[0] = uint8_t((x << 3) | (x >> 2));
   rgba[1] = uint8_t((y << 2) | (y >> 4));
   rgba[2] = uint8_t((z << 3) | (z >> 2));
-  rgba[3] = rgba[2]; // k_5_6_5's guest W is Z, matching the 2D RGBB view.
+  rgba[3] = rgba[2];  // k_5_6_5's guest W is Z, matching the 2D RGBB view.
 }
-}
+}  // namespace skate3::texture

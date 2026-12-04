@@ -4,6 +4,7 @@
 // cross-thread state lives in skate3_native_scene_state.h.
 
 #include "skate3_jumbotron.h"
+#include "skate3_benchmark.h"
 #include "skate3_native_debug_dialog.h"
 #include "skate3_native_scene.h"
 #include "skate3_perf_recorder.h"
@@ -187,6 +188,7 @@ REXCVAR_DECLARE(bool, skate3_skate2_local_indoor_lighting);
 REXCVAR_DECLARE(bool, skate3_skate2_native_occlusion);
 REXCVAR_DECLARE(bool, async_shader_compilation);
 REXCVAR_DECLARE(bool, native_render_suppress_emulated_draws);
+REXCVAR_DECLARE(int32_t, native_render_targeted_readback_min_interval_ms);
 REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_2d);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_backface_cull);
@@ -254,6 +256,7 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_haze);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_showcase);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_sort_opaque);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_splines);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_spline_gamma_layer);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_crowds);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_particles);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_ssao);
@@ -341,6 +344,8 @@ bool NightGrade(float grade[3]) {
 }
 
 namespace {
+
+constexpr nrhi::Format kSplineLayerFormat = nrhi::Format::kR16G16B16A16_FLOAT;
 
 // Retire a guest texture's GPU resources AND its view. Destruction is
 // deferred inside the RHI against the CURRENT submission; the `submission`
@@ -4007,9 +4012,10 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     // In-world spline pipelines: drawn inside the scene pass (MSAA sample
     // count, depth test LESS_EQUAL, no z-write) with the game's own blend
     // states (spline.xml): darken = straight alpha, default = additive.
-    // Under HDR the pixel shaders encode through the tone chain's inverse
-    // (SplineOut) so the host tonemap restores the authored look.
-    for (nrhi::Pipeline** p : {&g_r.pso_spline_darken, &g_r.pso_spline_default}) {
+    // HDR accumulates gamma-space colour and darken coverage separately
+    // from scene lighting, then composites after tone mapping.
+    for (nrhi::Pipeline** p : {&g_r.pso_spline_darken, &g_r.pso_spline_default,
+                              &g_r.pso_spline_composite}) {
       if (*p != nullptr) {
         device->DestroyDeferred(*p);
         *p = nullptr;
@@ -4018,31 +4024,34 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     // SHOWCASE=1 compiles the blackout gate in (see spline.hlsl
     // SplineVisible); like the scene family, the variant follows the
     // showcase swap so normal sessions carry no gate at all.
-    nrhi::ShaderMacro sp_defs[3];
+    nrhi::ShaderMacro sp_defs[4];
     uint32_t sp_def_count = 0;
+    std::string sp_variant;
+    const auto sp_define = [&](const char* name) {
+      sp_defs[sp_def_count++] = {name, "1"};
+      sp_variant += (sp_variant.empty() ? "" : ";") + std::string(name) + "=1";
+    };
     if (g_r.hdr_active) {
-      sp_defs[sp_def_count++] = {"HDR", "1"};
+      sp_define("HDR");
     }
     if (g_r.showcase_shaders) {
-      sp_defs[sp_def_count++] = {"SHOWCASE", "1"};
+      sp_define("SHOWCASE");
+    }
+    if (g_r.spline_gamma_layer) {
+      sp_define("SPLINE_LAYER");
     }
     sp_defs[sp_def_count] = {nullptr, nullptr};
-    char sp_variant[24];
-    std::snprintf(sp_variant, sizeof(sp_variant), "%s%s%s",
-                  g_r.hdr_active ? "HDR=1" : "",
-                  g_r.hdr_active && g_r.showcase_shaders ? ";" : "",
-                  g_r.showcase_shaders ? "SHOWCASE=1" : "");
     nrhi::Shader* svs = device->CreateShader(
         MakeShaderDesc(nrhi::ShaderStage::kVertex, "spline.hlsl",
                        kShaderSplineSource, "vs_main", nullptr, ""));
     nrhi::Shader* spd = device->CreateShader(
         MakeShaderDesc(nrhi::ShaderStage::kPixel, "spline.hlsl",
                        kShaderSplineSource, "ps_default",
-                       sp_def_count != 0 ? sp_defs : nullptr, sp_variant));
+                       sp_def_count != 0 ? sp_defs : nullptr, sp_variant.c_str()));
     nrhi::Shader* spk = device->CreateShader(
         MakeShaderDesc(nrhi::ShaderStage::kPixel, "spline.hlsl",
                        kShaderSplineSource, "ps_darken",
-                       sp_def_count != 0 ? sp_defs : nullptr, sp_variant));
+                       sp_def_count != 0 ? sp_defs : nullptr, sp_variant.c_str()));
     if (svs == nullptr || spd == nullptr || spk == nullptr) {
       REXLOG_ERROR("native-scene: spline shader compile failed");
       g_r.failed = true;
@@ -4064,8 +4073,9 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     sp.input_elements = input_spline;
     sp.input_element_count = 3;
     sp.vertex_stride = 28;
-    sp.rtv_format = g_r.hdr_active ? g_r.hdr_scene_format
-                                   : context.guest_output->format();
+    sp.rtv_format = g_r.spline_layer_active ? kSplineLayerFormat
+                    : g_r.hdr_active             ? g_r.hdr_scene_format
+                                                 : context.guest_output->format();
     sp.dsv_format = nrhi::Format::kD32_FLOAT;
     sp.sample_count = g_r.msaa;
     sp.blend.enable = true;
@@ -4075,14 +4085,16 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
     sp.ps = spk;
     sp.blend.src = nrhi::BlendFactor::kSrcAlpha;
     sp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
-    sp.blend.src_alpha = nrhi::BlendFactor::kSrcAlpha;
+    sp.blend.src_alpha = g_r.spline_layer_active ? nrhi::BlendFactor::kOne
+                                                : nrhi::BlendFactor::kSrcAlpha;
     sp.blend.dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
     g_r.pso_spline_darken = device->CreateGraphicsPipeline(sp);
     // default pass: additive glow.
     sp.ps = spd;
     sp.blend.src = nrhi::BlendFactor::kOne;
     sp.blend.dst = nrhi::BlendFactor::kOne;
-    sp.blend.src_alpha = nrhi::BlendFactor::kOne;
+    sp.blend.src_alpha = g_r.spline_layer_active ? nrhi::BlendFactor::kZero
+                                                : nrhi::BlendFactor::kOne;
     sp.blend.dst_alpha = nrhi::BlendFactor::kOne;
     g_r.pso_spline_default = device->CreateGraphicsPipeline(sp);
     device->DestroyDeferred(svs);
@@ -4093,6 +4105,72 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
       g_r.failed = true;
       return false;
     }
+    if (g_r.spline_layer_active) {
+      const std::string samples = std::to_string(g_r.msaa);
+      const std::string variant = "SAMPLES=" + samples;
+      const nrhi::ShaderMacro defs[] = {{"SAMPLES", samples.c_str()}, {nullptr, nullptr}};
+      nrhi::Shader* cvs = device->CreateShader(
+          MakeShaderDesc(nrhi::ShaderStage::kVertex, "outline.hlsl",
+                         kOutlineShaderSource, "vs_main", nullptr, ""));
+      nrhi::Shader* cps = device->CreateShader(
+          MakeShaderDesc(nrhi::ShaderStage::kPixel, "spline.hlsl",
+                         kShaderSplineSource, "ps_composite", defs, variant.c_str()));
+      if (cvs == nullptr || cps == nullptr) {
+        if (cvs != nullptr) device->DestroyDeferred(cvs);
+        if (cps != nullptr) device->DestroyDeferred(cps);
+        REXLOG_ERROR("native-scene: spline composite shader compile failed");
+        g_r.failed = true;
+        return false;
+      }
+      nrhi::GraphicsPipelineDesc cp;
+      cp.layout = g_r.layout;
+      cp.vs = cvs;
+      cp.ps = cps;
+      cp.rtv_format = context.guest_output->format();
+      cp.cull = nrhi::CullMode::kNone;
+      cp.blend.enable = true;
+      cp.blend.src = nrhi::BlendFactor::kOne;
+      cp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
+      cp.blend.src_alpha = nrhi::BlendFactor::kZero;
+      cp.blend.dst_alpha = nrhi::BlendFactor::kOne;
+      g_r.pso_spline_composite = device->CreateGraphicsPipeline(cp);
+      device->DestroyDeferred(cvs);
+      device->DestroyDeferred(cps);
+      if (g_r.pso_spline_composite == nullptr) {
+        REXLOG_ERROR("native-scene: spline composite PSO creation failed");
+        g_r.failed = true;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool EnsureSplineLayer(const NativeGuestOutputRenderContext& context) {
+  if (g_r.spline_layer_srv != nullptr) {
+    return true;
+  }
+  nrhi::TextureDesc desc;
+  desc.width = context.guest_output_width;
+  desc.height = context.guest_output_height;
+  desc.format = kSplineLayerFormat;
+  desc.sample_count = g_r.msaa;
+  desc.usage = nrhi::kTextureUsageRenderTarget;
+  desc.initial_state = nrhi::ResourceState::kRenderTarget;
+  g_r.spline_layer = context.device->CreateTexture(desc);
+  if (g_r.spline_layer != nullptr) {
+    nrhi::TextureViewDesc vd;
+    vd.dimension = g_r.msaa > 1 ? nrhi::ViewDimension::k2DMS : nrhi::ViewDimension::k2D;
+    g_r.spline_layer_srv = context.device->CreateTextureView(g_r.spline_layer, vd);
+  }
+  if (g_r.spline_layer_srv == nullptr) {
+    if (g_r.spline_layer != nullptr) {
+      context.device->DestroyDeferred(g_r.spline_layer);
+      g_r.spline_layer = nullptr;
+    }
+    REXLOG_ERROR("native-scene: spline layer creation failed");
+    g_r.failed = true;
+    return false;
   }
   return true;
 }
@@ -5119,6 +5197,14 @@ bool EnsureOutputSizedTargets(const NativeGuestOutputRenderContext& context) {
       g_r.targets_hdr != g_r.hdr_active ||
       g_r.targets_scene_fmt != want_scene_fmt ||
       g_r.targets_msaa != g_r.msaa) {
+    if (g_r.spline_layer_srv != nullptr) {
+      device->DestroyDeferred(g_r.spline_layer_srv);
+      g_r.spline_layer_srv = nullptr;
+    }
+    if (g_r.spline_layer != nullptr) {
+      device->DestroyDeferred(g_r.spline_layer);
+      g_r.spline_layer = nullptr;
+    }
     if (g_r.depth) {
       // The AO/SSR/volumetric scene-depth SRVs alias this texture and
       // re-point on pointer identity; heap reuse can hand the NEW depth
@@ -5337,8 +5423,9 @@ bool EnsurePipeline(const NativeGuestOutputRenderContext& context) {
   uint32_t msaa_want =
       msaa_req >= 8 ? 8u : msaa_req >= 4 ? 4u : msaa_req >= 2 ? 2u : 1u;
   msaa_want = device->GetSupportedSampleCount(scene_fmt_want, msaa_want);
+  const bool spline_gamma_want = REXCVAR_GET(skate3_native_render_scene_spline_gamma_layer);
   if (!g_r.pso || g_r.rtv_format != context.guest_output->format() ||
-      g_r.hdr_active != hdr_want ||
+      g_r.hdr_active != hdr_want || g_r.spline_gamma_layer != spline_gamma_want ||
       (hdr_want && g_r.hdr_scene_format != hdr_fmt_want) ||
       g_r.msaa != msaa_want ||
       g_r.showcase_shaders != g_r.showcase_shaders_want) {
@@ -5355,6 +5442,8 @@ bool EnsurePipeline(const NativeGuestOutputRenderContext& context) {
       g_r.pfx_ready = false;
     }
     g_r.hdr_active = hdr_want;
+    g_r.spline_gamma_layer = spline_gamma_want;
+    g_r.spline_layer_active = hdr_want && spline_gamma_want;
     g_r.hdr_scene_format = hdr_fmt_want;
     g_r.msaa = msaa_want;
     g_r.showcase_shaders = g_r.showcase_shaders_want;
@@ -6402,6 +6491,51 @@ bool g_loading_native_frame = false;
 // loading screen, so yielding there would flash the stale pre-load frame.
 bool g_loading_hold = false;
 
+bool PortraitMenuActive() {
+  constexpr uint32_t kFrontEndManagerPtr = 0x830CFE14;
+  constexpr uint32_t kTeamScreen = 63;
+  constexpr uint32_t kNewTeamScreen = 67;
+  constexpr uint32_t kImportScreen = 68;
+  constexpr uint32_t kStackEntrySize = 20;
+  uint8_t* base = g_guest_base.load(std::memory_order_relaxed);
+  uint32_t mgr = 0, beg = 0, end = 0, screen = 0;
+
+  if (base == nullptr ||
+      !GuestTryLoadU32(base, kFrontEndManagerPtr, &mgr) || mgr == 0 ||
+      !GuestTryLoadU32(base, mgr + 0x210, &beg) ||
+      !GuestTryLoadU32(base, mgr + 0x214, &end) || beg >= end ||
+      end - beg > kStackEntrySize * 16 ||
+      (end - beg) % kStackEntrySize != 0 ||
+      !GuestTryLoadU32(base, end - kStackEntrySize, &screen)) {
+    return false;
+  }
+
+  return screen == kTeamScreen || screen == kNewTeamScreen ||
+         screen == kImportScreen;
+}
+
+void UpdatePortraitReadback() {
+  // Portraits CPU-encode one-shot resolves. Throttling can skip their final
+  // frame and cache a blank image until the preset is regenerated.
+  static bool s_readback_forced = false;
+  static int32_t s_readback_saved = 0;
+  const bool portrait_menu =
+      rex::kernel::guest_presence::GameplayContextValue() == 0 &&
+      PortraitMenuActive();
+
+  if (portrait_menu && !s_readback_forced) {
+    s_readback_saved = REXCVAR_GET(native_render_targeted_readback_min_interval_ms);
+    REXCVAR_SET(native_render_targeted_readback_min_interval_ms, 0);
+    s_readback_forced = true;
+    REXLOG_INFO("native-scene: portrait readback throttle disabled");
+  } else if (!portrait_menu && s_readback_forced) {
+    REXCVAR_SET(native_render_targeted_readback_min_interval_ms, s_readback_saved);
+    s_readback_forced = false;
+    REXLOG_INFO("native-scene: portrait readback throttle restored ({} ms)",
+                s_readback_saved);
+  }
+}
+
 // Drops every static sun-map caster record with its bounds, index, pending
 // additions and any rebuild in progress (indices would dangle).
 void ClearStaticCasterCache() {
@@ -6430,6 +6564,7 @@ bool YieldForMenus(const NativeGuestOutputRenderContext& context) {
   // in-place rewrites of UI textures (the one-shot skater-portrait resolves)
   // heal within a couple of frames instead of up to 16.
   g_in_menus_frame.store(in_menus, std::memory_order_relaxed);
+
   if (!in_menus) {
     s_seen_gameplay = true;
   }
@@ -10349,6 +10484,7 @@ static void LogShadowProbe(const FrameScene& scene) {
 }
 
 bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_data*/) {
+  UpdatePortraitReadback();
   if (!SceneEnabled() ||
       (context.backend != NativeGuestOutputBackend::kD3D12 &&
        context.backend != NativeGuestOutputBackend::kVulkan)) {
@@ -10834,7 +10970,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     LogShadowProbe(scene);
     DumpShadowState(scene, light.marker, frame_number);
   }
-  g_pw_shadow.Add(perf_ns_since(shadow_t0));
+  const uint64_t shadow_ns = perf_ns_since(shadow_t0);
+  g_pw_shadow.Add(shadow_ns);
   cmd->ProfileRegion(nrhi::ProfileStage::kMain);
   // Scene-level flicker probe: the shadow cascade rows (or validity/readiness)
   // returning EXACTLY to the previous-but-one frame's state; hair samples the
@@ -11817,7 +11954,27 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                  : (g_in_menus_frame.load(std::memory_order_relaxed) ? 2ull
                                                                      : 16ull));
         const uint64_t fp = SampleProbeFingerprint(base, e);
-        const bool fp_new = fp != 0 && fp != e.payload_fp;
+        const bool fp_changed = fp != 0 && fp != e.payload_fp;
+        bool fp_new = false;
+        if (fp_changed) {
+          if (e.pending_payload_fp == fp) {
+            if (e.pending_payload_confirmations < 2) {
+              ++e.pending_payload_confirmations;
+            }
+          } else {
+            e.pending_payload_fp = fp;
+            e.pending_payload_confirmations = 1;
+          }
+          fp_new = e.pending_payload_confirmations >= 2;
+          if (!fp_new) {
+            // Verify the candidate promptly. This keeps a completed stream
+            // responsive while refusing one-frame/mid-copy fingerprints.
+            e.recheck_frame = std::min(e.recheck_frame, frame_number + 2);
+          }
+        } else {
+          e.pending_payload_fp = 0;
+          e.pending_payload_confirmations = 0;
+        }
         if (trm) {
           REXLOG_INFO(
               "tex-trace: f{} obj={:08X} poll key={:016X} fp={:016X} "
@@ -14294,10 +14451,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       scene_pso_bound = nullptr;
     }
   }
-  g_pw_items.Add(perf_ns_since(items_t0));
-  g_pw_pre.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   items_t0 - render_t0)
-                   .count()));
+  const uint64_t items_ns = perf_ns_since(items_t0);
+  const uint64_t pre_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       items_t0 - render_t0)
+                                       .count());
+  g_pw_items.Add(items_ns);
+  g_pw_pre.Add(pre_ns);
   const auto mid_t0 = PerfClock::now();
 
   // Guest-texture resolver shared by the spline pass (pre-resolve, in the
@@ -14580,9 +14739,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   uint32_t ui_offset = 0;
   uint64_t ui_requested = 0;  // every pass's asked-for bytes, drawn or not
 
-  // In-world neon splines (waypoint arrows / marker beams): replayed inside
-  // the scene pass, depth-tested against the world like the emulated frame,
-  // in submission order (darken backdrop passes precede the additive glow).
+  // Splines retain world depth/MSAA and guest draw order. HDR keeps their
+  // gamma-space blends in a separate layer until the scene is tone mapped.
+  const bool spline_layer = g_r.spline_layer_active;
   uint32_t drawn_spline = 0;
   if (REXCVAR_GET(skate3_native_render_scene_splines) &&
       g_r.pso_spline_default != nullptr && g_r.ui_ring_cpu != nullptr) {
@@ -14590,6 +14749,14 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     {
       std::lock_guard<std::mutex> lock(g_2d_mutex);
       scene_spline = g_scene_spline;
+    }
+    if (spline_layer && !scene_spline.empty()) {
+      if (!EnsureSplineLayer(context)) {
+        return false;
+      }
+      const float clear[4] = {};
+      cmd->ClearRenderTarget(g_r.spline_layer, clear);
+      cmd->SetRenderTargets(g_r.spline_layer, use_depth ? g_r.depth : nullptr);
     }
     for (const SplineDraw& s : scene_spline) {
       const uint32_t bytes = uint32_t(s.verts.size());
@@ -14629,6 +14796,9 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cmd->Draw(s.count, 0);
       ui_offset += bytes;
       ++drawn_spline;
+    }
+    if (spline_layer && !scene_spline.empty()) {
+      cmd->SetRenderTargets(scene_color, use_depth ? g_r.depth : nullptr);
     }
     // Goals log, every 5 s while splines draw: does each deathrace's route stay drawn after the race
     // (user, round 369: the vertex space filled after starting the deathraces one after another)? Old
@@ -15025,6 +15195,20 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   if (outline_ready && hdr_on) {
     RenderOutlineComposite(context, scene, context.guest_output, viewport,
                            scissor);
+  }
+
+  if (spline_layer && drawn_spline != 0) {
+    cmd->Barrier(g_r.spline_layer, nrhi::ResourceState::kRenderTarget,
+                 nrhi::ResourceState::kPixelShaderResource);
+    cmd->FlushBarriers();
+    cmd->SetRenderTargets(context.guest_output, nullptr);
+    cmd->SetPipeline(g_r.pso_spline_composite);
+    cmd->SetTexture(1, g_r.spline_layer_srv);
+    cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+    cmd->Draw(3, 0);
+    cmd->Barrier(g_r.spline_layer, nrhi::ResourceState::kPixelShaderResource,
+                 nrhi::ResourceState::kRenderTarget);
+    cmd->FlushBarriers();
   }
 
   // ---- Photo-editor postfx chain (photo_fx.hlsl: exact ucode ports) ----
@@ -16095,11 +16279,29 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     g_r.ui_region_want = std::max(g_r.ui_region_want, ui_requested);
   }
 
+  const uint64_t tail_ns =
+      uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   twod_t0 - mid_t0)
+                   .count());
+  const uint64_t render_ns = perf_ns_since(render_t0);
   g_pw_2d.Add(perf_ns_since(twod_t0));
-  g_pw_tail.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    twod_t0 - mid_t0)
-                    .count()));
-  g_pw_render.Add(perf_ns_since(render_t0));
+  g_pw_tail.Add(tail_ns);
+  g_pw_render.Add(render_ns);
+  {
+    skate3::benchmark::RenderFrameMetrics bm_metrics;
+    bm_metrics.render_ms = double(render_ns) * 1e-6;
+    bm_metrics.items_ms = double(items_ns) * 1e-6;
+    bm_metrics.shadow_ms = double(shadow_ns) * 1e-6;
+    bm_metrics.pre_ms = double(pre_ns) * 1e-6;
+    bm_metrics.tail_ms = double(tail_ns) * 1e-6;
+    bm_metrics.scene_items = uint32_t(scene.items.size());
+    bm_metrics.drawn_items = drawn;
+    bm_metrics.shadow_draws = shadow_draws;
+    bm_metrics.drawn_2d = drawn_2d;
+    bm_metrics.output_width = context.guest_output_width;
+    bm_metrics.output_height = context.guest_output_height;
+    skate3::benchmark::RecordRenderMetrics(bm_metrics);
+  }
   {
     // Perf recorder phase split (before LogFrameStats resets the windows).
     const auto d_ns = [&](size_t i) {
@@ -16226,4 +16428,3 @@ void GetDecodeQueueDepths(uint32_t out[4]) { out[0] = out[1] = out[2] = out[3] =
 }  // namespace skate3::native_scene
 
 #endif  // REX_HAS_D3D12 || REX_HAS_VULKAN
-

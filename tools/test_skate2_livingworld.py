@@ -350,7 +350,7 @@ def main():
     assert sum(n.endswith('_peds_census') for n in census.values()) == 10
     assert sum(n.endswith('_vehicles_census') for n in census.values()) == 8
     print('PASS: 10 pedestrian and 8 vehicle census values resolve in the installed vault')
-    marker = OUT/'LIVINGWORLD_COMPLETE_V1'
+    marker = OUT/'LIVINGWORLD_COMPLETE_V2'
     assert marker.is_file()
     check_vehicle_poses(prepared, actual, records, inherited)
     original = {int(s, 16) for s in (OUT/'texture_ids.txt').read_text().splitlines()[2:]}

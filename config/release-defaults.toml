@@ -345,7 +345,7 @@ skate3_skate2_local_indoor_lighting = true
 skate3_startup_mode = 0
 skate3_pedestrian_voice_volume = 1.0
 # One-time settings corrections already applied (managed by the game).
-skate3_settings_revision = 2
+skate3_settings_revision = 3
 # Look for a newer release at startup (Settings > System > Check for Updates).
 skate3_update_check = true
 # Map-load crash mitigation (upstream PR #131): hold teardown frees this long.

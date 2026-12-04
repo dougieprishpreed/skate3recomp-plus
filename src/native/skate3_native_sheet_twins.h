@@ -30,6 +30,7 @@ bool SheetTwinMatch(const Tri& a, const Tri& b) {
   if (along > 0.05f || d2 - along * along > lat_limit * lat_limit) return false;
   return true;
 }
+
 template <class Tri>
 uint32_t BuildSheetTwinNode(const std::vector<Tri>& tris, SheetTwinScratch& s,
                             uint32_t first, uint32_t last) {
@@ -100,7 +101,7 @@ size_t FindSheetTwin(const std::vector<Tri>& tris, SheetTwinScratch& s, uint32_t
 // unusual inputs keep the complete search. Retained scratch is hard bounded.
 template <bool Count = false, class Tri>
 size_t CountSheetTwins(const std::vector<Tri>& tris, SheetTwinScratch& scratch,
-                      bool indexed = true, SheetTwinStats* stats = nullptr) {
+                       bool indexed = true, SheetTwinStats* stats = nullptr) {
   indexed = indexed && tris.size() >= 32 && tris.size() <= SheetTwinScratch::kMaxTriangles;
   if (indexed) {
     for (const auto& t : tris) {

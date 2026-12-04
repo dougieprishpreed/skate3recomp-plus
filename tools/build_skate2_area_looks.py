@@ -322,8 +322,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', type=Path, default=REPO / 'out/build/relwithdebinfo')
     ap.add_argument('--source', type=Path, default=REPO.parent / 'Skate 2' / 'data')
+    # The installation holding the city cells (mods/skate2/world-support-gvr-v1; default --root): the
+    # installer's stage holds them only when it rebuilds the city.
+    ap.add_argument('--city-root', type=Path)
     args = ap.parse_args()
-    data, manifest = build(args.root, args.source)
+    data, manifest = build(args.city_root or args.root, args.source)
     stage = args.root / 'mods' / 'skate2' / STAGE
     stage.mkdir(parents=True, exist_ok=True)
     (stage / 'area_looks.bin').write_bytes(data)

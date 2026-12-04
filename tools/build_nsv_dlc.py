@@ -280,9 +280,10 @@ def ped_label(name):
     return 'ID_NSV_PED_' + name.upper()
 
 
-def ped_marquee_files(game_data):
+def ped_marquee_files(game_data, lw_root=None):
     """{ped name: [(path, bytes)]} for livingworld.big's people peds as marquee characters, and the shared textures
-    as ('textures', [(path, bytes)]). Empty without the archives."""
+    as ('textures', [(path, bytes)]). Empty without the archives. lw_root: the installation holding
+    mods/skate2/livingworld-v1 (Skate 2's peds; default: the one holding game_data)."""
     import marquee_recipe
     import world_archive
     lw_path = Path(game_data) / 'content' / 'livingworld.big'
@@ -373,8 +374,8 @@ def ped_marquee_files(game_data):
                     lambda n, comp, a: (lambda e: payload(e) if e else None)(
                         stored.get(f'data/content/livingworld/model/{n}/{comp}/0x{a:016x}.rx2')),
                     lambda f: (lambda e: payload(e) if e else None)(stored.get(f'data/content/livingworld/texture/{f}'))))
-    loose = Path(game_data).parent.parent / 'mods' / 'skate2' / 'livingworld-v1'
-    if (loose / 'LIVINGWORLD_COMPLETE_V1').is_file():
+    loose = Path(lw_root or Path(game_data).parent.parent) / 'mods' / 'skate2' / 'livingworld-v1'
+    if (loose / 'LIVINGWORLD_COMPLETE_V2').is_file():
         base = loose / 'loose' / 'data' / 'content'
         s2_recipes = {p.name[len('nsv_s2_'):-7]: p for p in (base / 'recipe' / 'nsv_s2_livingworld').glob('nsv_s2_*.recipe')}
 
@@ -458,7 +459,7 @@ A_COLORS1 = 0xDF76D7D773857EDB  # h64('Colors1'), Attrib::Types::Vector4 array
 A_COLORS2 = 0x12026E2EED18CC8D  # h64('Colors2')
 
 
-def ped_palettes(game_data):
+def ped_palettes(game_data, lw_root=None):
     """{living-world recipe name: (Colors1, Colors2)} from db.big's livingworld_models records (empty without)."""
     import build_skate2_goals as goals
     db_big = Path(game_data) / 'big' / 'db.big'
@@ -481,7 +482,7 @@ def ped_palettes(game_data):
         if A_COLORS1 in lists and A_COLORS2 in lists:
             out[src.string(ptrs[r.layout])] = (lists[A_COLORS1], lists[A_COLORS2])
     # Skate 2's peds: the prepared livingworld_models records (layout recipe 'nsv_s2_<name>').
-    for r in livingworld_records(Path(game_data).parent.parent):
+    for r in livingworld_records(Path(lw_root or Path(game_data).parent.parent)):
         if r['class'] != 'livingworld_models' or not r['layout'] or not r['layout']['pointers']:
             continue
         recipe = r['layout']['pointers'][0]['string']
@@ -567,16 +568,18 @@ def dlc_archive_names(path):
     return out
 
 
-def marquee_recipe_names(root):
-    """Marquee recipe names available to the game: marquee.big plus installed DLC packages (not ours)."""
+def marquee_recipe_names(root, native=None, content_root=None):
+    """Marquee recipe names available to the game: marquee.big plus installed DLC packages (not ours).
+    native: Skate 3's data folder (default <root>/game/data); content_root: the folder holding
+    0000000000000000 (default root)."""
     import world_archive
     names = set()
-    marquee = Path(root) / 'game' / 'data' / 'content' / 'marquee.big'
+    marquee = Path(native or Path(root) / 'game' / 'data') / 'content' / 'marquee.big'
     prefix = 'data/content/recipe/marquee/'
     if marquee.is_file():
         names |= {e.name[len(prefix):-7] for e in world_archive.entries(marquee.read_bytes())
                   if e.name.startswith(prefix) and e.name.endswith('.recipe')}
-    content = Path(root) / CONTENT_DIR
+    content = Path(content_root or root) / CONTENT_DIR
     for archive in sorted(content.glob('*/*.big')) if content.is_dir() else []:
         if archive.parent.name == PACKAGE_DIR:
             continue
@@ -585,17 +588,17 @@ def marquee_recipe_names(root):
     return names
 
 
-def giver_characters(root):
+def giver_characters(root, native=None, content_root=None):
     """GIVER_CHARACTERS whose marquee recipe this install has."""
     if root is None:
         return []
-    names = marquee_recipe_names(root)
+    names = marquee_recipe_names(root, native, content_root)
     return [g for g in GIVER_CHARACTERS if DERIVED_MARQUEE.get(g[2], (g[2],))[0] in names]
 
 
-def giver_character_keys(root):
+def giver_character_keys(root, native=None, content_root=None):
     """(class, collection) of the living-world characters the package adds, for the goals builder's spawn check."""
-    return {(LW_ENTITIES, h64(g[0])) for g in giver_characters(root)}
+    return {(LW_ENTITIES, h64(g[0])) for g in giver_characters(root, native, content_root)}
 
 
 def align(n, a):
@@ -954,7 +957,7 @@ def audio_records(root):
 
 def livingworld_records(root):
     folder = root / 'mods' / 'skate2' / 'livingworld-v1'
-    if not (folder / 'LIVINGWORLD_COMPLETE_V1').is_file():
+    if not (folder / 'LIVINGWORLD_COMPLETE_V2').is_file():
         return []
     records = json.loads((folder / 'vault_records.json').read_text(encoding='ascii'))['records']
     if any(not r['collection'].startswith('nsv_s2_') for r in records):
@@ -1115,8 +1118,15 @@ def main():
     # component update reads the installed copy of a component it does not rebuild.
     ap.add_argument('--audio-root')
     ap.add_argument('--livingworld-root')
+    # Skate 3's data folder (marquee.big, livingworld.big, miscload.big, db.big: extra skaters, peds,
+    # givers) and the folder holding the installed retail DLC packages (Slappy's recipe: the creator
+    # DLC). Defaults: <root>/game/data and --root; the installer passes both, its stage has neither.
+    ap.add_argument('--native-data')
+    ap.add_argument('--content-root')
     args = ap.parse_args()
     root = Path(args.root)
+    native = Path(args.native_data) if args.native_data else root / 'game' / 'data'
+    lw_root = Path(args.livingworld_root or root)
     content = root / '0000000000000000' / f'{TITLE_ID:08X}'
     package = content / '00000002' / PACKAGE_DIR
     header = content / 'Headers' / '00000002' / f'{PACKAGE_DIR}.header'
@@ -1131,17 +1141,17 @@ def main():
     spawns = load_spawns()
     extra = (audio_records(Path(args.audio_root or root)) +
              livingworld_records(Path(args.livingworld_root or root)))
-    derived = derived_marquee_files(root / 'game' / 'data')
+    derived = derived_marquee_files(native)
     for name in DERIVED_MARQUEE:
         if name not in derived:
-            print(f'warning: no marquee.big under {root / "game" / "data"}; {name} left out')
-    givers = giver_characters(root)
+            print(f'warning: no marquee.big under {native}; {name} left out')
+    givers = giver_characters(root, native, args.content_root)
     missing = [g[0] for g in GIVER_CHARACTERS if g not in givers]
     if missing:
         print(f'note: no marquee recipe for goal givers {missing} (Slappy needs the creator DLC); left out')
-    peds = ped_marquee_files(root / 'game' / 'data')
+    peds = ped_marquee_files(native, lw_root)
     if not peds:
-        print(f'warning: no livingworld.big/marquee.big under {root / "game" / "data"}; peds left out')
+        print(f'warning: no livingworld.big/marquee.big under {native}; peds left out')
     skaters = playable_skaters(derived) + ped_skaters(peds)
     vlt, binf = build_vault(spawns, extra, skaters, givers)
     texts = {'ID_NSV_MAP_HELPER': 'The city that made you famous and put you in a cast. Twice.',
@@ -1198,7 +1208,7 @@ def main():
         + '\n'.join(extra_skater_lines(skaters)) + '\n', encoding='utf-8')
     (table.parent / 'ped_tints.txt').write_text(
         '# Ped clothing tints tools/build_nsv_dlc.py lists (diffuse texture id, red-mask rgba, blue-mask rgba)\n'
-        + '\n'.join(ped_tint_lines(peds, ped_palettes(root / 'game' / 'data'))) + '\n', encoding='utf-8')
+        + '\n'.join(ped_tint_lines(peds, ped_palettes(native, lw_root))) + '\n', encoding='utf-8')
     print(f'installed {package.name}/{PACK}_00000000.big ({len(archive)} bytes, {len(files)} files, '
           f'{len(spawns)} spawns, {len(extra)} extra records); header {header.name}; '
           f'spawn table {table}')

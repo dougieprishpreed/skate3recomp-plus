@@ -1,9 +1,11 @@
 # ReXGlue changes for Skate 3 Recompiled+
 
 The SDK submodule remains pinned to upstream commit
-`7eb0faf7787f5e01333c228b8e3f03c32f7295ea`. Its local renderer, settings,
-presenter and filesystem changes are recorded in `rexglue-skate3-plus.patch`.
-The tested ImGui revision is `e0a2f6dea98f76a793a6e62a2bdb7ee9b29f5add`.
+`a89310c995e7ba22daf34bf47d8217c2aca10344` (the pin upstream skate3recomp
+uses). Its local renderer, settings, presenter and filesystem changes are
+recorded in `rexglue-skate3-plus.patch`. The tested ImGui revision is
+`e0a2f6dea98f76a793a6e62a2bdb7ee9b29f5add` (upstream pins stock v1.92.5,
+`6d910d5487d11ca567b61c7824b0c78c569d62f0`).
 
 Initialize the outer SDK, patch it, then initialize its dependencies:
 

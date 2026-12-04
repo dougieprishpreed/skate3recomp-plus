@@ -18,7 +18,7 @@ class PublicationTest(unittest.TestCase):
                     p = folder / 'mods/skate2' / name
                     p.mkdir(parents=True)
                     (p / 'asset').write_bytes(folder.name.encode())
-                for name in ('nsv_spawns.txt', 'install-manifest.json'):
+                for name in (*install.FILES, 'install-manifest.json'):
                     (folder / 'mods/skate2' / name).write_bytes(folder.name.encode())
                 for branch in ('00000002', 'Headers/00000002'):
                     (folder / install.CONTENT / branch).mkdir(parents=True)

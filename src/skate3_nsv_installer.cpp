@@ -176,15 +176,22 @@ bool Prepare(const SetupInputs& input, const rex::PathConfig& paths,
         needs_skate2 |= component.needs_skate2;
         needs_dlc |= component.needs_skate2_dlc;
       }
+    // An update without newly selected Skate 2 files rebuilds from the copy saved in the
+    // installation (since v0.3.0); prepare_new_san_van.py restores and checks it.
+    const auto mods = app / "mods/skate2";
+    const bool saved_s2 = !full && needs_skate2 && input.s2.path.empty() &&
+                          fs::is_regular_file(mods / kSkate2SavedMarker);
+    const bool saved_dlc = !full && needs_dlc && input.dlc2.empty() &&
+                           fs::is_regular_file(mods / kSkate2DlcSavedMarker);
     fs::path source = input.s2.path;
     bool ok = true;
-    if (needs_skate2 && !input.s2.extracted) {
+    if (needs_skate2 && !saved_s2 && !input.s2.extracted) {
       source = scratch / "source";
       ok = ExtractXboxIso(input.s2.path, source, 0x4541087F, copied, total, error);
     }
     // Preparation has no useful byte total; show the wizard's indeterminate state.
     total = 0;
-    if (needs_dlc)
+    if (needs_dlc && !saved_dlc)
       for (const auto& p : input.dlc2)
         if (ok) ok = StageSetupDlc(p, scratch / "dlc", 0x4541087F, copied, error);
     // Skate 3 DLC is installed with the city only; an update leaves it alone.
@@ -203,12 +210,14 @@ bool Prepare(const SetupInputs& input, const rex::PathConfig& paths,
           "--root", rex::path_to_utf8(app), "--content-root", rex::path_to_utf8(paths.user_data_root),
           "--ffmpeg", rex::path_to_utf8(media), "--nav-baker", rex::path_to_utf8(baker)};
       if (needs_skate2) {
-        args.push_back("--source");
-        args.push_back(rex::path_to_utf8(fs::absolute(source / "data")));
+        args.push_back(saved_s2 ? "--source-backup" : "--source");
+        args.push_back(rex::path_to_utf8(saved_s2 ? fs::absolute(mods / kSkate2SavedFolder)
+                                                  : fs::absolute(source / "data")));
       }
       if (needs_dlc) {
         args.push_back("--dlc-source");
-        args.push_back(rex::path_to_utf8(scratch / "dlc"));
+        args.push_back(rex::path_to_utf8(saved_dlc ? fs::absolute(mods / kSkate2DlcSavedFolder / "dlc")
+                                                   : scratch / "dlc"));
       }
       if (!full) {
         args.push_back("--components");
@@ -239,7 +248,10 @@ bool UpdateNewSanVan(const SetupInputs& input, const rex::PathConfig& paths,
   for (const auto& component : NsvComponents())
     if (std::find(components.begin(), components.end(), component.id) != components.end())
       needs_skate2 |= component.needs_skate2;
-  if (needs_skate2 && !ValidateSetupGame(s2, 0x4541087F, error)) {
+  // No files selected: the saved Skate 2 copy (checked by the preparation itself).
+  const bool saved = s2.path.empty() &&
+      fs::is_regular_file(ContentInstallRoot(paths.user_data_root) / "mods/skate2" / kSkate2SavedMarker);
+  if (needs_skate2 && !saved && !ValidateSetupGame(s2, 0x4541087F, error)) {
     if (error.empty()) error = "Select the Skate 2 game files.";
     return false;
   }

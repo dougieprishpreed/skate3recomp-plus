@@ -4,8 +4,12 @@ Visit Skate 2's iconic city from the in-game locations menu of Skate 3.
 
 ## Complete with:
 
-- 25 spawn locations
+- Skate 2's goals: Own the Spots, photos with magazine covers, films, S.K.A.T.E., races,
+  follow-the-leader and contests, with their intros, voices and the pros who give them
+- Skate 2's teleports and the Training Facility
+- 40 spawn locations
 - distant backdrop assets, skybox, clouds, water shader
+- Skate 2's area looks: colour, fog, sky and bloom change from area to area
 - animated vegetation, fountains, water surfaces, flags
 - emissive lights, neon signs
 - storefront glass, reflective skyscrapers
@@ -13,14 +17,21 @@ Visit Skate 2's iconic city from the in-game locations menu of Skate 3.
 - jumbotron video and indoor lighting in S.V. Stadium
 - ambient audio around city, audio emitters like waves and birds
 - original cars with audio, traffic patterns
-- original peds with speech
-- all DLC maps
+- original peds with speech, animations and reactions; security guards who patrol, warn and chase
+- all DLC maps, with their goals
+- career saves in New San Van
 - night mode, Skate 3 skybox mode
+
+More skaters to play as: Jake Brown, Marc Johnson, Alex Chalmers, Big Black, Sammy, Mike and every pedestrian
+of both games.
 
 **Vulkan with native renderer is the default. Only tested in Windows.**
 
 Many native renderer issues have also been resolved. These fixes affect all Skate 3 maps as well:
 
+- particles: dust, grass, falling leaves, manhole steam, camera flashes
+- contest crowds
+- smoother camera and frame pacing
 - fixed Hall of Meat bones
 - ported motion blur and vignette shaders
 - hair now looks normal in shadows
@@ -86,4 +97,25 @@ Fixes from community pull requests to those projects:
 - [zeezme](https://github.com/zeezme): shirt vanishing or lagging while its cloth
   sim runs ([skate3recomp#166](https://github.com/mchughalex/skate3recomp/pull/166))
 - [elespink](https://github.com/elespink): free-fly camera on Linux and macOS
-  ([skate3recomp#148](https://github.com/mchughalex/skate3recomp/pull/148))
+  ([skate3recomp#148](https://github.com/mchughalex/skate3recomp/pull/148)); SDK
+  build and code generator fixes
+- [finwarman](https://github.com/finwarman): skater preset and team portraits in
+  menus ([skate3recomp#205](https://github.com/mchughalex/skate3recomp/pull/205)),
+  neon splines blended like the game
+  ([skate3recomp#204](https://github.com/mchughalex/skate3recomp/pull/204)), crash
+  details in the log ([skate3recomp#207](https://github.com/mchughalex/skate3recomp/pull/207))
+- [Qvyn](https://github.com/Qvyn): steadier texture streaming
+  ([skate3recomp#94](https://github.com/mchughalex/skate3recomp/pull/94))
+- [rubensteezy](https://github.com/rubensteezy): DirectX 12 running out of
+  descriptors in long sessions; an installed Title Update 3 used from the game
+  folder ([skate3recomp#180](https://github.com/mchughalex/skate3recomp/pull/180))
+- [5C8](https://github.com/5C8): DirectX 12 crashes on AMD graphics
+- [TRYINGTHINGSYO](https://github.com/TRYINGTHINGSYO): window icon set without
+  rewriting `skate3.exe`, which antivirus programs flagged
+  ([skate3recomp#209](https://github.com/mchughalex/skate3recomp/pull/209))
+- [cameronmorgzz-web](https://github.com/cameronmorgzz-web): macOS 60 Hz frame
+  pacing and loading hangs
+- [PolygonError](https://github.com/PolygonError) and
+  [ecke101](https://github.com/ecke101): Linux window and controller input fixes
+- [elripalda](https://github.com/elripalda): RecompLauncher Easy Setup support
+  ([skate3recomp#211](https://github.com/mchughalex/skate3recomp/pull/211))

@@ -158,6 +158,13 @@ struct GuestTexture {
   // the range's CPU copy count this decode was taken after. A new count re-decodes; the 8x8 probe grid
   // below cannot see those images change (log 440).
   uint32_t app_copy_count = 0;
+  // Candidate observed by payload revalidation. In-place streaming writes
+  // are not coherent with the native renderer's sampled reads, so one
+  // changed fingerprint is not sufficient evidence that a complete new
+  // image exists. Require the same changed fingerprint on two consecutive
+  // polls before replacing a valid cached decode.
+  uint64_t pending_payload_fp = 0;
+  uint8_t pending_payload_confirmations = 0;
   // Consecutive failed decodes of this entry (payload still streaming in):
   // drives the escalating retry backoff at commit; the first failure
   // retries fast (the payload usually lands within a few frames; a fixed
@@ -762,6 +769,13 @@ struct RendererState {
   // the SSAO shape (root constants b0 + two single-texture tables +
   // point/linear clamp samplers). All targets idle in RENDER_TARGET state.
   bool hdr_active = false;  // latched per pipeline build (PSO formats/variants)
+  // HDR and skate3_native_render_scene_spline_gamma_layer, latched with the
+  // pipelines: the neon splines draw into spline_layer, composited after
+  // the tonemap.
+  bool spline_layer_active = false;
+  // The cvar alone, latched (also picks the classic path's SPLINE_LAYER
+  // variant).
+  bool spline_gamma_layer = false;
   bool hdr_failed = false;  // float targets unavailable -> classic path
   // Latched scene float format (RGBA16F or the packed R11G11B10 option);
   // every HDR-path PSO/target creation reads this, never the cvar.
@@ -962,6 +976,10 @@ struct RendererState {
   // INVSRCALPHA blend, depth test, no depth write.
   nrhi::Pipeline* pso_particle = nullptr;
   bool particle_failed = false;
+  // HDR layer: gamma RGB plus accumulated darken coverage in alpha.
+  nrhi::Pipeline* pso_spline_composite = nullptr;
+  nrhi::Texture* spline_layer = nullptr;
+  nrhi::TextureView* spline_layer_srv = nullptr;
   // Dynamic CSM shadows: casters render
   // into a 3-tile (depth, coverage) atlas with MIN blend (depth clear 1,
   // "uncoverage" clear 1 -> covered texels write 0), then the game's exact

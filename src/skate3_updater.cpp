@@ -195,9 +195,10 @@ bool Curl(const std::vector<std::string>& args, const fs::path& log, std::string
 }
 #endif
 
-bool FetchLatestRelease(std::string& body, std::string& error) {
+// which: "latest", or "tags/<tag>".
+bool FetchRelease(const std::string& which, std::string& body, std::string& error) {
   const std::string url =
-      "https://api.github.com/repos/" + REXCVAR_GET(update_repository) + "/releases/latest";
+      "https://api.github.com/repos/" + REXCVAR_GET(update_repository) + "/releases/" + which;
 #if defined(_WIN32)
   return HttpGet(url,
                  L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28",
@@ -381,6 +382,50 @@ bool Swap(const Layout& layout, const fs::path& package, const fs::path& previou
 
 }  // namespace
 
+namespace {
+// A published (not draft or pre-release) GitHub release and this platform's package.
+bool ReadRelease(const std::string& body, Release& release, Version& version, std::string& detail) {
+  const auto json = nlohmann::json::parse(body, nullptr, false);
+  if (json.is_discarded() || !json.is_object()) {
+    detail = "unexpected release information";
+    return false;
+  }
+  const std::string tag = json.value("tag_name", std::string());
+  if (json.value("draft", false) || json.value("prerelease", false) ||
+      !update_version::ParseTag(tag, version)) {
+    detail = "no usable release tag";
+    return false;
+  }
+  release = {};
+  release.tag = tag;
+  release.display = update_version::Display(version);
+  release.page_url = json.value("html_url", std::string());
+  for (const auto& asset : json.value("assets", nlohmann::json::array())) {
+    const std::string name = asset.value("name", std::string());
+    if (!update_version::MatchesPlatform(name, kPlatform)) continue;
+    release.asset_name = name;
+    release.asset_url = asset.value("browser_download_url", std::string());
+    release.size = asset.value("size", uint64_t(0));
+    release.sha256 = update_version::Sha256FromDigest(asset.value("digest", std::string()));
+    break;
+  }
+  return true;
+}
+}  // namespace
+
+bool FindRelease(const std::string& tag, Release& release, std::string& error) {
+  std::string body;
+  Version version{};
+  if (!FetchRelease("tags/" + tag, body, error) || !ReadRelease(body, release, version, error)) {
+    REXLOG_ERROR("update: release {} unavailable ({})", tag, error);
+    error = "Couldn't reach the " + tag + " release. Check your connection and try again.";
+    return false;
+  }
+  REXLOG_INFO("update: found {}; package {}", release.display,
+              release.asset_name.empty() ? "none" : release.asset_name);
+  return true;
+}
+
 std::string CurrentVersionDisplay() {
   Version current{};
   return update_version::ParseNumeric(SKATE3_VERSION_NUMERIC, current)
@@ -395,32 +440,10 @@ CheckResult CheckForUpdate(Release& release, std::string& detail) {
     return CheckResult::kUnavailable;
   }
   std::string body;
-  if (!FetchLatestRelease(body, detail)) return CheckResult::kUnavailable;
-  const auto json = nlohmann::json::parse(body, nullptr, false);
-  if (json.is_discarded() || !json.is_object()) {
-    detail = "unexpected release information";
-    return CheckResult::kUnavailable;
-  }
-  const std::string tag = json.value("tag_name", std::string());
+  if (!FetchRelease("latest", body, detail)) return CheckResult::kUnavailable;
   Version latest{};
-  if (json.value("draft", false) || json.value("prerelease", false) ||
-      !update_version::ParseTag(tag, latest)) {
-    detail = "no usable release tag";
-    return CheckResult::kUnavailable;
-  }
+  if (!ReadRelease(body, release, latest, detail)) return CheckResult::kUnavailable;
   if (!update_version::Newer(latest, current)) return CheckResult::kUpToDate;
-  release.tag = tag;
-  release.display = update_version::Display(latest);
-  release.page_url = json.value("html_url", std::string());
-  for (const auto& asset : json.value("assets", nlohmann::json::array())) {
-    const std::string name = asset.value("name", std::string());
-    if (!update_version::MatchesPlatform(name, kPlatform)) continue;
-    release.asset_name = name;
-    release.asset_url = asset.value("browser_download_url", std::string());
-    release.size = asset.value("size", uint64_t(0));
-    release.sha256 = update_version::Sha256FromDigest(asset.value("digest", std::string()));
-    break;
-  }
   REXLOG_INFO("update: {} is available (this build {}); package {}", release.display,
               CurrentVersionDisplay(), release.asset_name.empty() ? "none" : release.asset_name);
   return CheckResult::kAvailable;

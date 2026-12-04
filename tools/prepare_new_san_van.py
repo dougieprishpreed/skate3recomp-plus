@@ -7,6 +7,10 @@ A component update (--components) builds only the requested components and the
 ones derived from them (tools/nsv_components.py); inputs from components that
 are not being rebuilt are read from the installed copy, and only the rebuilt
 components are published.
+
+Since v0.3.0 the installation keeps the original Skate 2 files the builders read
+(tools/skate2_source_backup.py); a later update passes --source-backup (and the
+saved DLC folder as --dlc-source) instead of asking for the disc.
 """
 from __future__ import annotations
 
@@ -25,12 +29,18 @@ from skate2_navigation import prepare_navigation
 from extract_world_loose import extract
 from build_skate2_sky_water import build as sky_water
 import nsv_components
+import skate2_source_backup as saved
 
 HERE = Path(__file__).resolve().parent
 CONTENT = Path(nsv_components.CONTENT)
-FOLDERS = ('world-support-gvr-v1', 'proxy-v1', 'sky-water-v1', 'jumbotron',
-           'dlc-maps-v1', 'audio-v1', 'livingworld-v1')
 MANIFEST = 'install-manifest.json'
+# The components' folders and files under mods/skate2 (a full install publishes all of them).
+FOLDERS = tuple(o for c in nsv_components.COMPONENTS for o in c.outputs
+                if not o.startswith('CONTENT/') and '.' not in o)
+FILES = tuple(o for c in nsv_components.COMPONENTS for o in c.outputs
+              if not o.startswith('CONTENT/') and '.' in o)
+# The saved Skate 2 copy: published when this run (re)made it, never listed in the install manifest.
+SAVED = (saved.FOLDER, saved.DLC_FOLDER)
 
 
 def run(name, *args):
@@ -42,19 +52,22 @@ def run(name, *args):
 
 
 def publish_pairs(stage: Path, root: Path, content_root: Path, components):
-    """(staged, installed) pairs for a full install or for the given components."""
-    if components is None:
-        pairs = [(stage / 'mods/skate2' / n, root / 'mods/skate2' / n)
-                 for n in (*FOLDERS, 'nsv_spawns.txt', MANIFEST)]
+    """(staged, installed) pairs for a full install (every component's outputs and every staged content
+    package, the retail Skate 3 DLC included) or for the given components."""
+    full = components is None
+    pairs = []
+    for cid in nsv_components.ORDER if full else components:
+        for out in nsv_components.BY_ID[cid].outputs:
+            if full and out.startswith('CONTENT/'):
+                continue
+            pairs.append((nsv_components.resolve(out, stage / 'mods/skate2', stage / CONTENT),
+                          nsv_components.resolve(out, root / 'mods/skate2', content_root / CONTENT)))
+    if full:
         for branch in ('00000002', 'Headers/00000002'):
             pairs.extend((p, content_root / CONTENT / branch / p.name)
                          for p in sorted((stage / CONTENT / branch).iterdir()))
-        return pairs
-    pairs = []
-    for cid in components:
-        for out in nsv_components.BY_ID[cid].outputs:
-            pairs.append((nsv_components.resolve(out, stage / 'mods/skate2', stage / CONTENT),
-                          nsv_components.resolve(out, root / 'mods/skate2', content_root / CONTENT)))
+    pairs.extend((stage / 'mods/skate2' / n, root / 'mods/skate2' / n)
+                 for n in SAVED if (stage / 'mods/skate2' / n).exists())
     pairs.append((stage / 'mods/skate2' / MANIFEST, root / 'mods/skate2' / MANIFEST))
     return pairs
 
@@ -142,9 +155,10 @@ def staged_files(stage: Path, components):
         roots = [nsv_components.resolve(out, stage / 'mods/skate2', stage / CONTENT)
                  for cid in components for out in nsv_components.BY_ID[cid].outputs]
     files = {}
+    skip = tuple((stage / 'mods/skate2' / n).as_posix() + '/' for n in SAVED)
     for top in roots:
         for p in ([top] if top.is_file() else sorted(top.rglob('*'))):
-            if p.is_file() and p.name != MANIFEST:
+            if p.is_file() and p.name != MANIFEST and not p.as_posix().startswith(skip):
                 with p.open('rb') as f:
                     digest = hashlib.file_digest(f, 'sha256').hexdigest()
                 files[p.relative_to(stage).as_posix()] = dict(bytes=p.stat().st_size, sha256=digest)
@@ -179,7 +193,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--source', type=Path, help='extracted Skate 2 data directory')
     ap.add_argument('--native-data', type=Path, required=True)
-    ap.add_argument('--dlc-source', type=Path, help='extracted Skate 2 DLC')
+    ap.add_argument('--dlc-source', type=Path, help='extracted Skate 2 DLC (or the saved copy\'s dlc folder)')
+    ap.add_argument('--source-backup', type=Path,
+                    help='the saved Skate 2 copy (mods/skate2/skate2-source-v1), restored instead of --source')
     ap.add_argument('--stage', type=Path, required=True,
                     help='scratch root already containing extracted Skate 3 DLC and headers')
     ap.add_argument('--root', type=Path, required=True)
@@ -195,7 +211,9 @@ def main():
     selected = nsv_components.parse(args.components)
     full = args.components.strip() in ('', 'all')
     need = nsv_components.needs(selected)
-    if need['skate2'] and args.source is None:
+    if args.source_backup is not None and args.source is not None:
+        raise ValueError('--source and --source-backup are exclusive')
+    if need['skate2'] and args.source is None and args.source_backup is None:
         raise ValueError('These updates need the Skate 2 game files')
     if need['skate2_dlc'] and args.dlc_source is None:
         raise ValueError('These updates need the Skate 2 DLC')
@@ -206,6 +224,18 @@ def main():
         print('Updating New San Van: ' + ', '.join(selected), flush=True)
     mods = stage / 'mods/skate2'
     installed = root / 'mods/skate2'
+    from_saved = args.source_backup is not None
+    if from_saved and need['skate2']:
+        args.source = saved.restore(args.source_backup, installed / saved.CITY,
+                                    stage.parent / 'skate2-restored' / 'data')
+    saved_dlc = installed / saved.DLC_FOLDER / 'dlc'
+    dlc_from_saved = (args.dlc_source is not None and
+                      args.dlc_source.resolve() == saved_dlc.resolve())
+    if dlc_from_saved and need['skate2_dlc']:
+        saved.verify_dlc(installed / saved.DLC_FOLDER)
+    # Retail content packages (Skate 3 DLC: scene files, marquee recipes): staged by a full install,
+    # installed otherwise.
+    content_in = stage if full else content_root
     # Inputs a selected component reads from another component: the rebuilt
     # copy in the stage, or the installed one.
     def input_of(cid, path):
@@ -239,11 +269,35 @@ def main():
     if 'menu' in selected:
         run('build_nsv_dlc', '--root', stage,
             '--audio-root', stage if 'audio' in selected else root,
+            '--livingworld-root', stage if 'livingworld' in selected else root,
+            '--native-data', args.native_data, '--content-root', content_in)
+    if 'ped_anims' in selected:
+        run('build_skate2_ped_anims', args.source / 'big/anim.big', args.native_data / 'big/miscload.big',
+            mods / 'ped-anims-v1')
+    if 'guard_patrols' in selected:
+        run('build_skate2_guard_patrols', '--root', stage, '--source', args.source,
+            '--native-data', args.native_data,
+            '--ped-anims-root', stage if 'ped_anims' in selected else root)
+    if 'area_looks' in selected:
+        run('build_skate2_area_looks', '--root', stage, '--source', args.source,
+            '--city-root', stage if 'city' in selected else root)
+    if 'goals' in selected:
+        run('build_skate2_goals', '--root', stage, '--source', args.source,
+            '--native-data', args.native_data, '--dlc-source', args.dlc_source,
+            '--content-root', content_in,
+            '--city-root', stage if 'city' in selected else root,
             '--livingworld-root', stage if 'livingworld' in selected else root)
     for cid in selected:
         missing = nsv_components.missing_markers(nsv_components.BY_ID[cid], mods, stage / CONTENT)
         if missing:
             raise ValueError(f'{cid} preparation did not complete: ' + ', '.join(missing))
+    # The saved Skate 2 copy: made from the original files, and remade whenever the city is rebuilt
+    # (worldbam.big is saved as the city's own files plus the entries the city build changes).
+    if need['skate2'] and (not from_saved or 'city' in selected):
+        city = (mods if 'city' in selected else installed) / saved.CITY
+        saved.create(args.source, city, mods / saved.FOLDER)
+    if need['skate2_dlc'] and args.dlc_source is not None and not dlc_from_saved:
+        saved.create_dlc(args.dlc_source, mods / saved.DLC_FOLDER)
     write_manifest(stage, root, None if full else selected)
     publish(stage, root, content_root, None if full else selected)
     print('New San Van update complete.' if not full else 'New San Van installation complete.',

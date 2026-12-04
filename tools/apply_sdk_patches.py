@@ -8,9 +8,9 @@ import argparse
 from pathlib import Path
 import subprocess
 
-SDK_REVISION = '7eb0faf7787f5e01333c228b8e3f03c32f7295ea'
+SDK_REVISION = 'a89310c995e7ba22daf34bf47d8217c2aca10344'
 IMGUI_REVISION = 'e0a2f6dea98f76a793a6e62a2bdb7ee9b29f5add'
-UPSTREAM_IMGUI_REVISION = 'cdda62349d6068e906c2e0ee340d6ec31eedbb9c'
+UPSTREAM_IMGUI_REVISION = '6d910d5487d11ca567b61c7824b0c78c569d62f0'
 ROOT = Path(__file__).resolve().parent.parent
 
 
