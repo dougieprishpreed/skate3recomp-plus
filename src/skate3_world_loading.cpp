@@ -185,9 +185,10 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_goal_start_black, true, "Skate 3",
                     "start until its sign-up screen is up, and from signing up until the intro's first frame "
                     "(menus and other 2D still draw). Off = the world shows through, as before round 371.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(skate3_skate2_original_horns, true, "Skate 3",
-                    "New San Van car horns: Skate 2's original horn sounds; false = Skate 3's own "
-                    "horns (the other Skate 2 traffic sounds stay); restart or map change");
+REXCVAR_DEFINE_BOOL(skate3_skate2_original_horns, false, "Skate 3",
+                    "New San Van car horns: true = Skate 2's original horn sounds (still flanged/stacked "
+                    "in places, off since v0.3.0); false = Skate 3's own horns (the other Skate 2 traffic "
+                    "sounds stay); restart or map change");
 REXCVAR_DEFINE_BOOL(skate3_skate2_horn_oneshot, true, "Skate 3",
                     "New San Van car horns: play Skate 2's nine held (looped) horns once, as "
                     "Skate 3's own horns in those slots play. Skate 3's traffic never stops a "
