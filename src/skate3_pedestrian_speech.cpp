@@ -7,6 +7,7 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -35,8 +36,150 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_voice_records, true, "Skate 3",
     "(guard secg1, adult male adtm1), so those peds speak in their own Skate 2 voice. Off: "
     "they stay silent; restart required");
 REXCVAR_DECLARE(bool, skate3_skate2_livingworld_probe);
+REXCVAR_DECLARE(bool, skate3_skate2_goals_log);
+REXCVAR_DECLARE(bool, skate3_skate2_intro_hold_for_line);
+REXCVAR_DEFINE_BOOL(skate3_skate2_intro_line_release, true, "Skate 3",
+                    "New San Van goal intros: start Reda's line once the cutscene holds it (Skate 2's "
+                    "intro scenes have no Skate 3 audio cue to start it, so it stayed silent)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Log 360: started at once, the line played over a black screen: the intro
+// waits for its held lines to be ready before its camera starts, saw ours
+// playing and waited for it to end. Skate 3's own intro sound stays held
+// 1.02 s (log 360) before the intro starts it with the camera. Log 371: a
+// fixed delay after the hold was too early for a film intro that loaded for
+// 1.3 s; lines now wait for the intro's camera (CutsceneCameraStarted), then
+// this many milliseconds.
+REXCVAR_DEFINE_INT32(skate3_skate2_intro_line_delay_ms, 0, "Skate 3",
+                     "New San Van goal intros: milliseconds after the intro's camera starts before its "
+                     "held lines (Reda, the pros' conversations) play")
+    .range(0, 8000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 namespace {
+// Cutscene speech trace (skate3_skate2_goals_log). Log 358: Reda's Lilypads
+// intro line was handed to the cutscene, its stream opened and prefilled
+// 40 KB in 50 ms, then never played; at the intro's end the request was
+// dropped. Skate 3's own Own the Spot intro effect played on instance 2
+// channel 0 meanwhile, and the game was menu-paused for the whole intro.
+// For a few seconds after a hand-over, every speech channel update logs its
+// channel's flags when they change: state word [(ch+124)*4], bytes +1060+ch,
+// +1062+ch (playing), +1136+ch, +1140+ch and +1144+ch (the update returns
+// early while +1140 or +1144 is set), the gap timer [(ch+287)*4] (counted
+// down by the update's dt, f1, only while idle) and dt itself.
+std::atomic<int64_t> g_cutscene_watch_until{0};
+std::atomic<uint32_t> g_cutscene_watch_generation{0};
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Held cutscene line release. Log 359: Reda's Lilypads line sat on speech
+// instance 40C21CA0 channel 0 for the whole intro with +1062 (playing) and
+// +1140 (held) set; Skate 3's own intro sound was released after ~1 s. A
+// cutscene line of 5000 and up is preloaded held by the cutscene speech
+// object's start (sub_82482DB8 -> sub_824A63F0) and started by its play
+// (sub_82482E28 -> sub_824A6728 -> sub_82C5E908, which clears +1140) when
+// the scene's audio cue fires; Skate 2's intro scenes have none. The two held
+// slots sit at manager +0x1BDE4, 20 bytes each: speaker, line, instance index
+// (instance = [manager + (index + 2) * 4]), channel.
+// Log 367: an intro hands over its speech and its effect (speaker 99, the pro
+// films' conversations), so two lines may wait at once, one per held slot.
+constexpr uint32_t kCutsceneLines = 2;
+struct CutsceneLine {
+  std::atomic<uint32_t> speaker{0}, line{0};  // Pending release (line 0 = none).
+  std::atomic<int64_t> until{0};
+  int64_t held_since = 0;                      // Speech update thread only.
+  // Started from its hold: where it plays (for the intro's last-frame hold).
+  std::atomic<uint32_t> started_speaker{0}, started_line{0}, started_instance{0}, started_channel{0};
+};
+CutsceneLine g_cutscene_lines[kCutsceneLines];
+// When the current intro's camera started (0 = not yet): held lines play from then on.
+std::atomic<int64_t> g_cutscene_camera_ms{0};
+constexpr uint32_t kCutsceneManager = 0x830CFDDC;
+constexpr uint32_t kHeldSlots = 0x1BDE4;     // Manager +: 2 x 20 bytes (speaker, line, instance index, channel).
 }  // namespace
+namespace skate3::pedestrian_speech {
+void WatchCutsceneSpeech(uint32_t milliseconds) {
+  g_cutscene_watch_until.store(SteadyMs() + milliseconds, std::memory_order_relaxed);
+  g_cutscene_watch_generation.fetch_add(1, std::memory_order_relaxed);
+}
+void BeginCutsceneLines() {
+  g_cutscene_camera_ms.store(0, std::memory_order_release);
+  for (auto& l : g_cutscene_lines) {
+    l.line.store(0, std::memory_order_release);
+    l.started_line.store(0, std::memory_order_release);
+  }
+}
+// Set by the presenter hooks (skate3_world_loading.cpp) while a Skate 2 intro may still hold for its
+// line: from its start until the line ends or 30 s pass.
+std::atomic<int64_t> g_intro_hold_until{0};
+void HoldIntroUntil(int64_t steady_ms) { g_intro_hold_until.store(steady_ms, std::memory_order_release); }
+bool IntroHoldActive() {
+  return REXCVAR_GET(skate3_skate2_intro_hold_for_line) && SteadyMs() <= g_intro_hold_until.load(std::memory_order_acquire);
+}
+void CutsceneCameraStarted() {
+  int64_t expected = 0;
+  if (g_cutscene_camera_ms.compare_exchange_strong(expected, SteadyMs(), std::memory_order_acq_rel) &&
+      REXCVAR_GET(skate3_skate2_goals_log))
+    REXLOG_INFO("skate2-goals: intro camera started; its held lines may play");
+}
+void ReleaseCutsceneLineWhenHeld(uint32_t speaker, uint32_t line) {
+  if (!REXCVAR_GET(skate3_skate2_intro_line_release)) return;
+  const int64_t now = SteadyMs();
+  for (auto& l : g_cutscene_lines) {
+    if (l.line.load(std::memory_order_acquire) != 0 && now <= l.until.load(std::memory_order_relaxed)) continue;
+    l.speaker.store(speaker, std::memory_order_relaxed);
+    l.until.store(now + 20000, std::memory_order_relaxed);
+    l.line.store(line, std::memory_order_release);
+    return;
+  }
+}
+bool IntroLineOnChannel(uint8_t* base, uint32_t voice_instance, uint32_t channel) {
+  if (!IntroHoldActive() || channel >= 4 || voice_instance < 0x10000) return false;
+  for (const auto& l : g_cutscene_lines) {
+    if (!l.started_line.load(std::memory_order_acquire)) continue;
+    if (l.started_instance.load(std::memory_order_relaxed) == voice_instance &&
+        l.started_channel.load(std::memory_order_relaxed) == channel && base[voice_instance + 1062 + channel])
+      return true;
+  }
+  return false;
+}
+bool IntroLinesStartedPlaying(uint8_t* base) {
+  if (g_cutscene_camera_ms.load(std::memory_order_acquire) == 0) return false;
+  for (const auto& l : g_cutscene_lines) {
+    if (!l.started_line.load(std::memory_order_acquire)) continue;
+    const uint32_t voice_instance = l.started_instance.load(std::memory_order_relaxed);
+    const uint32_t channel = l.started_channel.load(std::memory_order_relaxed);
+    if (voice_instance >= 0x10000 && channel < 4 && base[voice_instance + 1062 + channel]) return true;
+  }
+  return false;
+}
+bool CutsceneLinesPlaying(uint8_t* base) {
+  const uint32_t manager = REX_LOAD_U32(kCutsceneManager);
+  if (manager < 0x10000) return false;
+  const auto held_slot = [&](uint32_t speaker, uint32_t line) -> int {
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+      const uint32_t entry = manager + kHeldSlots + slot * 20;
+      if (REX_LOAD_U32(entry) == speaker && REX_LOAD_U32(entry + 4) == line) return int(slot);
+    }
+    return -1;
+  };
+  const int64_t now = SteadyMs();
+  for (const auto& l : g_cutscene_lines) {
+    const uint32_t pending = l.line.load(std::memory_order_acquire);
+    if (pending && now <= l.until.load(std::memory_order_relaxed) &&
+        held_slot(l.speaker.load(std::memory_order_relaxed), pending) >= 0)
+      return true;
+    const uint32_t line = l.started_line.load(std::memory_order_acquire);
+    if (!line) continue;
+    const uint32_t instance = l.started_instance.load(std::memory_order_relaxed);
+    const uint32_t channel = l.started_channel.load(std::memory_order_relaxed);
+    // Log 374: once released, the line no longer stays in a held slot, so requiring one never held
+    // the camera and Reda's Rock the Gap line was cut. The channel it started on still playing is
+    // enough (the intro's 30 s cap bounds a channel reused by another line).
+    if (instance >= 0x10000 && channel < 4 && base[instance + 1062 + channel]) return true;
+  }
+  return false;
+}
+}  // namespace skate3::pedestrian_speech
 namespace {
 // Speech diagnostics (builds 141-147) stay in place behind this switch; with
 // it off the purely diagnostic hooks only call through.
@@ -426,7 +569,9 @@ extern "C" REX_FUNC(sub_824A9778) {  // fill the per-voice record table (audio m
 }
 extern "C" REX_FUNC(sub_8269A6E8) {
   if (census) census->push_back(ctx.r4.u64);
+  const uint32_t out=ctx.r3.u32;
   __imp__sub_8269A6E8(ctx,base);
+  skate3::world_loading::NotePedRequestLookup(1,Read(base,out)!=0);
 }
 extern "C" REX_FUNC(sub_827A3978) {
   const bool active=instance.load() && skate3::world_loading::OriginalPedestriansActive();
@@ -708,6 +853,16 @@ extern "C" REX_FUNC(sub_824A62F0) {
   __imp__sub_824A62F0(ctx,base);
 }
 extern "C" REX_FUNC(sub_82C5E1D8) {
+  // Logs 374/377: Reda's Rock the Gap line was stopped on its channel when the fly-by ended (the scene's
+  // instance is gone by then, so the presenter's 'done?' query never held it). While a New San Van intro
+  // still holds (KeepIntroLines) and this channel plays a line handed to it, let the line finish.
+  if(skate3::pedestrian_speech::IntroLineOnChannel(base,ctx.r3.u32,ctx.r4.u32)) {
+    static std::atomic<uint32_t> kept{0};
+    if(REXCVAR_GET(skate3_skate2_goals_log) && kept.fetch_add(1)<16)
+      REXLOG_INFO("skate2-goals: intro line on instance {:08X} channel {} kept playing (stop from {:08X})",
+                  ctx.r3.u32,ctx.r4.u32,uint32_t(ctx.lr));
+    return;
+  }
   const uint32_t target=instance.load(), manager=Read(base,kManager);
   const uint32_t requested_instance=ctx.r3.u32, requested_channel=ctx.r4.u32;
   if(original_sfx && target && manager &&
@@ -732,10 +887,112 @@ extern "C" REX_FUNC(sub_82C5E1D8) {
 // lives in instance 2, so natively it never starts from a bank queue. Leave
 // queued original requests to the pedestrian channel; channel 0 still runs
 // its own completion handling whenever it is playing.
+// Log 357: that skip also kept cutscene speech from ever starting: Reda's
+// Lilypads line (goal voice bank, slot 3) was queued here, its stream opened
+// and read, and it never played. The request picker (sub_82C5CE20) scans two
+// queues at instance +108 + 204*q (enable byte at -20, count at +0, 36-byte
+// entries from +16 with the bank as u16 at +0): skip channel 0 only while every
+// queued request is an original pedestrian line (bank 4).
+bool OnlyPedestrianRequestsQueued(uint8_t* base, uint32_t target) {
+  for(uint32_t q=0;q<2;++q) {
+    const uint32_t queue=target+108+q*204;
+    if(!base[queue-20]) continue;
+    const uint32_t count=Read(base,queue);
+    for(uint32_t i=0;i<count && i<8;++i) {
+      const uint32_t entry=queue+16+i*36;
+      const uint32_t bank=(uint32_t(base[entry])<<8)|base[entry+1];
+      if(bank!=4) return false;
+    }
+  }
+  return true;
+}
+static void TraceCutsceneChannel(uint8_t* base,uint32_t voice_instance,uint32_t channel,double dt,
+                                 const char* where) {
+  if(channel>3 || !REXCVAR_GET(skate3_skate2_goals_log) ||
+     SteadyMs()>g_cutscene_watch_until.load(std::memory_order_relaxed)) return;
+  struct Seen { uint32_t instance=0, channel=0; std::string state; };
+  static std::vector<Seen> seen;  // Single speech update thread.
+  static uint32_t lines=0, generation=0;
+  const uint32_t current=g_cutscene_watch_generation.load(std::memory_order_relaxed);
+  if(current!=generation) { generation=current; seen.clear(); lines=0; }
+  if(lines>=300) return;
+  float timer=0.0f;
+  const uint32_t timer_bits=Read(base,voice_instance+(channel+287)*4);
+  std::memcpy(&timer,&timer_bits,4);
+  const std::string state=fmt::format(
+      "state {} flags 1060={} 1062={} 1136={} 1140={} 1144={} gap {:.3f}",
+      Read(base,voice_instance+(channel+124)*4),base[voice_instance+1060+channel],
+      base[voice_instance+1062+channel],base[voice_instance+1136+channel],
+      base[voice_instance+1140+channel],base[voice_instance+1144+channel],timer);
+  auto it=std::find_if(seen.begin(),seen.end(),[&](const Seen& s){
+    return s.instance==voice_instance && s.channel==channel;});
+  if(it==seen.end()) {
+    if(seen.size()>=16) return;
+    seen.push_back({voice_instance,channel,std::string()});
+    it=seen.end()-1;
+  }
+  if(it->state==state) return;
+  it->state=state;
+  ++lines;
+  REXLOG_INFO("skate2-goals: cutscene speech instance {:08X} channel {} {}: {} dt {:.4f}",
+              voice_instance,channel,where,state,dt);
+}
+// See g_cutscene_lines: release each intro line through the game's own play
+// path (sub_824A6728, as the cutscene speech object's play does) right before
+// the update of the channel that holds it.
+static void ReleaseHeldCutsceneLine(PPCContext& ctx,uint8_t* base,uint32_t voice_instance,uint32_t channel) {
+  for(auto& pending : g_cutscene_lines) {
+    const uint32_t line=pending.line.load(std::memory_order_acquire);
+    if(line==0) { pending.held_since=0; continue; }
+    const int64_t now=SteadyMs();
+    if(now>pending.until.load(std::memory_order_relaxed)) {
+      pending.held_since=0;
+      if(pending.line.exchange(0)!=0 && REXCVAR_GET(skate3_skate2_goals_log))
+        REXLOG_INFO("skate2-goals: intro line {} was never held by a speech channel; not started",line);
+      continue;
+    }
+    const uint32_t manager=Read(base,kManager);
+    if(manager<0x10000) return;
+    const uint32_t speaker=pending.speaker.load(std::memory_order_relaxed);
+    for(uint32_t slot=0;slot<2;++slot) {
+      const uint32_t entry=manager+kHeldSlots+slot*20;
+      if(Read(base,entry)!=speaker || Read(base,entry+4)!=line) continue;
+      const uint32_t index=Read(base,entry+8), held_channel=Read(base,entry+12);
+      if(index>8 || held_channel>3) break;
+      const uint32_t held_instance=Read(base,manager+(index+2)*4);
+      if(held_instance!=voice_instance || held_channel!=channel) break;
+      if(!base[held_instance+1062+held_channel] || !base[held_instance+1140+held_channel]) break;
+      // Held: wait as Skate 3's own intro lines do, until the camera has begun.
+      if(pending.held_since==0) pending.held_since=now;
+      const int64_t camera=g_cutscene_camera_ms.load(std::memory_order_acquire);
+      if(camera==0 || now-camera<REXCVAR_GET(skate3_skate2_intro_line_delay_ms)) break;
+      pending.held_since=0;
+      if(pending.line.exchange(0)!=line) break;
+      auto call=ctx;
+      call.r3.u32=manager; call.r4.u32=speaker; call.r5.u32=line;
+      sub_824A6728(call,base);
+      pending.started_speaker.store(speaker,std::memory_order_relaxed);
+      pending.started_instance.store(held_instance,std::memory_order_relaxed);
+      pending.started_channel.store(held_channel,std::memory_order_relaxed);
+      pending.started_line.store(line,std::memory_order_release);
+      if(REXCVAR_GET(skate3_skate2_goals_log))
+        REXLOG_INFO("skate2-goals: intro line speaker {} line {} started from its hold (instance {:08X} "
+                    "channel {}, held after: {})",speaker,line,held_instance,held_channel,
+                    base[held_instance+1140+held_channel]);
+      break;
+    }
+  }
+}
 extern "C" REX_FUNC(sub_82C5CC90) {
+  ReleaseHeldCutsceneLine(ctx,base,ctx.r3.u32,ctx.r4.u32);
+  TraceCutsceneChannel(base,ctx.r3.u32,ctx.r4.u32,ctx.f1.f64,"entry");
+  struct TraceExit {
+    uint8_t* base; uint32_t instance, channel; double dt;
+    ~TraceExit() { TraceCutsceneChannel(base,instance,channel,dt,"exit"); }
+  } trace_exit{base,ctx.r3.u32,ctx.r4.u32,ctx.f1.f64};
   const uint32_t target=instance.load();
   if(target && ctx.r3.u32==target && ctx.r4.u32!=kSpeechChannel && ctx.r4.u32<2 &&
-     !base[target+0x426+ctx.r4.u32]) return;
+     !base[target+0x426+ctx.r4.u32] && OnlyPedestrianRequestsQueued(base,target)) return;
   if(!SpeechLog()) { __imp__sub_82C5CC90(ctx,base); return; }
   // Original channel, and retail instance 0 (AI skaters) in New San Van.
   const uint32_t voice_instance=ctx.r3.u32, channel=ctx.r4.u32, manager=Read(base,kManager);
@@ -809,14 +1066,20 @@ extern "C" REX_FUNC(sub_824A84B8) {
 }
 // Drain original queues on the audio thread when leaving BAM. The instance
 // remains registered for a return visit; native speech instances are untouched.
+// User, logs 422-423: Skate 3's own cutscene conversations (Carverton's intro, scene B44CB3E1: effect
+// line 99/6059 from nis.big) were silent on every Skate 3 map. Instance 2 channel 0 is the engine's
+// cinematic player (speaker 99 lines); this drain ran on every call off the Skate 2 maps, emptied the
+// instance's request queue and stopped BOTH channels, so the held line was cancelled right after its
+// start (the presenter saw the effect done at +2.85 s, and the cue's fresh start was cancelled too).
+// Original pedestrian lines only ever use channel 1 (kSpeechChannel, see sub_82C5CC90), so only that
+// channel is stopped and the queue only dropped while it holds nothing but pedestrian requests (bank 4).
 extern "C" REX_FUNC(sub_82C5F0D8) {
   const uint32_t target=instance.load();
   if(target && !skate3::world_loading::OriginalPedestriansActive()) {
-    REX_STORE_U32(target+0x6C,0);
-    for(uint32_t channel=0;channel<2;++channel) {
-      if(!base[target+0x426+channel]) continue;
+    if(Read(base,target+0x6C) && OnlyPedestrianRequestsQueued(base,target)) REX_STORE_U32(target+0x6C,0);
+    if(base[target+0x426+kSpeechChannel]) {
       auto call=ctx;
-      call.r3.u64=target; call.r4.u64=channel;
+      call.r3.u64=target; call.r4.u64=kSpeechChannel;
       __imp__sub_82C5E1D8(call,base);
     }
   }

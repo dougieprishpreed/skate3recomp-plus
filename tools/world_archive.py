@@ -37,7 +37,10 @@ def path_hash(name):
     return value
 
 
-def big_entries(data):
+def big_entries(data, skip_wildcards=False):
+    """BIG4/BIGF records. skip_wildcards drops empty pattern records (offset 0, size 0, a '*' in the
+    name): Skate 2's worldmisc.big lists 'data\\content\\world\\stream\\DIST_TrainingFacility_*\\*.*'
+    ahead of the 15 Training Facility streams it stands for."""
     if len(data) < 16 or data[:4] not in (b'BIG4', b'BIGF'):
         raise ValueError('expected BIG4/BIGF')
     count, end = struct.unpack_from('>II', data, 8)
@@ -52,6 +55,9 @@ def big_entries(data):
         if stop < 0:
             raise ValueError('unterminated BIG filename')
         name = data[pos + 8:stop].decode('ascii')
+        if skip_wildcards and offset == 0 and size == 0 and '*' in name:
+            pos = stop + 1
+            continue
         if not name or offset < end or offset + size > len(data):
             raise ValueError(f'invalid BIG entry: {name!r} {offset=} {size=}')
         result.append(Entry(name.replace('\\', '/'), offset, size))

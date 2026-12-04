@@ -23,10 +23,29 @@ int main() {
   const std::array<uint32_t, 5> audio{0x82175EBC, 0x17, 0, 1, 30 * 1024 * 1024};
   CheckRule(ExpandStreamerHeapConfig, streamer, 64 * 1024 * 1024);
   CheckRule(ExpandAudioHeapConfig, audio, 34 * 1024 * 1024);
+  const std::array<uint32_t, 5> system{0x82175E5C, 15, 0, 1, 10 * 1024 * 1024};
+  CheckRule(ExpandSystemHeapConfig, system, 16 * 1024 * 1024);
   // Each rule accepts only its own row.
   auto row = audio;
   assert(!ExpandStreamerHeapConfig(true, row) && row == audio);
+  assert(!ExpandSystemHeapConfig(true, row) && row == audio);
   row = streamer;
   assert(!ExpandAudioHeapConfig(true, row) && row == streamer);
-  std::cout << "Streaming and audio heap config scope and repeat guards passed.\n";
+  assert(!ExpandSystemHeapConfig(true, row) && row == streamer);
+  row = system;
+  assert(!ExpandStreamerHeapConfig(true, row) && row == system);
+  assert(!ExpandAudioHeapConfig(true, row) && row == system);
+  // FullHandFace presentation stores: each sized for 8, only from its retail count, only when enabled.
+  assert(FullHandFaceStoreCount(true, 0x821A9F50, 3) == 8);
+  assert(FullHandFaceStoreCount(true, 0x821A9F74, 8) == 18);
+  assert(FullHandFaceStoreCount(true, 0x821A9FA4, 11) == 26);
+  assert(FullHandFaceStoreCount(false, 0x821A9F50, 3) == 3);
+  assert(FullHandFaceStoreCount(true, 0x821A9F50, 8) == 8);    // Already grown or another build: unchanged.
+  assert(FullHandFaceStoreCount(true, 0x821A9F74, 3) == 3);
+  assert(FullHandFaceStoreCount(true, 0x821A9EEC, 31) == 31);  // PresPedestrian: not ours.
+  // The render object grows to the same count, only from Skate 3's 3.
+  assert(FullHandFaceRenderCount(true, 3) == 8 && FullHandFaceRenderCount(false, 3) == 3);
+  assert(FullHandFaceRenderCount(true, 24) == 24 && FullHandFaceRenderCount(true, 8) == 8);
+  std::cout << "Streaming, audio and system heap config scope and repeat guards passed; "
+               "FullHandFace stores sized for 8.\n";
 }

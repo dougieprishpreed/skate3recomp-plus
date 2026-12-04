@@ -3,6 +3,8 @@
 // NSVCOL2 adds one allowed-floor byte per triangle and counted road quads.
 // NSVCOL3 adds counted crosswalk triangles and water-surface triangles.
 // NSVCOL4 adds counted authored pavement triangles after those areas.
+// NSVCOL5 adds counted interaction waypoints (x, y, z floats, then one flag byte each:
+// 1 = a pedestrian must stand on it) after the pavement triangles.
 // Output: NSVPOL2\0, vertex count, polygon count, nvp, world vertices, polygons, exact grid projected areas.
 // Each output polygon stores nvp vertex indices then nvp Recast neighbor indices.
 #include <Recast.h>
@@ -78,7 +80,8 @@ int main(int argc, char** argv) {
     require(argc == 3 || vehicle, "Unknown navigation bake mode");
     std::ifstream input(std::filesystem::path(argv[1]), std::ios::binary);
     std::array<char,8> magic{}; read(input,magic.data(),magic.size());
-    const bool pavement = magic == std::array<char,8>{'N','S','V','C','O','L','4',0};
+    const bool waypoint_input = magic == std::array<char,8>{'N','S','V','C','O','L','5',0};
+    const bool pavement = waypoint_input || magic == std::array<char,8>{'N','S','V','C','O','L','4',0};
     const bool authored = pavement || magic == std::array<char,8>{'N','S','V','C','O','L','3',0};
     const bool classified = authored || magic == std::array<char,8>{'N','S','V','C','O','L','2',0};
     require(classified || magic == std::array<char,8>{'N','S','V','C','O','L','1',0}, "Invalid collision input version");
@@ -106,6 +109,16 @@ int main(int argc, char** argv) {
       require(n<=1000000,"Authored area triangle count outside bake limits");
       triangles->resize(size_t(n)*9); read(input,triangles->data(),triangles->size());
       for (float v:*triangles) require(std::isfinite(v),"Non-finite authored area triangle");
+    }
+    std::vector<float> waypoints;
+    std::vector<unsigned char> waypoint_flags;
+    if (waypoint_input) {
+      uint32_t n; read(input,&n,1);
+      require(n<=1000000,"Waypoint count outside bake limits");
+      waypoints.resize(size_t(n)*3); read(input,waypoints.data(),waypoints.size());
+      for (float v:waypoints) require(std::isfinite(v),"Non-finite waypoint");
+      waypoint_flags.resize(n); read(input,waypoint_flags.data(),waypoint_flags.size());
+      for (auto flag:waypoint_flags) require(flag<=1,"Invalid waypoint flag");
     }
     require(input.peek() == std::char_traits<char>::eof(), "Unexpected collision input tail");
     for (float v:vertices) require(std::isfinite(v), "Non-finite collision coordinate");
@@ -142,6 +155,51 @@ int main(int argc, char** argv) {
     for (size_t i=0;i<areas.size();++i)
       if (areas[i]!=RC_NULL_AREA) areas[i]=floors[i]?allowed_area:forbidden_area;
     require(rcRasterizeTriangles(&context,vertices.data(),areas.data(),int(count),*solid,cfg.walkableClimb),"Collision rasterization failed");
+    // Reach waypoints (flag 1: sit, ATM, vending machine, fountain, newspaper box)
+    // stand against their prop, and the runtime keeps pedestrians ~0.12 m (layer
+    // setting) inside the walk mesh. Skate 3's own meshes leave props out (its
+    // vending-machine waypoints lie a median 1 m inside the mesh); here props are
+    // static collision. Within kCarve of each, trim what rises above the floor
+    // there so the floor continues under the prop. Waypoint height = the floor.
+    size_t carved=0;
+    for (size_t p=0;p<waypoint_flags.size();++p) {
+      if (!waypoint_flags[p]) continue;
+      constexpr float kCarve=.45f;
+      const float wx=waypoints[p*3], wy=waypoints[p*3+1], wz=waypoints[p*3+2];
+      const int floor_top=int(std::ceil((wy-solid->bmin[1])/solid->ch));
+      if (floor_top<0) continue;
+      const int x0=std::max(0,int(std::floor((wx-kCarve-solid->bmin[0])/solid->cs)));
+      const int x1=std::min(solid->width-1,int(std::floor((wx+kCarve-solid->bmin[0])/solid->cs)));
+      const int z0=std::max(0,int(std::floor((wz-kCarve-solid->bmin[2])/solid->cs)));
+      const int z1=std::min(solid->height-1,int(std::floor((wz+kCarve-solid->bmin[2])/solid->cs)));
+      for (int z=z0;z<=z1;++z) for (int x=x0;x<=x1;++x) {
+        const float dx=solid->bmin[0]+(x+.5f)*solid->cs-wx, dz=solid->bmin[2]+(z+.5f)*solid->cs-wz;
+        if (dx*dx+dz*dz>kCarve*kCarve) continue;
+        rcSpan* previous=nullptr;
+        bool touched=false, floor=false;
+        for (rcSpan* s=solid->spans[x+z*solid->width]; s;) {
+          rcSpan* next=s->next;
+          const int bottom=int(s->smin), top=int(s->smax);
+          if (bottom<=floor_top+cfg.walkableClimb && top>floor_top+cfg.walkableClimb) {
+            // Floor merged with the prop rising out of it: keep only the floor.
+            s->smax=unsigned(std::max(bottom,floor_top)); s->area=allowed_area; ++carved; touched=true;
+          } else if (bottom>floor_top+cfg.walkableClimb && bottom<floor_top+cfg.walkableHeight) {
+            // Prop part above the floor within head height (seat, top): drop it.
+            (previous?previous->next:solid->spans[x+z*solid->width])=next; ++carved; touched=true;
+            s=next; continue;
+          }
+          floor|=std::abs(int(s->smax)-floor_top)<=cfg.walkableClimb && s->area!=RC_NULL_AREA;
+          previous=s; s=next;
+        }
+        if (touched)
+          for (rcSpan* s=solid->spans[x+z*solid->width]; s; s=s->next)
+            floor|=std::abs(int(s->smax)-floor_top)<=cfg.walkableClimb;
+        // A prop with no floor modelled under it: the floor continues there.
+        if (touched && !floor && floor_top>0)
+          require(rcAddSpan(&context,*solid,x,z,(unsigned short)(floor_top-1),(unsigned short)floor_top,
+                            allowed_area,cfg.walkableClimb),"Waypoint floor span failed");
+      }
+    }
     rcFilterLowHangingWalkableObstacles(&context,cfg.walkableClimb,*solid);
     rcFilterLedgeSpans(&context,cfg.walkableHeight,cfg.walkableClimb,*solid);
     rcFilterWalkableLowHeightSpans(&context,cfg.walkableHeight,*solid);
@@ -164,7 +222,116 @@ int main(int argc, char** argv) {
       else if (compact->areas[i]==road_area) compact->areas[i]=RC_NULL_AREA;
     }
     markTriangles(water,Surface::Water,road_area,allowed_area,*compact);
+    const std::vector<unsigned char> before_erosion(compact->areas,compact->areas+compact->spanCount);
     require(rcErodeWalkableArea(&context,cfg.walkableRadius,*compact),"Agent clearance erosion failed");
+    // Interaction waypoints (bench seats, vending machines, fountains) sit against
+    // their prop: inside the clearance band. A pedestrian must reach each one to
+    // within a few centimetres (moveontowaypoint INTERACTION_DIST 0.025, height
+    // tolerance 1.8), so give back eroded floor: a walk from the waypoint over
+    // connected pre-erosion floor (never road, water or forbidden floor, never
+    // another level: connections are walkable steps) to the nearest surviving
+    // floor, widened by kMargin steps, plus kAround steps around the waypoint.
+    // Surviving floor counts only in an area of at least minRegionArea spans:
+    // a pocket (under a seat, a strip between props) is dropped by region
+    // filtering and would take the restored floor with it.
+    // Without such floor within kSearch steps nothing is given back.
+    size_t restored=0, reached=0, seedless=0, routeless=0;
+    {
+      const int w=compact->width, h=compact->height;
+      std::vector<int> span_x(compact->spanCount), span_z(compact->spanCount);
+      for (int z=0;z<h;++z) for (int x=0;x<w;++x) {
+        const auto& cell=compact->cells[x+z*w];
+        for (unsigned int i=cell.index;i<cell.index+cell.count;++i) { span_x[i]=x; span_z[i]=z; }
+      }
+      auto neighbours=[&](int i, auto&& visit) {
+        const rcCompactSpan& s=compact->spans[i];
+        for (int dir=0;dir<4;++dir) {
+          if (rcGetCon(s,dir)==RC_NOT_CONNECTED) continue;
+          const int ax=span_x[i]+rcGetDirOffsetX(dir), az=span_z[i]+rcGetDirOffsetY(dir);
+          visit(int(compact->cells[ax+az*w].index)+rcGetCon(s,dir));
+        }
+      };
+      constexpr int kSearch=40, kMargin=2, kAround=3;
+      constexpr float kSeedRadius=.3f, kHeight=1.8f;
+      // Connected areas of surviving floor and their sizes.
+      std::vector<int> area_of(compact->spanCount,-1), area_size;
+      for (int i=0;i<compact->spanCount;++i) {
+        if (compact->areas[i]==RC_NULL_AREA || area_of[i]>=0) continue;
+        const int id=int(area_size.size());
+        std::vector<int> stack{i};
+        area_of[i]=id; int size=0;
+        while (!stack.empty()) {
+          const int s=stack.back(); stack.pop_back(); ++size;
+          neighbours(s,[&](int n) {
+            if (compact->areas[n]!=RC_NULL_AREA && area_of[n]<0) { area_of[n]=id; stack.push_back(n); }
+          });
+        }
+        area_size.push_back(size);
+      }
+      auto lasting=[&](int i) {
+        return compact->areas[i]!=RC_NULL_AREA && area_of[i]>=0 && area_size[area_of[i]]>=cfg.minRegionArea;
+      };
+      std::vector<int> depth(compact->spanCount,-1), parent(compact->spanCount,-1);
+      std::vector<int> budget(compact->spanCount,-1), budgeted;
+      std::vector<int> touched, frontier, next;
+      for (size_t p=0;p<waypoints.size();p+=3) {
+        const float wx=waypoints[p], wy=waypoints[p+1], wz=waypoints[p+2];
+        for (int i:touched) { depth[i]=-1; parent[i]=-1; }
+        touched.clear(); frontier.clear();
+        // Seeds: per column within kSeedRadius, the pre-erosion floor nearest the waypoint's height.
+        const int x0=std::max(0,int(std::floor((wx-kSeedRadius-compact->bmin[0])/cfg.cs)));
+        const int x1=std::min(w-1,int(std::floor((wx+kSeedRadius-compact->bmin[0])/cfg.cs)));
+        const int z0=std::max(0,int(std::floor((wz-kSeedRadius-compact->bmin[2])/cfg.cs)));
+        const int z1=std::min(h-1,int(std::floor((wz+kSeedRadius-compact->bmin[2])/cfg.cs)));
+        for (int z=z0;z<=z1;++z) for (int x=x0;x<=x1;++x) {
+          const float dx=compact->bmin[0]+(x+.5f)*cfg.cs-wx, dz=compact->bmin[2]+(z+.5f)*cfg.cs-wz;
+          if (dx*dx+dz*dz>kSeedRadius*kSeedRadius) continue;
+          const auto& cell=compact->cells[x+z*w];
+          int best=-1; float best_dy=kHeight;
+          for (unsigned int i=cell.index;i<cell.index+cell.count;++i) {
+            const float dy=std::abs(compact->bmin[1]+compact->spans[i].y*cfg.ch-wy);
+            if (before_erosion[i]!=RC_NULL_AREA && dy<=best_dy) { best=int(i); best_dy=dy; }
+          }
+          if (best>=0) { depth[best]=0; touched.push_back(best); frontier.push_back(best); }
+        }
+        // Breadth-first over connected pre-erosion floor to the nearest surviving floor.
+        int goal=-1;
+        if (frontier.empty()) ++seedless;
+        for (int i:frontier) if (lasting(i)) { goal=i; break; }
+        for (int d=0;goal<0 && !frontier.empty() && d<kSearch;++d) {
+          next.clear();
+          for (int i:frontier) {
+            neighbours(i,[&](int n) {
+              if (goal>=0 || depth[n]>=0 || before_erosion[n]==RC_NULL_AREA) return;
+              depth[n]=d+1; parent[n]=i; touched.push_back(n); next.push_back(n);
+              if (lasting(n)) goal=n;
+            });
+          }
+          frontier.swap(next);
+        }
+        if (goal<0) { routeless+=!touched.empty(); continue; }
+        // Restore the path (goal back to its seed) and the waypoint surroundings, widened.
+        std::vector<std::pair<int,int>> grow;
+        for (int i=goal;i>=0;i=parent[i]) grow.emplace_back(i,kMargin);
+        for (int i:touched) if (depth[i]==0) grow.emplace_back(i,kAround);
+        for (int i:budgeted) budget[i]=-1;
+        budgeted.clear();
+        size_t here=0;
+        std::vector<std::pair<int,int>> queue(grow.begin(),grow.end());
+        for (size_t q=0;q<queue.size();++q) {
+          const auto [i,left]=queue[q];
+          if (budget[i]>=left) continue;
+          if (budget[i]<0) budgeted.push_back(i);
+          budget[i]=left;
+          if (compact->areas[i]==RC_NULL_AREA) { compact->areas[i]=before_erosion[i]; ++here; }
+          if (area_of[i]<0) area_of[i]=area_of[goal];
+          if (left>0) neighbours(i,[&](int n) {
+            if (before_erosion[n]!=RC_NULL_AREA && budget[n]<left-1) queue.emplace_back(n,left-1);
+          });
+        }
+        restored+=here; ++reached;
+      }
+    }
     require(rcBuildDistanceField(&context,*compact),"Distance field failed");
     require(rcBuildRegions(&context,*compact,cfg.borderSize,cfg.minRegionArea,cfg.mergeRegionArea),"Walkable region construction failed");
     require(rcBuildContours(&context,*compact,cfg.maxSimplificationError,cfg.maxEdgeLen,*contours),"Contour construction failed");
@@ -192,6 +359,9 @@ int main(int argc, char** argv) {
     write(output,projected_area.data(),projected_area.size());
     output.close();require(bool(output),"Unable to finish navigation output");
     std::cout<<count<<" collision triangles -> "<<mesh->npolys<<" walkable polygons\n";
+    if (waypoint_input)
+      std::cout<<"waypoints "<<waypoints.size()/3<<" clearance restored at "<<reached<<" ("<<restored
+               <<" spans) no floor "<<seedless<<" no route "<<routeless<<" prop spans carved "<<carved<<"\n";
     return 0;
   } catch (const std::exception& e) { std::cerr<<e.what()<<'\n';return 1; }
 }

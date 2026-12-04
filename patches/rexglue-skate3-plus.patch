@@ -149,6 +149,98 @@ index 0000000..eaeb11a
 +void TraceGuestTimingEvent(uint16_t kind, uint32_t site, uint16_t arg);
 +
 +}  // namespace rex::chrono
+diff --git a/include/rex/graphics/app_readback.h b/include/rex/graphics/app_readback.h
+new file mode 100644
+index 0000000..bdf8639
+--- /dev/null
++++ b/include/rex/graphics/app_readback.h
+@@ -0,0 +1,70 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::graphics {
++
++// App-registered resolve readback ranges. A native renderer that draws a guest texture the game fills with
++// render-to-texture resolves (Skate 3's crowd impostor atlas: the crowd characters are rendered into it
++// every frame, then drawn as billboards) needs the resolved pixels in guest memory, where its decoder
++// reads them; resolves otherwise stay GPU-side (readback_resolve = none). A resolve that writes into a
++// registered range is copied back synchronously, like the targeted Import-Skater copy, but only in one GPU
++// frame out of native_render_app_readback_frames, and only the first resolve into the range in that frame
++// (the game may reuse the memory later in the frame). Slots 0..kAppResolveReadbackSlots-1; length 0 clears
++// a slot.
++inline constexpr uint32_t kAppResolveReadbackSlots = 4;
++void SetAppResolveReadbackRange(uint32_t slot, uint32_t start, uint32_t length);
++// Backends: true when this resolve (guest physical start, length) falls in a registered range and the
++// range's copy window for this GPU frame is open (opens the window when due).
++bool AppResolveReadbackWanted(uint32_t written_address, uint32_t written_length, uint64_t frame);
++// Backends, before a resolve: true when the copy destination (RB_COPY_DEST_BASE, guest physical) lies in a
++// registered range. Such a resolve must take the readback path even in gameplay, where resolves otherwise
++// go GPU-side only (log 433: the crowd atlas resolves never reached guest memory during a contest; only
++// the pause menu's screenshot window copied anything).
++bool AppResolveReadbackRangeContains(uint32_t copy_dest_base);
++// Diagnostics (native_render_app_readback_dumps, 0 = off): true when this app-range copy should be saved to
++// logs/readback_dumps (the first N copies of each slot after the slot's range was set); slot and index out.
++bool AppResolveReadbackDumpWanted(uint32_t written_address, uint32_t& slot_out, uint32_t& index_out);
++// Backends: after a CPU copy has landed in guest memory (any readback path; only copies whose start lies
++// in a registered range count).
++void NoteAppResolveReadbackCopy(uint32_t written_address);
++// The same for a copy delivered after its frame (asynchronous readback): guest_frame = GuestSwapsExecuted()
++// when the copy was recorded.
++void NoteAppResolveReadbackCopy(uint32_t written_address, uint32_t guest_frame);
++// Consumers (a native decoder): the number of CPU copies that have landed in the registered range holding
++// this guest physical address, counting on across range changes (0 = not in a range, or no copy yet). A
++// new count means the range's guest memory holds a new image. Content probes on a few sample points miss
++// that: log 440, the crowd atlas's 8x8 probe grid sat on empty background between the characters, so the
++// native crowd re-decoded twice in 45 s of Monster Open and showed one stale atlas frame.
++uint32_t AppResolveReadbackCopyCount(uint32_t guest_address);
++// Both at once: (guest frame of the latest copy << 32) | copy count, 0 when none. The guest frame is
++// GuestSwapsExecuted() when the copy landed: the frame whose commands produced that image.
++uint64_t AppResolveReadbackCopyInfo(uint32_t guest_address);
++
++// Guest frame serials. VdSwap numbers the swap packets it writes (NoteGuestSwapIssued returns 1, 2, ..;
++// the serial is the packet's fifth word) and the command processor records each serial as it executes the
++// packet (NoteGuestSwapExecuted). Guest frame k = the commands issued after the k-th VdSwap: on the
++// game's render thread during that frame GuestSwapsIssued() == k, and on the command processor while it
++// executes those commands GuestSwapsExecuted() == k. This pairs GPU-side events (a readback copy) with
++// what the game's render thread captured for the same frame (Skate 3's crowd impostor quads, whose
++// framing changes with each atlas image: log 441).
++uint32_t NoteGuestSwapIssued();
++void NoteGuestSwapExecuted(uint32_t serial);
++uint32_t GuestSwapsIssued();
++uint32_t GuestSwapsExecuted();
++
++// App readback passes. Under native draw suppression a pass whose surface pitch is suppressed never
++// draws, and its resolves are dropped, so nothing reaches a registered range: Skate 3's crowd target
++// render draws into a framebuffer-wide surface (log 428: 160 impostors captured and drawn every frame,
++// no resolve into the atlas, an invisible crowd). A suppressed pass (census key: pitch, MSAA, color 0
++// format, EDRAM base) whose resolve destination lies in a registered range is learned and then runs on
++// the emulated GPU, draws and resolves, until it stops resolving there (120 frames). A learned pass
++// that draws more than 256 times in one frame shares its key with a scene pass: suppressed again
++// (logged). Backends, command processor thread only:
++// at a suppressed resolve: true to execute it (a learned pass), false to drop it (not an app pass, or
++// learned just now: this frame's draws were skipped, its EDRAM holds no image yet);
++bool AppReadbackPassResolve(uint64_t pass_key, uint32_t copy_dest_base, uint64_t frame);
++// at a suppressed draw: true to execute it (the pass is learned and live).
++bool AppReadbackPassDraw(uint64_t pass_key, uint64_t frame);
++
++}  // namespace rex::graphics
+diff --git a/include/rex/graphics/flags.h b/include/rex/graphics/flags.h
+index 47425f3..8ca8848 100644
+--- a/include/rex/graphics/flags.h
++++ b/include/rex/graphics/flags.h
+@@ -33,7 +33,11 @@ REXCVAR_DECLARE(std::string, readback_resolve);
+ REXCVAR_DECLARE(bool, readback_resolve_half_pixel_offset);
+ REXCVAR_DECLARE(int32_t, native_render_force_resolve_readback_max_length);
+ REXCVAR_DECLARE(int32_t, native_render_force_resolve_readback_min_length);
++REXCVAR_DECLARE(int32_t, native_render_force_resolve_readback_skip_address);
++REXCVAR_DECLARE(int32_t, native_render_readback_dump_address);
+ REXCVAR_DECLARE(int32_t, native_render_targeted_readback_min_interval_ms);
++REXCVAR_DECLARE(int32_t, native_render_app_readback_frames);
++REXCVAR_DECLARE(int32_t, native_render_app_readback_dumps);
+ REXCVAR_DECLARE(bool, readback_memexport);
+ REXCVAR_DECLARE(bool, readback_memexport_fast);
+ REXCVAR_DECLARE(bool, occlusion_query_enable);
 diff --git a/include/rex/graphics/native_rhi.h b/include/rex/graphics/native_rhi.h
 index d2bdcd4..4d1b9ae 100644
 --- a/include/rex/graphics/native_rhi.h
@@ -241,6 +333,161 @@ index d2bdcd4..4d1b9ae 100644
   protected:
    virtual ~Device() = default;
  };
+diff --git a/include/rex/graphics/pipeline/render_target/cache.h b/include/rex/graphics/pipeline/render_target/cache.h
+index a22dc71..14daee2 100644
+--- a/include/rex/graphics/pipeline/render_target/cache.h
++++ b/include/rex/graphics/pipeline/render_target/cache.h
+@@ -541,6 +541,21 @@ class RenderTargetCache {
+                                             RenderTarget*& color_render_target_out,
+                                             std::vector<Transfer>& color_transfers_out);
+ 
++  // Sets up a clear of an EDRAM sample-space rectangle (relative to the render target's base) in the
++  // host render target with the given base, pitch, sample count and guest format (32bpp colour or
++  // depth), via a host render target clear like PrepareHostRenderTargetsResolveClear. For a clear the
++  // guest issued over the same tiles at another sample count or format: the EDRAM then holds the raw
++  // clear value, which this render target reads in its own format. Ownership of the covered tiles moves
++  // to it. Returns whether anything is left to clear.
++  bool PrepareHostRenderTargetClearSamples(bool is_depth, uint32_t base_tiles,
++                                           uint32_t pitch_tiles_at_32bpp,
++                                           xenos::MsaaSamples msaa_samples, uint32_t guest_format,
++                                           uint32_t x_samples, uint32_t y_samples,
++                                           uint32_t width_samples, uint32_t height_samples,
++                                           Transfer::Rectangle& clear_rectangle_out,
++                                           RenderTarget*& render_target_out,
++                                           std::vector<Transfer>& transfers_out);
++
+   // Returns whether every EDRAM tile range for which the given render target
+   // holds the up-to-date contents - as the current owner, or as the latest
+   // host depth copy if the host depth encoding differs from the guest - lies
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 0cafcfa..bc9a3df 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -15,6 +15,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <string_view>
+@@ -250,6 +251,20 @@ class VulkanCommandProcessor : public CommandProcessor {
+   uint32_t BeginGpuTimestampedRegion(rex::perf::DrawBucket bucket) {
+     return BeginGpuTimestampedDraw(bucket);
+   }
++  // Labels the next timed interval (e.g. a resolve gap with the resolve's
++  // destination: address << 32 | length) for the slow-frame log.
++  void TagNextGpuTimestampedRegion(uint64_t tag) { next_gpu_timestamp_tag_ = tag; }
++  // The range the last render target resolve wrote (render_target_cache Resolve), for the dead
++  // guest pass tracking (native_render_skip_dead_guest_passes).
++  void NoteResolveWritten(uint32_t address, uint32_t length) {
++    last_resolve_written_address_ = address;
++    last_resolve_written_length_ = length;
++  }
++  // A scaled resolve range written down to shared memory for an unscaled read: its producer's output
++  // is read outside its own pass.
++  void NoteGuestPassOutputDownscaled(uint32_t address, uint32_t length);
++  // ORs bits into the tag of the most recently opened timed interval.
++  void MarkLastGpuTimestampTag(uint64_t bits);
+   void SetViewport(const VkViewport& viewport);
+   void SetScissor(const VkRect2D& scissor);
+ 
+@@ -481,6 +496,23 @@ class VulkanCommandProcessor : public CommandProcessor {
+     uint64_t last_used_frame = 0;
+   };
+   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
++  // App readback range copies (app_readback.h) in flight: recorded into a readback_buffers_ slot with no
++  // queue drain, copied into guest memory once their submission has completed (DeliverAppReadbacks, at
++  // each swap; wait = true awaits them first). Log 442: the synchronous drain at every crowd atlas copy
++  // left 3-5 ms of GPU idle time per frame on average.
++  struct PendingAppReadback {
++    uint64_t key = 0;
++    uint32_t index = 0;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    uint64_t submission = 0;
++    uint32_t address = 0;
++    uint32_t length = 0;
++    uint32_t guest_frame = 0;
++    uint32_t copy_src_select = 0;
++    uint32_t depth_clear = 0;
++  };
++  std::vector<PendingAppReadback> pending_app_readbacks_;
++  void DeliverAppReadbacks(bool wait);
+   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
+   static constexpr size_t kMaxReadbackBuffers = 256;
+   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
+@@ -844,7 +876,9 @@ class VulkanCommandProcessor : public CommandProcessor {
+     std::vector<rex::perf::DrawBucket> buckets;
+     std::vector<uint32_t> bucket_start_queries;
+     std::vector<uint32_t> bucket_end_queries;
++    std::vector<uint64_t> bucket_tags;
+   };
++  uint64_t next_gpu_timestamp_tag_ = 0;
+   std::array<GpuTimestampFrame, kMaxFramesInFlight> gpu_timestamp_frames_;
+   // Averaged full-frame GPU time attribution, logged periodically when bucket
+   // timestamps are enabled.
+@@ -856,6 +890,61 @@ class VulkanCommandProcessor : public CommandProcessor {
+   uint64_t gpu_profile_span_us_ = 0;
+   uint64_t gpu_profile_submissions_ = 0;
+   uint32_t gpu_profile_frames_ = 0;
++  // vulkan_gpu_pass_census over the same window: GPU time and interval count
++  // per interval tag (bit 63: a guest draw pass's render target; otherwise a
++  // resolve gap's destination), and draws per pass tag (recorded at IssueDraw).
++  struct GpuPassCensusEntry {
++    uint64_t us = 0;
++    uint32_t n = 0;
++  };
++  std::unordered_map<uint64_t, GpuPassCensusEntry> gpu_pass_census_;
++  std::unordered_map<uint64_t, uint32_t> gpu_pass_census_draws_;
++
++  // Dead guest pass skipping (native_render_skip_dead_guest_passes): per guest render pass (the census
++  // key: surface pitch, MSAA, color format, EDRAM base) over a 60-frame window.
++  struct GuestPassLiveness {
++    uint64_t last_frame = UINT64_MAX;
++    uint32_t frames_seen = 0;       // frames with a draw of the pass
++    uint32_t frames_resolved = 0;   // frames with a resolve of the pass
++    uint64_t last_resolve_frame = UINT64_MAX;
++    uint32_t draws = 0;
++    uint32_t resolves = 0;
++    bool read_elsewhere = false;    // sampled by another executing pass, downscaled or read back
++    bool dead = false;              // skipped
++    uint32_t streak = 0;            // consecutive frames drawn and resolved, read nowhere else
++    uint32_t dest = 0, length = 0;  // its last resolve
++  };
++  static constexpr uint32_t kGuestPassWindowFrames = 60;   // statistics window (log)
++  static constexpr uint32_t kGuestPassDeadStreak = 20;     // frames to qualify (log 404: a 60-frame
++                                                           // window let 1.7 s of a segment through)
++  std::unordered_map<uint64_t, GuestPassLiveness> guest_pass_liveness_;
++  // Resolve outputs of tracked passes: start address -> (end address, pass key).
++  std::map<uint32_t, std::pair<uint32_t, uint64_t>> guest_pass_outputs_;
++  uint64_t guest_pass_window_frame_ = 0;
++  bool dead_guest_pass_active_ = false;
++  uint64_t dead_guest_pass_skipped_draws_ = 0;
++  uint64_t dead_guest_pass_skipped_resolves_ = 0;
++  uint32_t last_resolve_written_address_ = 0;
++  uint32_t last_resolve_written_length_ = 0;
++  bool last_resolve_readback_path_ = false;
++  // App readback passes (app_readback.h): the EDRAM bases the last executed app-pass draw used, so a
++  // suppressed resolve's clear of those bases still runs (clear only).
++  uint32_t app_pass_color_base_ = UINT32_MAX;
++  uint32_t app_pass_depth_base_ = UINT32_MAX;
++  uint64_t app_pass_draw_frame_ = 0;
++  uint32_t app_pass_msaa_ = 0;  // RB_SURFACE_INFO msaa_samples of the last app-pass draw
++  bool AppPassClearWanted(const RegisterFile& regs);
++  // A dropped resolve's clear of the tiles an app pass draws into, pending until the app pass's next
++  // draw, which applies it to the app pass's own render targets (ApplyAppPassPendingClears).
++  VulkanRenderTargetCache::ResolveClearSamples app_pass_pending_clear_;
++  bool app_pass_pending_depth_ = false;
++  bool app_pass_pending_color_ = false;
++  uint64_t app_pass_pending_frame_ = 0;
++  void ApplyAppPassPendingClears(const RegisterFile& regs);
++  uint64_t GuestPassKey(const RegisterFile& regs) const;
++  void NoteGuestPassReads(uint64_t pass_key, const RegisterFile& regs, const Shader* vertex_shader,
++                          const Shader* pixel_shader);
++  void UpdateDeadGuestPasses();
+   struct VertexBufferState {
+     uint32_t address = UINT32_MAX;
+     uint32_t size = UINT32_MAX;
 diff --git a/include/rex/graphics/vulkan/native_rhi_vulkan.h b/include/rex/graphics/vulkan/native_rhi_vulkan.h
 index d4c99fd..7d36bc4 100644
 --- a/include/rex/graphics/vulkan/native_rhi_vulkan.h
@@ -259,6 +506,64 @@ index d4c99fd..7d36bc4 100644
                                 uint32_t height, nrhi::Texture** guest_output_out);
  
  // Vulkan-only frame epilogue: ends any render pass still open in the frame
+diff --git a/include/rex/graphics/vulkan/render_target_cache.h b/include/rex/graphics/vulkan/render_target_cache.h
+index 849f271..a7c2884 100644
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -110,6 +110,43 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+                VulkanTextureCache& texture_cache, uint32_t& written_address_out,
+                uint32_t& written_length_out,
+                bool debug_log_team_profile_background_trace = false);
++  // The next Resolve only performs its clears (no copy into memory): a suppressed pass's resolve whose
++  // clear prepares an app readback pass's render targets (app_readback.h).
++  // record_only: only record the clear (last_clear_only_resolve) and run nothing on the GPU (its own render
++  // targets belong to a suppressed pass; the app pass applies the recorded clear to its own targets).
++  void SetNextResolveClearOnly(bool record_only = false) {
++    next_resolve_clear_only_ = true;
++    next_resolve_record_only_ = record_only;
++  }
++  // The clear of the last clear-only resolve in EDRAM sample space, relative to its render targets'
++  // bases (32bpp colour only), for ClearRenderTargetSamples.
++  struct ResolveClearSamples {
++    bool depth = false;
++    bool color = false;
++    uint32_t depth_base = 0;
++    uint32_t color_base = 0;
++    uint32_t pitch_tiles = 0;  // at 32bpp
++    uint32_t msaa_samples = 0;
++    uint32_t depth_format = 0;
++    uint32_t color_format = 0;
++    uint32_t x_samples = 0;
++    uint32_t y_samples = 0;
++    uint32_t width_samples = 0;
++    uint32_t height_samples = 0;
++    uint32_t depth_value = 0;
++    uint64_t color_value = 0;
++  };
++  const ResolveClearSamples& last_clear_only_resolve() const { return last_clear_only_resolve_; }
++  // Clears an EDRAM sample-space rectangle (relative to the base) of the host render target with the
++  // given base, pitch, sample count and guest format (depth or 32bpp colour) to a raw EDRAM clear value,
++  // moving the tiles' ownership to it: what the tiles hold after a guest clear issued over them at
++  // another sample count or format. Host render target path only; must be in a frame. The cleared
++  // pixel rectangle goes to pixels_out (x, y, width, height) if not null.
++  bool ClearRenderTargetSamples(bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
++                                xenos::MsaaSamples msaa_samples, uint32_t guest_format,
++                                uint32_t x_samples, uint32_t y_samples, uint32_t width_samples,
++                                uint32_t height_samples, uint64_t clear_value,
++                                uint32_t* pixels_out = nullptr);
+   void DebugLogLastUpdateRenderTargetsForTeamProfileBackgroundDraw(uint64_t frame) const;
+ 
+   // Returns true if any downloads were submitted to the command processor.
+@@ -885,6 +922,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+                          uint32_t dump_pitch);
+ 
+   bool gamma_render_target_as_unorm16_ = false;
++  bool next_resolve_clear_only_ = false;  // SetNextResolveClearOnly
++  bool next_resolve_record_only_ = false;
++  ResolveClearSamples last_clear_only_resolve_;
+ 
+   bool depth_unorm24_vulkan_format_supported_ = false;
+   bool depth_float24_round_ = false;
 diff --git a/include/rex/input/input.h b/include/rex/input/input.h
 index 450eb34..66208ed 100644
 --- a/include/rex/input/input.h
@@ -465,7 +770,7 @@ index d092130..5bc8fa5 100644
 +
  }  // namespace rex::ui
 diff --git a/include/rex/ui/overlay/simple_settings_overlay.h b/include/rex/ui/overlay/simple_settings_overlay.h
-index e4d1c0c..fc311ef 100644
+index e4d1c0c..412ab1a 100644
 --- a/include/rex/ui/overlay/simple_settings_overlay.h
 +++ b/include/rex/ui/overlay/simple_settings_overlay.h
 @@ -48,12 +48,15 @@ class SimpleSettingsDialog final : public ImGuiDialog {
@@ -504,12 +809,13 @@ index e4d1c0c..fc311ef 100644
    float field_of_view_ = 60.0f;
    bool fullscreen_ = true;
    bool vsync_ = false;
-@@ -126,6 +134,21 @@ class SimpleSettingsDialog final : public ImGuiDialog {
+@@ -126,6 +134,22 @@ class SimpleSettingsDialog final : public ImGuiDialog {
    int stream_probe_index_ = 0;
    bool mode_indicator_ = true;
    bool fps_counter_ = false;
 +  bool update_check_ = true;
 +  bool indoor_lighting_ = true;
++  bool area_looks_ = true;
 +  // World > Sun position (hot; original game light is the default).
 +  float ped_voice_volume_ = 100.0f;
 +  bool sun_override_ = false;
@@ -527,7 +833,7 @@ index e4d1c0c..fc311ef 100644
    bool rumble_ = true;
    float mnk_sensitivity_ = 1.0f;
 diff --git a/include/rex/ui/presenter.h b/include/rex/ui/presenter.h
-index cc6e25b..96ea166 100644
+index cc6e25b..c34483b 100644
 --- a/include/rex/ui/presenter.h
 +++ b/include/rex/ui/presenter.h
 @@ -370,6 +370,29 @@ class Presenter {
@@ -573,7 +879,7 @@ index cc6e25b..96ea166 100644
    enum class PaintResult {
      kPresented,
      kPresentedSuboptimal,
-@@ -1004,6 +1033,13 @@ class Presenter {
+@@ -1004,6 +1033,28 @@ class Presenter {
    // connection as the next successful reconnection should be followed by a
    // repaint request anyway.
    std::atomic<bool> ui_thread_paint_requested_{false};
@@ -584,6 +890,21 @@ index cc6e25b..96ea166 100644
 +  std::atomic<uint64_t> ui_thread_paint_request_time_ms_{0};
 +  // Re-issues during the current stall, for logging.
 +  std::atomic<uint32_t> ui_thread_paint_request_reissues_{0};
++
++  // Paint backlog (presenter_paint_backlog_skip_ms): steady clock milliseconds
++  // (never 0 once set) when a paint last took a guest output image from the
++  // mailbox (ConsumeGuestOutput with the paint configuration). With the GPU
++  // saturated by guest frames, the swapchain acquire starves and no paint
++  // consumes anything while the guest keeps refreshing; the guest output
++  // thread then skips refreshes (guest-output-thread state below) so the GPU
++  // gets time to present.
++  std::atomic<uint64_t> guest_output_last_paint_consume_ms_{0};
++  // Guest output thread only.
++  uint32_t guest_output_backlog_consecutive_skips_ = 0;
++  uint32_t guest_output_backlog_log_skips_ = 0;
++  uint32_t guest_output_backlog_log_refreshes_ = 0;
++  uint64_t guest_output_backlog_log_max_wait_ms_ = 0;
++  uint64_t guest_output_backlog_log_start_ms_ = 0;
  
    std::mutex guest_output_paint_config_mutex_;
    // UI thread: writable, guest output thread: read-only.
@@ -1752,7 +2073,7 @@ index 5044c26..0260276 100644
  
  }  // namespace rex::thread
 diff --git a/src/filesystem/virtual_file_system.cpp b/src/filesystem/virtual_file_system.cpp
-index b56664b..2918210 100644
+index b56664b..a4dd935 100644
 --- a/src/filesystem/virtual_file_system.cpp
 +++ b/src/filesystem/virtual_file_system.cpp
 @@ -228,14 +228,30 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
@@ -1814,6 +2135,498 @@ index b56664b..2918210 100644
      was_resolved = true;
    }
    return was_resolved;
+@@ -383,7 +393,24 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
+     }
+ 
+     auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+-    entry = parent_entry->GetChild(file_name);
++    // A symbolic link registered for this exact file overrides the file the
++    // parent device also has (a mod's replacement archive, e.g. miscload.big).
++    bool exact_link = false;
++    if (!root_entry) {
++      const auto full_path = rex::string::utf8_canonicalize_guest_path(path);
++      auto global_lock = global_critical_region_.Acquire();
++      auto link = MostSpecificLink(symlinks_, full_path);
++      exact_link = link != symlinks_.cend() && link->first.size() == full_path.size();
++    }
++    if (exact_link) {
++      entry = ResolvePath(path);
++      if (entry) {
++        parent_entry = entry->parent();
++      }
++    }
++    if (!entry) {
++      entry = parent_entry->GetChild(file_name);
++    }
+     if (!entry && !root_entry) {
+       // Some virtual overlays are registered for a full path that doesn't exist
+       // under the real parent device. Resolve the full path too so those
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index a9e0318..e17e206 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
++#include <bit>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstring>
+@@ -21,6 +23,7 @@
+ #include <rex/dbg.h>
+ #include <rex/perf/counter.h>
+ #include <rex/chrono/clock.h>
++#include <rex/graphics/app_readback.h>
+ #include <rex/graphics/command_processor.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/graphics_system.h>
+@@ -76,6 +79,22 @@ REXCVAR_DEFINE_INT32(native_render_force_resolve_readback_max_length, 0, "GPU",
+     .range(0, 16 * 1024 * 1024)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_INT32(native_render_force_resolve_readback_skip_address, 0, "GPU",
++                     "Companion to native_render_force_resolve_readback_max_length: a resolve to exactly "
++                     "this guest physical address skips the forced CPU copy (it still executes GPU-side), "
++                     "so an image the app wrote there itself stays in guest memory for the CPU reader "
++                     "(Skate 3 New San Van photo grab: the native shot at 0x04911000 instead of the "
++                     "emulated re-render of it). 0 disables (default).")
++    .range(0, 0x1FFFFFFF)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_INT32(native_render_readback_dump_address, 0, "GPU",
++                     "Diagnostics: every forced CPU readback to exactly this guest physical address is also "
++                     "written raw to logs/readback_dumps (at most 40 per session; Skate 3 photo cover "
++                     "compose: 0x04911000 = 76615680). 0 disables (default).")
++    .range(0, 0x1FFFFFFF)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_INT32(native_render_targeted_readback_min_interval_ms, 33, "GPU",
+                      "Minimum interval between the targeted always-on resolve readbacks "
+                      "(the non-gameplay Import-Skater/preview target) in milliseconds. "
+@@ -101,6 +120,21 @@ REXCVAR_DEFINE_INT32(native_render_force_resolve_readback_min_length, 0, "GPU",
+     .range(0, 16 * 1024 * 1024)
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_INT32(native_render_app_readback_dumps, 0, "GPU",
++                     "Diagnostics: save the first N CPU copies of each app readback range (app_readback.h) to "
++                     "logs/readback_dumps after the range is set (each contest's crowd atlas and stencil); 0 = "
++                     "off")
++    .range(0, 64)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_INT32(native_render_app_readback_frames, 4, "GPU",
++                     "App-registered resolve readback ranges (rex/graphics/app_readback.h; Skate 3's crowd "
++                     "impostor atlas): resolves into a registered range are copied to guest memory in one GPU "
++                     "frame out of this many (every resolve of that frame). Each copy is a synchronous GPU "
++                     "drain (round 352: 4, the atlas updated 15 times a second at 60 fps)")
++    .range(1, 60)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
+                     "Enable CPU readback of shader memexport writes for guest memory "
+                     "coherency (can reduce correctness issues, but may add GPU/CPU sync cost)")
+@@ -151,8 +185,268 @@ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+   return ReadbackResolveMode::kDisabled;
+ }
+ 
++// App-registered readback ranges (see app_readback.h): start << 32 | length, and the GPU frame + 1 whose
++// copy window is open (0 = none yet).
++std::atomic<uint64_t> g_app_readback_range[kAppResolveReadbackSlots];
++std::atomic<uint64_t> g_app_readback_window[kAppResolveReadbackSlots];
++// The GPU frame + 1 of the last copy frame shared by all slots (0 = none yet): every armed range is copied in
++// the same frames (log 443: per-slot windows drifted a frame apart, Skate 3's crowd atlas and its coverage
++// were copied in alternate frames, so the crowd pass ran twice per interval and each image paired with a
++// different frame).
++std::atomic<uint64_t> g_app_readback_copy_frame{0};
++// Copies saved per slot since its range was last set (AppResolveReadbackDumpWanted).
++std::atomic<uint32_t> g_app_readback_dumps[kAppResolveReadbackSlots];
++// Per slot: (guest frame of the latest copy << 32) | CPU copies landed, never reset
++// (NoteAppResolveReadbackCopy / AppResolveReadbackCopyInfo).
++std::atomic<uint64_t> g_app_readback_copies[kAppResolveReadbackSlots];
++// Guest frame serials (app_readback.h): swap packets written by VdSwap / executed by the command processor.
++std::atomic<uint32_t> g_guest_swaps_issued{0};
++std::atomic<uint32_t> g_guest_swaps_executed{0};
++
++// The slot whose registered range holds this guest physical address, or kAppResolveReadbackSlots.
++uint32_t FindAppResolveReadbackSlot(uint32_t guest_address) {
++  const uint64_t address = guest_address & 0x1FFFFFFFu;
++  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
++    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
++    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
++    if (range != 0 && address >= start && address < end) {
++      return slot;
++    }
++  }
++  return kAppResolveReadbackSlots;
++}
++
+ }  // namespace
+ 
++void SetAppResolveReadbackRange(uint32_t slot, uint32_t start, uint32_t length) {
++  if (slot >= kAppResolveReadbackSlots) {
++    return;
++  }
++  const uint64_t value = length != 0 ? (uint64_t(start) << 32) | length : 0;
++  if (g_app_readback_range[slot].exchange(value, std::memory_order_relaxed) != value) {
++    g_app_readback_window[slot].store(0, std::memory_order_relaxed);
++    g_app_readback_dumps[slot].store(0, std::memory_order_relaxed);
++    if (value != 0) {
++      REXLOG_INFO("readback-window: app range {} = 0x{:08X}+0x{:X} (CPU copy every {} GPU frames)", slot,
++                  start, length, REXCVAR_GET(native_render_app_readback_frames));
++    }
++  }
++}
++
++bool AppResolveReadbackWanted(uint32_t written_address, uint32_t written_length, uint64_t frame) {
++  const uint64_t interval = uint64_t(std::max(1, REXCVAR_GET(native_render_app_readback_frames)));
++  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
++    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
++    if (range == 0) {
++      continue;
++    }
++    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
++    if (uint64_t(written_address) >= end || uint64_t(written_address) + written_length <= start) {
++      continue;
++    }
++    const uint64_t window = g_app_readback_window[slot].load(std::memory_order_relaxed);
++    if (window == frame + 1) {
++      // A later resolve into the range in the same frame: the game reuses the memory after its own use
++      // (log 434: Skate 3 resolves the crowd atlas into 0x04911000, then two more passes write there in the
++      // same frame, the last an opaque black fill, and the native crowd sampled that). Only the first is
++      // copied.
++      return false;
++    }
++    // The shared copy frame: open (another slot copied this frame) or due.
++    const uint64_t copy_frame = g_app_readback_copy_frame.load(std::memory_order_relaxed);
++    if (copy_frame == frame + 1 || copy_frame == 0 || frame + 1 >= copy_frame + interval) {
++      g_app_readback_copy_frame.store(frame + 1, std::memory_order_relaxed);
++      g_app_readback_window[slot].store(frame + 1, std::memory_order_relaxed);
++      return true;
++    }
++    return false;
++  }
++  return false;
++}
++
++namespace {
++
++// App readback passes (app_readback.h): command processor thread only.
++struct AppReadbackPass {
++  uint64_t key = 0;  // census keys always have bit 63 set: 0 = free
++  uint64_t last_resolve_frame = 0;
++  uint64_t draw_frame = 0;
++  uint32_t draws = 0;
++  bool collided = false;
++};
++constexpr uint32_t kAppReadbackPasses = 4;
++constexpr uint64_t kAppReadbackPassFrames = 120;
++constexpr uint32_t kAppReadbackPassMaxDraws = 256;
++AppReadbackPass g_app_readback_passes[kAppReadbackPasses];
++
++std::string DescribeAppReadbackPass(uint64_t key) {
++  return fmt::format("pitch {} msaa {} fmt {} base {:03X}", uint32_t(key >> 32) & 0x3FFFu,
++                     uint32_t(key >> 28) & 3u, uint32_t(key >> 16) & 0xFu, uint32_t(key) & 0xFFFu);
++}
++
++}  // namespace
++
++bool AppResolveReadbackDumpWanted(uint32_t written_address, uint32_t& slot_out, uint32_t& index_out) {
++  const int32_t limit = REXCVAR_GET(native_render_app_readback_dumps);
++  if (limit <= 0) {
++    return false;
++  }
++  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
++    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
++    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
++    if (range == 0 || written_address < start || written_address >= end) {
++      continue;
++    }
++    // Spread over the contest (round 356: the first 6 copies, 0.35 s, held no character yet): copies 0, 4,
++    // 16, 64, 256, 1024 .. (about 0 s to 68 s at 15 copies a second), the first `limit` of them.
++    const uint32_t copy = g_app_readback_dumps[slot].fetch_add(1, std::memory_order_relaxed);
++    uint32_t ordinal = 0;
++    if (copy != 0) {
++      if ((copy & (copy - 1)) != 0) {
++        return false;
++      }
++      const uint32_t log2 = uint32_t(std::countr_zero(copy));
++      if (log2 & 1) {
++        return false;
++      }
++      ordinal = log2 / 2;
++    }
++    if (ordinal >= uint32_t(limit)) {
++      return false;
++    }
++    slot_out = slot;
++    index_out = ordinal;
++    return true;
++  }
++  return false;
++}
++
++void NoteAppResolveReadbackCopy(uint32_t written_address, uint32_t guest_frame) {
++  const uint32_t slot = FindAppResolveReadbackSlot(written_address);
++  if (slot < kAppResolveReadbackSlots) {
++    // One writer (the command processor thread): load + store keeps count and frame in one word.
++    const uint64_t old = g_app_readback_copies[slot].load(std::memory_order_relaxed);
++    g_app_readback_copies[slot].store((uint64_t(guest_frame) << 32) | uint32_t(uint32_t(old) + 1u),
++                                      std::memory_order_release);
++  }
++}
++
++void NoteAppResolveReadbackCopy(uint32_t written_address) {
++  NoteAppResolveReadbackCopy(written_address, g_guest_swaps_executed.load(std::memory_order_relaxed));
++}
++
++uint64_t AppResolveReadbackCopyInfo(uint32_t guest_address) {
++  const uint32_t slot = FindAppResolveReadbackSlot(guest_address);
++  return slot < kAppResolveReadbackSlots ? g_app_readback_copies[slot].load(std::memory_order_acquire) : 0;
++}
++
++uint32_t AppResolveReadbackCopyCount(uint32_t guest_address) {
++  return uint32_t(AppResolveReadbackCopyInfo(guest_address));
++}
++
++uint32_t NoteGuestSwapIssued() {
++  return g_guest_swaps_issued.fetch_add(1, std::memory_order_acq_rel) + 1;
++}
++
++void NoteGuestSwapExecuted(uint32_t serial) {
++  g_guest_swaps_executed.store(serial, std::memory_order_release);
++}
++
++uint32_t GuestSwapsIssued() {
++  return g_guest_swaps_issued.load(std::memory_order_acquire);
++}
++
++uint32_t GuestSwapsExecuted() {
++  return g_guest_swaps_executed.load(std::memory_order_acquire);
++}
++
++bool AppResolveReadbackRangeContains(uint32_t copy_dest_base) {
++  const uint32_t address = copy_dest_base & 0x1FFFFFFFu;
++  for (uint32_t slot = 0; slot < kAppResolveReadbackSlots; ++slot) {
++    const uint64_t range = g_app_readback_range[slot].load(std::memory_order_relaxed);
++    const uint64_t start = range >> 32, end = start + (range & 0xFFFFFFFFu);
++    if (range != 0 && address >= start && address < end) {
++      return true;
++    }
++  }
++  return false;
++}
++
++namespace {
++
++// True when an app range copy is taken in this GPU frame: a range's window is already open for it (its
++// first resolve this frame), or due (AppResolveReadbackWanted opens it at the frame's first resolve into
++// the range). A learned app pass only draws and resolves in those frames: its other frames' images were
++// never copied anywhere (log 442: Skate 3's crowd target render at the 2x draw scale every frame, ~1.7 ms
++// of GPU time, for a copy every 4th frame).
++bool AppReadbackFrameDue(uint64_t frame) {
++  const uint64_t interval = uint64_t(std::max(1, REXCVAR_GET(native_render_app_readback_frames)));
++  const uint64_t copy_frame = g_app_readback_copy_frame.load(std::memory_order_relaxed);
++  return copy_frame == 0 || copy_frame == frame + 1 || frame + 1 >= copy_frame + interval;
++}
++
++}  // namespace
++
++bool AppReadbackPassResolve(uint64_t pass_key, uint32_t copy_dest_base, uint64_t frame) {
++  const uint32_t address = copy_dest_base & 0x1FFFFFFFu;
++  if (!AppResolveReadbackRangeContains(address)) {
++    return false;
++  }
++  AppReadbackPass* free_slot = nullptr;
++  for (AppReadbackPass& pass : g_app_readback_passes) {
++    if (pass.key == pass_key) {
++      if (pass.collided) {
++        return false;
++      }
++      // Live when it resolved here within the window: its draws ran this frame (in a due frame only).
++      const bool live = frame <= pass.last_resolve_frame + kAppReadbackPassFrames;
++      pass.last_resolve_frame = frame;
++      return live && AppReadbackFrameDue(frame);
++    }
++    if (free_slot == nullptr &&
++        (pass.key == 0 || (!pass.collided && frame > pass.last_resolve_frame + kAppReadbackPassFrames))) {
++      free_slot = &pass;
++    }
++  }
++  if (free_slot == nullptr) {
++    return false;
++  }
++  *free_slot = AppReadbackPass{};
++  free_slot->key = pass_key;
++  free_slot->last_resolve_frame = frame;
++  REXLOG_INFO("readback-window: suppressed pass {} resolves into an app range (0x{:08X}): it runs on the "
++              "emulated GPU from the next frame",
++              DescribeAppReadbackPass(pass_key), address);
++  return false;
++}
++
++bool AppReadbackPassDraw(uint64_t pass_key, uint64_t frame) {
++  for (AppReadbackPass& pass : g_app_readback_passes) {
++    if (pass.key != pass_key) {
++      continue;
++    }
++    if (pass.collided || frame > pass.last_resolve_frame + kAppReadbackPassFrames) {
++      return false;
++    }
++    if (!AppReadbackFrameDue(frame)) {
++      return false;  // no copy this frame: nothing would ever see these draws
++    }
++    if (pass.draw_frame != frame) {
++      pass.draw_frame = frame;
++      pass.draws = 0;
++    }
++    if (++pass.draws > kAppReadbackPassMaxDraws) {
++      pass.collided = true;
++      REXLOG_WARN("readback-window: app pass {} drew more than {} times in one frame (it shares its key "
++                  "with a scene pass): suppressed again",
++                  DescribeAppReadbackPass(pass_key), kAppReadbackPassMaxDraws);
++      return false;
++    }
++    return true;
++  }
++  return false;
++}
++
+ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
+                                    system::KernelState* kernel_state)
+     : memory_(graphics_system->memory()),
+@@ -1150,7 +1444,13 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
+   uint32_t frontbuffer_ptr = reader->ReadAndSwap<uint32_t>();
+   uint32_t frontbuffer_width = reader->ReadAndSwap<uint32_t>();
+   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
+-  reader->AdvanceRead((count - 4) * sizeof(uint32_t));
++  if (count >= 5) {
++    // VdSwap's frame serial (app_readback.h): the commands after this packet belong to that guest frame.
++    NoteGuestSwapExecuted(reader->ReadAndSwap<uint32_t>());
++    reader->AdvanceRead((count - 5) * sizeof(uint32_t));
++  } else {
++    reader->AdvanceRead((count - 4) * sizeof(uint32_t));
++  }
+ 
+   {
+     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
+diff --git a/src/graphics/d3d12/command_processor.cpp b/src/graphics/d3d12/command_processor.cpp
+index 1f4f04c..f2ab799 100644
+--- a/src/graphics/d3d12/command_processor.cpp
++++ b/src/graphics/d3d12/command_processor.cpp
+@@ -25,6 +25,7 @@
+ #include <rex/graphics/native_guest_renderer.h>
+ #include <rex/graphics/d3d12/graphics_system.h>
+ #include <rex/graphics/d3d12/shader.h>
++#include <rex/graphics/app_readback.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/registers.h>
+ #include <rex/graphics/util/draw.h>
+@@ -105,6 +106,16 @@ class ScopedDrawStageTimer {
+ #define REX_D3D12_DRAW_STAGE_TIMER(counter_id) PROFILE_SCOPE_COUNTER(counter_id)
+ #endif
+ 
++// The Vulkan census key (VulkanCommandProcessor::GuestPassKey) for app readback passes: bit 63, surface
++// pitch, MSAA, color 0 format and EDRAM base.
++uint64_t D3D12AppReadbackPassKey(const RegisterFile& regs) {
++  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
++  const auto color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
++  return (uint64_t(1) << 63) | (uint64_t(surface.surface_pitch) << 32) |
++         (uint64_t(uint32_t(surface.msaa_samples)) << 28) | (uint64_t(uint32_t(color.color_format)) << 16) |
++         uint64_t(color.color_base | (color.color_base_bit_11 << 11));
++}
++
+ }  // namespace
+ 
+ // Generated with `xb buildshaders`.
+@@ -2546,7 +2557,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+     }
+ #endif
+     if (ShouldSuppressEmulatedDraws() &&
+-        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch)) {
++        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch) &&
++        !AppReadbackPassResolve(D3D12AppReadbackPassKey(regs),
++                                uint32_t(regs[XE_GPU_REG_RB_COPY_DEST_BASE]), frame_current_)) {
++      // App readback passes (app_readback.h) keep their resolves, as on Vulkan.
+       // Native output active: skip the resolves of SUPPRESSED passes; their
+       // draws left garbage in EDRAM, and copying it out would overwrite
+       // guest texture payloads the native renderer still samples. Passes
+@@ -2642,15 +2656,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
+   // composition mid-gameplay is covered by the same rule.
+   if (!memexport_used && ShouldSuppressEmulatedDraws()) {
+     const uint32_t pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
++    // App readback passes (app_readback.h; mirrors the Vulkan gate): a suppressed pass whose resolves
++    // fill an app-registered range draws whole, depth-only draws included.
++    bool app_pass = false;
+     if (ShouldSuppressPassAtPitch(pitch)) {
+-      return true;
++      app_pass = AppReadbackPassDraw(D3D12AppReadbackPassKey(regs), frame_current_);
++      if (!app_pass) {
++        return true;
++      }
+     }
+     // Depth/stencil-only draws (no pixel shader) inside the EXEMPT passes:
+     // shadow-map casters and z-prepasses whose output feeds only the
+     // suppressed scene passes (the native renderer builds its own shadows).
+     // Mirrors the Vulkan gate, where this stream was the dominant remaining
+     // emulated GPU cost (the bimodal-FPS slow state).
+-    if (pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
++    if (!app_pass && pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
+       return true;
+     }
+     // Census of the passes still EXECUTING under suppression (each distinct
+@@ -3352,7 +3372,10 @@ bool D3D12CommandProcessor::IssueCopy() {
+   // of gameplay/scaling state.
+   const bool force_readback_window =
+       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0;
+-  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
++  // App-registered ranges (app_readback.h) take the readback path in gameplay too (as on Vulkan).
++  const bool app_range =
++      AppResolveReadbackRangeContains(uint32_t(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE]));
++  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window && !app_range &&
+       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+     uint32_t written_address, written_length;
+     // Time the whole resolve (render target dump, copy and clear) for the GPU
+@@ -3422,11 +3445,16 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+         REXCVAR_GET(native_render_force_resolve_readback_max_length);
+     const int32_t force_readback_min_length =
+         REXCVAR_GET(native_render_force_resolve_readback_min_length);
++    const int32_t force_readback_skip_address =
++        REXCVAR_GET(native_render_force_resolve_readback_skip_address);
++    // A resolve to the skip address stays GPU-side: the app keeps its own image there (see the cvar).
+     const bool force_window_cpu_copy =
+         force_readback_max_length > 0 &&
+         written_length <= uint32_t(force_readback_max_length) &&
+         (force_readback_min_length <= 0 ||
+-         written_length >= uint32_t(force_readback_min_length));
++         written_length >= uint32_t(force_readback_min_length)) &&
++        !(force_readback_skip_address > 0 &&
++          written_address == uint32_t(force_readback_skip_address));
+     if (force_readback_max_length > 0) {
+       // App-armed window diagnostics (Skate 3 photo flows): every resolve
+       // that executes while the window is armed, and whether it takes the
+@@ -3449,7 +3477,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+                                           : " (above window cap - GPU only)");
+       }
+     }
+-    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy) {
++    // App-registered range (rex/graphics/app_readback.h: Skate 3's crowd impostor atlas).
++    const bool app_range_cpu_copy =
++        !force_scaled_resolve_cpu_copy && !force_window_cpu_copy &&
++        AppResolveReadbackWanted(written_address, written_length, frame_current_);
++    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !app_range_cpu_copy) {
+       return true;
+     }
+     readback_mode = ReadbackResolveMode::kFull;
+@@ -3647,6 +3679,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+       std::memcpy(destination, static_cast<uint8_t*>(rb.mapped_data[read_index]), written_length);
++      NoteAppResolveReadbackCopy(written_address);
+     }
+   }
+ 
 diff --git a/src/graphics/d3d12/native_rhi_d3d12.cpp b/src/graphics/d3d12/native_rhi_d3d12.cpp
 index cc9175e..9ced9ea 100644
 --- a/src/graphics/d3d12/native_rhi_d3d12.cpp
@@ -1938,11 +2751,169 @@ index cc9175e..9ced9ea 100644
    // Views destroyed since the last FlushDissolvedViews (render thread only).
    // The objects stay allocated until the flush so stale binding-cache keys
    // can never collide with a newly created view at the same address.
+diff --git a/src/graphics/pipeline/render_target/cache.cpp b/src/graphics/pipeline/render_target/cache.cpp
+index 2743728..e8dd80e 100644
+--- a/src/graphics/pipeline/render_target/cache.cpp
++++ b/src/graphics/pipeline/render_target/cache.cpp
+@@ -1124,6 +1124,92 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
+   return true;
+ }
+ 
++bool RenderTargetCache::PrepareHostRenderTargetClearSamples(
++    bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
++    xenos::MsaaSamples msaa_samples, uint32_t guest_format, uint32_t x_samples,
++    uint32_t y_samples, uint32_t width_samples, uint32_t height_samples,
++    Transfer::Rectangle& clear_rectangle_out, RenderTarget*& render_target_out,
++    std::vector<Transfer>& transfers_out) {
++  assert_true(GetPath() == Path::kHostRenderTargets);
++  render_target_out = nullptr;
++  transfers_out.clear();
++  if (msaa_samples > xenos::MsaaSamples::k4X || !pitch_tiles_at_32bpp ||
++      base_tiles >= xenos::kEdramTileCount || !width_samples || !height_samples) {
++    return false;
++  }
++  if (!is_depth &&
++      xenos::IsColorRenderTargetFormat64bpp(xenos::ColorRenderTargetFormat(guest_format))) {
++    return false;
++  }
++  const uint32_t msaa_samples_x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
++  const uint32_t msaa_samples_y_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k2X);
++  if (pitch_tiles_at_32bpp > ((xenos::kTexture2DCubeMaxWidthHeight << msaa_samples_x_log2) +
++                              (xenos::kEdramTileWidthSamples - 1)) /
++                                 xenos::kEdramTileWidthSamples) {
++    return false;
++  }
++  const uint32_t pitch_pixels =
++      pitch_tiles_at_32bpp * (xenos::kEdramTileWidthSamples >> msaa_samples_x_log2);
++  if (pitch_pixels * draw_resolution_scale_x() > GetMaxRenderTargetWidth()) {
++    return false;
++  }
++  const uint32_t render_target_height_pixels =
++      GetRenderTargetHeight(pitch_tiles_at_32bpp, msaa_samples);
++  // A uniform clear covers the same samples at any sample count: sample columns / rows map to pixels
++  // by the sample layout (2x: two rows of samples per pixel, 4x: two columns too).
++  Transfer::Rectangle clear_rectangle;
++  clear_rectangle.x_pixels = std::min(x_samples >> msaa_samples_x_log2, pitch_pixels);
++  clear_rectangle.y_pixels = std::min(y_samples >> msaa_samples_y_log2, render_target_height_pixels);
++  const uint32_t x_end_pixels =
++      std::min((x_samples + width_samples + (uint32_t(1) << msaa_samples_x_log2) - 1) >>
++                   msaa_samples_x_log2,
++               pitch_pixels);
++  const uint32_t y_end_pixels =
++      std::min((y_samples + height_samples + (uint32_t(1) << msaa_samples_y_log2) - 1) >>
++                   msaa_samples_y_log2,
++               render_target_height_pixels);
++  if (x_end_pixels <= clear_rectangle.x_pixels || y_end_pixels <= clear_rectangle.y_pixels) {
++    return false;
++  }
++  clear_rectangle.width_pixels = x_end_pixels - clear_rectangle.x_pixels;
++  clear_rectangle.height_pixels = y_end_pixels - clear_rectangle.y_pixels;
++
++  // The tiles containing the area to be cleared (same as in PrepareHostRenderTargetsResolveClear).
++  const uint32_t clear_start_tiles =
++      ((clear_rectangle.y_pixels << msaa_samples_y_log2) / xenos::kEdramTileHeightSamples) *
++          pitch_tiles_at_32bpp +
++      (clear_rectangle.x_pixels << msaa_samples_x_log2) / xenos::kEdramTileWidthSamples;
++  const uint32_t clear_end_tiles =
++      (((clear_rectangle.y_pixels + clear_rectangle.height_pixels - 1) << msaa_samples_y_log2) /
++       xenos::kEdramTileHeightSamples) *
++          pitch_tiles_at_32bpp +
++      ((clear_rectangle.x_pixels + clear_rectangle.width_pixels - 1) << msaa_samples_x_log2) /
++          xenos::kEdramTileWidthSamples +
++      1;
++  const uint32_t start_tiles = std::min(clear_start_tiles, xenos::kEdramTileCount);
++  const uint32_t length_tiles = std::min(clear_end_tiles, xenos::kEdramTileCount) - start_tiles;
++  if (!length_tiles) {
++    return false;
++  }
++
++  RenderTargetKey key;
++  key.base_tiles = base_tiles;
++  key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
++  key.msaa_samples = msaa_samples;
++  key.is_depth = uint32_t(is_depth);
++  key.resource_format =
++      is_depth ? guest_format
++               : uint32_t(GetColorResourceFormat(xenos::ColorRenderTargetFormat(guest_format)));
++  RenderTarget* render_target = GetOrCreateRenderTarget(key);
++  if (!render_target) {
++    return false;
++  }
++  clear_rectangle_out = clear_rectangle;
++  render_target_out = render_target;
++  ChangeOwnership(key, start_tiles, length_tiles, &transfers_out, &clear_rectangle);
++  return true;
++}
++
+ RenderTargetCache::RenderTarget*
+ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
+     xenos::ColorRenderTargetFormat color_format) {
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 69863ce..098ec09 100644
+index 69863ce..10faf49 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
-@@ -2849,7 +2849,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -40,6 +40,7 @@
+ #include <rex/graphics/gpu_clock_telemetry.h>
+ #include <rex/graphics/native_guest_renderer.h>
+ #include <rex/graphics/util/draw.h>
++#include <rex/graphics/app_readback.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/vulkan/native_rhi_vulkan.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+@@ -152,6 +153,33 @@ REXCVAR_DEFINE_BOOL(vulkan_gpu_timestamp_buckets, false, "GPU/Vulkan",
+                     "with timestamp queries and report them in the FPS overlay")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++REXCVAR_DEFINE_INT32(vulkan_gpu_slow_frame_log_us, 0, "GPU/Vulkan",
++                     "With vulkan_gpu_timestamp_buckets: log the per-bucket GPU breakdown of every "
++                     "frame whose GPU span exceeds this many microseconds (rate-limited); 0 disables")
++    .range(0, 10000000)
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(vulkan_gpu_pass_census, false, "GPU/Vulkan",
++                    "With vulkan_gpu_timestamp_buckets: tag every executing guest draw interval "
++                    "with its render target (surface pitch, MSAA, color format, EDRAM base) and "
++                    "log, with each GPU profile line, the passes' GPU time, draw counts and the "
++                    "resolve destinations per frame")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(native_render_skip_dead_guest_passes, true, "GPU/Vulkan",
++                    "While the native renderer presents at a scaled resolution (steady gameplay, no "
++                    "readback window), skip guest render passes that redraw and resolve their output "
++                    "every frame when nothing but suppressed passes or the pass itself reads it: no "
++                    "readback, no downscale, no other executing pass sampling it, for a whole second. "
++                    "Nothing such a pass makes can reach the screen (the native renderer reads guest "
++                    "memory only). Log 403: the Hit And Bounce intro's pitch-160 pass, 3.4 of 15.8 ms "
++                    "of GPU per frame")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(native_render_dead_guest_pass_log, false, "GPU/Vulkan",
++                    "Log each guest pass native_render_skip_dead_guest_passes starts or stops skipping")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
+ REXCVAR_DEFINE_INT32(vulkan_gpu_clock_log_interval_frames, 0, "GPU/Vulkan",
+                      "How often (in guest frames) to log the GPU clock/P-state telemetry line; "
+                      "P-state changes and large clock swings log immediately; 0 (default) "
+@@ -2244,6 +2272,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+     }
+   }
+   readback_buffers_.clear();
++  pending_app_readbacks_.clear();
+   for (auto& readback_pair : memexport_readback_buffers_) {
+     ReadbackBuffer& readback = readback_pair.second;
+     for (uint32_t i = 0; i < 2; ++i) {
+@@ -2594,6 +2623,10 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
++  UpdateDeadGuestPasses();
++  // App readback copies whose submissions have completed land in guest memory now, before the native
++  // output of this swap is drawn (app_readback.h consumers read them there).
++  DeliverAppReadbacks(false);
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2849,7 +2882,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
            native_context.device = native_rhi_device_;
            native_context.cmd = NativeRhiBeginFrame(
                native_rhi_device_, vulkan_context.image(), vulkan_context.image_view(),
@@ -1952,7 +2923,7 @@ index 69863ce..098ec09 100644
                guest_output_height, &native_context.guest_output);
            // Attribute the native pass's GPU time to its own profile bucket
            // (it otherwise smears into the last emulated draw's bucket).
-@@ -3374,7 +3375,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -3374,7 +3408,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
            // is in the presenter's internal layout once barriers flush.
            native_context.cmd = NativeRhiBeginFrame(
                native_rhi_device_, vulkan_context.image(), vulkan_context.image_view(), true,
@@ -1961,7 +2932,623 @@ index 69863ce..098ec09 100644
            InvokeNativeGuestOutputPostProcessor(native_context);
            NativeRhiEndFrame(native_rhi_device_);
          }
-@@ -6200,6 +6201,14 @@ void VulkanCommandProcessor::ResolveGpuTimestampFrame(VkCommandBuffer command_bu
+@@ -4120,7 +4154,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       PROFILE_DRAW_FINGERPRINT(fingerprint);
+     }
+     if (ShouldSuppressEmulatedDraws() &&
+-        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch)) {
++        ShouldSuppressPassAtPitch(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch) &&
++        !AppReadbackPassResolve(GuestPassKey(regs), uint32_t(regs[XE_GPU_REG_RB_COPY_DEST_BASE]),
++                                frame_current_)) {
+       // Native output active: skip the resolves of SUPPRESSED passes - their
+       // draws left garbage in EDRAM, and copying it out would overwrite
+       // guest texture payloads the native renderer still samples. Passes
+@@ -4128,7 +4164,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+       // composition, CAS composites) must keep their resolves: skipping
+       // lightpage composition left never-composed pages sampling garbage -
+       // the light/dark checkerboard ground. (Mirrors the D3D12 gate: draw
+-      // and resolve suppression must agree.)
++      // and resolve suppression must agree.) App readback passes
++      // (app_readback.h: Skate 3's crowd target render) keep theirs.
+       if (REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0) {
+         // App-armed window diagnostics (Skate 3 photo flows): while the
+         // window is armed, show which resolves the suppression filter drops
+@@ -4153,12 +4190,82 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+               uint32_t(regs[XE_GPU_REG_RB_COPY_DEST_BASE]));
+         }
+       }
++      // Its clear still runs when it clears an app pass's render targets (log 434: the crowd target pass
++      // never had its depth cleared between frames; each frame drew only what lay nearer than the last).
++      if (AppPassClearWanted(regs)) {
++        uint32_t cleared_address = 0, cleared_length = 0;
++        // Record only (log 442): the clear lands on the app pass's own targets below; running it on the
++        // suppressed scene's 2x targets every frame cost GPU time and pulled the tiles' ownership back
++        // to them (a transfer per frame).
++        render_target_cache_->SetNextResolveClearOnly(true);
++        render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, cleared_address,
++                                      cleared_length);
++        // Log 438: Skate 3's crowd pass clears only the 32-column remainder of its 1152x640 target with
++        // rect lists (x 1119.5..1151.5, z 1); the rest of its depth/stencil (EDRAM depth base 2E0) and
++        // colour (base 000) is the main scene's end-of-frame clear of the same tiles, at 2x MSAA (a
++        // 1152x320 rectangle at 2x = the same 600 tiles as the crowd's 1152x640 at 1x). On the console
++        // the tiles hold the raw clear value, which the crowd pass reads at its own sample count and
++        // format. Here the 2x and 1x targets are separate host images: the hand-over left the crowd's
++        // stencil at 255 (University) and its depth at 0 (New San Van), and round 358's re-run of the
++        // clear at 1x covered only half the rows (2x rows of samples) and did not keep the crowd's
++        // target reset between frames (log 439: University silhouettes accumulating every pose, colour
++        // landing only where a pose came nearer). So the clear, in EDRAM sample space, waits for the app
++        // pass's next draw, which applies it to the app pass's own targets (ApplyAppPassPendingClears).
++        const auto& clear = render_target_cache_->last_clear_only_resolve();
++        const bool pending_depth = clear.depth && clear.depth_base == app_pass_depth_base_;
++        const bool pending_color = clear.color && clear.color_base == app_pass_color_base_;
++        if (pending_depth || pending_color) {
++          app_pass_pending_clear_ = clear;
++          app_pass_pending_depth_ = pending_depth;
++          app_pass_pending_color_ = pending_color;
++          app_pass_pending_frame_ = frame_current_;
++        }
++      }
+       return true;
+     }
++    // Dead guest passes: a dead pass's resolve is skipped like its draws; a live tracked pass's
++    // resolve records its output range (and whether it took the readback path).
++    GuestPassLiveness* resolve_pass = nullptr;
++    if (dead_guest_pass_active_ && ShouldSuppressEmulatedDraws() &&
++        REXCVAR_GET(native_render_force_resolve_readback_max_length) <= 0) {
++      auto it = guest_pass_liveness_.find(GuestPassKey(regs));
++      if (it != guest_pass_liveness_.end()) {
++        resolve_pass = &it->second;
++        if (resolve_pass->last_resolve_frame != frame_current_) {
++          resolve_pass->last_resolve_frame = frame_current_;
++          ++resolve_pass->frames_resolved;
++        }
++        ++resolve_pass->resolves;
++        if (resolve_pass->dead) {
++          ++dead_guest_pass_skipped_resolves_;
++          return true;
++        }
++      }
++    }
++    last_resolve_written_length_ = 0;
++    last_resolve_readback_path_ = false;
+     uint32_t gpu_timestamp_start =
+         BeginGpuTimestampedDraw(rex::perf::DrawBucket::kCopyResolve);
+     bool copy_result = IssueCopy();
+     EndGpuTimestampedDraw(gpu_timestamp_start);
++    if (resolve_pass != nullptr && last_resolve_written_length_) {
++      if (last_resolve_readback_path_) {
++        resolve_pass->read_elsewhere = true;
++      }
++      resolve_pass->dest = last_resolve_written_address_;
++      resolve_pass->length = last_resolve_written_length_;
++      const uint32_t start = last_resolve_written_address_;
++      const uint32_t end = start + last_resolve_written_length_;
++      // The newest writer owns the range: drop outputs it covers or overlaps.
++      auto out = guest_pass_outputs_.upper_bound(start);
++      if (out != guest_pass_outputs_.begin() && std::prev(out)->second.first > start) {
++        --out;
++      }
++      while (out != guest_pass_outputs_.end() && out->first < end) {
++        out = guest_pass_outputs_.erase(out);
++      }
++      guest_pass_outputs_[start] = {end, GuestPassKey(regs)};
++    }
+     return copy_result;
+   }
+ 
+@@ -4266,19 +4373,119 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   // uncomposed (garbage), the light/dark checkerboard ground. CAS outfit
+   // composition mid-gameplay is covered by the same rule. (Mirrors the
+   // D3D12 gate; agreement with the resolve gate above is an invariant.)
++  bool app_pass_this_draw = false;  // an app readback pass's draw (ApplyAppPassPendingClears)
+   if (!memexport_writes_possible && ShouldSuppressEmulatedDraws()) {
+     const uint32_t suppress_pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
++    // App readback passes (app_readback.h): a suppressed pass whose resolves fill an app-registered
++    // range (Skate 3's crowd impostor atlas) draws whole, depth-only draws included; its output is
++    // read through that range, so the dead-pass rule does not judge it (what it samples still
++    // keeps other passes alive).
++    bool app_pass = false;
+     if (ShouldSuppressPassAtPitch(suppress_pitch)) {
+-      return true;
++      app_pass = AppReadbackPassDraw(GuestPassKey(regs), frame_current_);
++      if (!app_pass) {
++        return true;
++      }
++      app_pass_this_draw = true;
++      {
++        const auto color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
++        const auto depth = regs.Get<reg::RB_DEPTH_INFO>();
++        const uint32_t color_base = color.color_base | (color.color_base_bit_11 << 11);
++        const uint32_t depth_base = regs.Get<reg::RB_DEPTHCONTROL>().z_enable
++                                        ? depth.depth_base | (depth.depth_base_bit_11 << 11)
++                                        : UINT32_MAX;
++        static uint32_t s_base_lines = 0;
++        if ((color_base != app_pass_color_base_ ||
++             (depth_base != UINT32_MAX && depth_base != app_pass_depth_base_)) &&
++            s_base_lines++ < 16) {
++          REXLOG_INFO("readback-window: app pass draws into EDRAM color base {:03X}, depth base {} (depth control "
++                      "{:08X}, stencil ref/mask {:08X}, depth clear value {:08X})",
++                      color_base,
++                      depth_base != UINT32_MAX ? fmt::format("{:03X}", depth_base) : std::string("none"),
++                      uint32_t(regs[XE_GPU_REG_RB_DEPTHCONTROL]), uint32_t(regs[XE_GPU_REG_RB_STENCILREFMASK]),
++                      uint32_t(regs[XE_GPU_REG_RB_DEPTH_CLEAR]));
++        }
++        app_pass_color_base_ = color_base;
++        if (depth_base != UINT32_MAX) app_pass_depth_base_ = depth_base;
++        app_pass_draw_frame_ = frame_current_;
++        app_pass_msaa_ = uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples);
++        // Diagnostics (native_render_app_readback_dumps): the first 48 app-pass draws' depth/stencil, colour
++        // mask, scissor and size (round 356: the crowd pass's stencil texture held depth 0 / stencil 255
++        // everywhere while Skate 2's crowd materials write stencil 255 only where a character draws).
++        // Budget per contest (reset after 600 frames without an app-pass draw); point draws (24 a frame of
++        // count 1, colour mask 0: memexport work, not rendering) are not listed.
++        static uint32_t s_draw_lines = 0;
++        static uint64_t s_draw_lines_frame = 0;
++        if (frame_current_ > s_draw_lines_frame + 600) s_draw_lines = 0;
++        s_draw_lines_frame = frame_current_;
++        if (REXCVAR_GET(native_render_app_readback_dumps) > 0 && s_draw_lines < 48 &&
++            !(prim_type == xenos::PrimitiveType::kPointList && index_count == 1)) {
++          ++s_draw_lines;
++          const uint32_t scissor_tl = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL];
++          const uint32_t scissor_br = regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR];
++          REXLOG_INFO("readback-window: frame {} app pass draw: primitive {} count {}, depth control {:08X} "
++                      "(stencil {} z {} write {} zfunc {}), stencil ref/mask {:08X}, depth info {:08X}, colour "
++                      "mask {:08X}, scissor ({},{})-({},{}), ps {:016X}",
++                      frame_current_, uint32_t(prim_type), index_count, uint32_t(regs[XE_GPU_REG_RB_DEPTHCONTROL]),
++                      regs.Get<reg::RB_DEPTHCONTROL>().stencil_enable, regs.Get<reg::RB_DEPTHCONTROL>().z_enable,
++                      regs.Get<reg::RB_DEPTHCONTROL>().z_write_enable,
++                      uint32_t(regs.Get<reg::RB_DEPTHCONTROL>().zfunc), uint32_t(regs[XE_GPU_REG_RB_STENCILREFMASK]),
++                      uint32_t(regs[XE_GPU_REG_RB_DEPTH_INFO]), uint32_t(regs[XE_GPU_REG_RB_COLOR_MASK]),
++                      scissor_tl & 0x7FFF, (scissor_tl >> 16) & 0x7FFF, scissor_br & 0x7FFF,
++                      (scissor_br >> 16) & 0x7FFF, pixel_shader ? pixel_shader->ucode_data_hash() : 0);
++          // Round 357: the crowd pass clears with rectangle-list draws (a colour/depth rect, then a
++          // stencil-0 rect), yet its stencil texture shows no cleared pixel and New San Van's depth ends at 0:
++          // where the rects land. Vertex fetch 0's first 12 dwords (D3D's clear rect positions), the vertex
++          // transform control, the viewport z, the window offset and the EDRAM mode.
++          if (prim_type == xenos::PrimitiveType::kRectangleList) {
++            const xenos::xe_gpu_vertex_fetch_t vf = regs.GetVertexFetch(0);
++            std::string words;
++            if (const uint8_t* vertices = memory_->TranslatePhysical<const uint8_t*>(uint32_t(vf.address) << 2)) {
++              for (uint32_t i = 0; i < 12 && i < uint32_t(vf.size); ++i) {
++                uint32_t w;
++                std::memcpy(&w, vertices + i * 4, 4);
++                words += fmt::format(" {:08X}", rex::byte_swap(w));
++              }
++            }
++            REXLOG_INFO("readback-window: frame {} app pass rect: vertex fetch {:08X} {:08X}, first dwords{}; vte "
++                        "{:08X}, mode cntl {:08X}, window offset {:08X}, viewport x scale {} z scale {} z offset "
++                        "{}, edram mode {:08X}",
++                        frame_current_, vf.dword_0, vf.dword_1, words, uint32_t(regs[XE_GPU_REG_PA_CL_VTE_CNTL]),
++                        uint32_t(regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]), uint32_t(regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET]),
++                        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE), regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE),
++                        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET), uint32_t(regs[XE_GPU_REG_RB_MODECONTROL]));
++          }
++        }
++      }
++      if (dead_guest_pass_active_) {
++        NoteGuestPassReads(GuestPassKey(regs), regs, vertex_shader, pixel_shader);
++      }
+     }
+     // Depth/stencil-only draws (no pixel shader) inside the EXEMPT passes:
+     // shadow-map casters and z-prepasses whose output feeds only the
+     // suppressed scene passes (the native renderer builds its own shadows).
+     // This stream is the dominant remaining emulated GPU cost at 3x on
+     // Vulkan (2-12 ms/frame - the bimodal-FPS slow state).
+-    if (pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
++    if (!app_pass && pixel_shader == nullptr && ShouldSuppressExemptDepthOnlyDraws()) {
+       return true;
+     }
++    // Dead guest passes (native_render_skip_dead_guest_passes, UpdateDeadGuestPasses): what this
++    // draw samples keeps other passes' outputs alive; a pass judged dead is skipped.
++    if (!app_pass && dead_guest_pass_active_ &&
++        REXCVAR_GET(native_render_force_resolve_readback_max_length) <= 0) {
++      const uint64_t pass_key = GuestPassKey(regs);
++      GuestPassLiveness& pass = guest_pass_liveness_[pass_key];
++      if (pass.last_frame != frame_current_) {
++        pass.last_frame = frame_current_;
++        ++pass.frames_seen;
++      }
++      ++pass.draws;
++      NoteGuestPassReads(pass_key, regs, vertex_shader, pixel_shader);
++      if (pass.dead) {
++        ++dead_guest_pass_skipped_draws_;
++        return true;
++      }
++    }
+     // Census of the passes still EXECUTING under suppression (each distinct
+     // surface pitch logged once): the data for tightening the filter - these
+     // passes pace the whole pipeline (gameplay census on Skate 3: pitches
+@@ -4478,6 +4685,40 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   uint32_t normalized_color_mask =
+       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
+                    : 0;
++  // App readback pass draws without a pixel shader (log 443: one 2-21 ms GPU interval of them per crowd
++  // pass): a draw that writes no colour, no depth and no stencil, exports nothing and counts for no active
++  // occlusion query leaves the pass's images (all an app pass is for) unchanged: skipped. The others are
++  // listed (dumps on, first 24 per contest) to see what they are.
++  if (app_pass_this_draw && pixel_shader == nullptr) {
++    const auto stencil_front = regs.Get<reg::RB_STENCILREFMASK>();
++    const uint32_t stencil_back_writemask = (uint32_t(regs[XE_GPU_REG_RB_STENCILREFMASK_BF]) >> 16) & 0xFFu;
++    const bool writes_stencil = normalized_depth_control.stencil_enable &&
++                                (stencil_front.stencilwritemask != 0 ||
++                                 (normalized_depth_control.backface_enable && stencil_back_writemask != 0));
++    const bool no_output = normalized_color_mask == 0 && !normalized_depth_control.z_write_enable &&
++                           !writes_stencil && !memexport_writes_possible && !active_occlusion_query_.valid;
++    static uint32_t s_nops_lines = 0;
++    static uint64_t s_nops_frame = 0;
++    if (frame_current_ > s_nops_frame + 600) s_nops_lines = 0;
++    s_nops_frame = frame_current_;
++    if (REXCVAR_GET(native_render_app_readback_dumps) > 0 && s_nops_lines < 24) {
++      ++s_nops_lines;
++      REXLOG_INFO("readback-window: frame {} app pass draw without a pixel shader: primitive {} count {}, edram "
++                  "mode {}, depth control {:08X} (normalized: z {} write {} func {}, stencil {} writes {}), "
++                  "colour mask {:08X}, point size {:08X}, memexport {}, occlusion query {}, vs {:016X} -> {}",
++                  frame_current_, uint32_t(prim_type), index_count, uint32_t(edram_mode),
++                  uint32_t(regs[XE_GPU_REG_RB_DEPTHCONTROL]), uint32_t(normalized_depth_control.z_enable),
++                  uint32_t(normalized_depth_control.z_write_enable),
++                  uint32_t(normalized_depth_control.zfunc), uint32_t(normalized_depth_control.stencil_enable),
++                  writes_stencil ? 1 : 0, uint32_t(regs[XE_GPU_REG_RB_COLOR_MASK]),
++                  uint32_t(regs[XE_GPU_REG_PA_SU_POINT_SIZE]), memexport_writes_possible ? 1 : 0,
++                  active_occlusion_query_.valid ? 1 : 0, vertex_shader->ucode_data_hash(),
++                  no_output ? "skipped (no output)" : "drawn");
++    }
++    if (no_output) {
++      return true;
++    }
++  }
+   if (REXCVAR_GET(vulkan_skip_inert_no_pixel_draws) && pixel_shader == nullptr &&
+       normalized_color_mask == 0 && !normalized_depth_control.z_enable &&
+       !normalized_depth_control.stencil_enable && !active_occlusion_query_.valid) {
+@@ -4542,6 +4783,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+           used_texture_mask, debug_team_profile_bg_fetch_index, debug_team_profile_bg_signed_view,
+           &debug_team_profile_bg_texture_base, &debug_team_profile_bg_texture_length);
+ 
++  // A dropped resolve's clear of the app pass's tiles lands on its own render targets before its draw
++  // binds them.
++  if (app_pass_this_draw && (app_pass_pending_depth_ || app_pass_pending_color_)) {
++    ApplyAppPassPendingClears(regs);
++  }
++
+   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
+   // Set up the render targets - this may perform dispatches and draws.
+   {
+@@ -4935,7 +5182,25 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   pre_draw_stage_timer.Stop();
+ 
+   // Draw.
++  // Pass census (vulkan_gpu_pass_census): the new timestamp interval, if this
++  // draw opens one, carries the render target's identity (bit 63 = pass tag).
++  const bool gpu_pass_census = gpu_timestamp_draws_enabled_ && REXCVAR_GET(vulkan_gpu_pass_census);
++  if (gpu_pass_census) {
++    const auto census_surface = regs.Get<reg::RB_SURFACE_INFO>();
++    const auto census_color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
++    const uint64_t census_key =
++        (uint64_t(1) << 63) | (uint64_t(census_surface.surface_pitch) << 32) |
++        (uint64_t(uint32_t(census_surface.msaa_samples)) << 28) |
++        (uint64_t(uint32_t(census_color.color_format)) << 16) |
++        (uint64_t(census_color.color_base | (census_color.color_base_bit_11 << 11)));
++    next_gpu_timestamp_tag_ = census_key;
++    ++gpu_pass_census_draws_[census_key];
++  }
+   uint32_t gpu_timestamp_start = BeginGpuTimestampedDraw(draw_bucket);
++  if (gpu_pass_census) {
++    // Consumed if an interval opened; otherwise it must not tag a later one.
++    next_gpu_timestamp_tag_ = 0;
++  }
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
+@@ -5235,7 +5500,26 @@ bool VulkanCommandProcessor::IssueCopy() {
+   // of gameplay/scaling state.
+   const bool force_readback_window =
+       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0;
+-  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
++  // App-registered ranges (app_readback.h) take the readback path in gameplay too.
++  const bool app_range =
++      AppResolveReadbackRangeContains(uint32_t(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE]));
++  if (app_range && REXCVAR_GET(native_render_app_readback_dumps) > 0) {
++    // Diagnostics: the frame's sequence of resolves into app ranges (round 355: which one carries the crowd
++    // stencil), the first 64 of the session.
++    static uint32_t s_lines = 0;
++    if (s_lines++ < 64) {
++      const auto copy_control = register_file_->Get<reg::RB_COPY_CONTROL>();
++      const auto surface = register_file_->Get<reg::RB_SURFACE_INFO>();
++      REXLOG_INFO("readback-window: frame {} resolve into app range: dest 0x{:08X}, source {}, pass pitch {} msaa "
++                  "{}, clears{}{}",
++                  frame_current_, uint32_t(register_file_->values[XE_GPU_REG_RB_COPY_DEST_BASE]),
++                  copy_control.copy_src_select == 4 ? std::string("depth/stencil")
++                                                    : fmt::format("color {}", uint32_t(copy_control.copy_src_select)),
++                  uint32_t(surface.surface_pitch), uint32_t(surface.msaa_samples),
++                  copy_control.depth_clear_enable ? " depth" : "", copy_control.color_clear_enable ? " color" : "");
++    }
++  }
++  if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window && !app_range &&
+       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
+     uint32_t written_address = 0;
+     uint32_t written_length = 0;
+@@ -5261,6 +5545,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+ bool VulkanCommandProcessor::DownscaleScaledResolveToSharedMemory(uint32_t start_unscaled,
+                                                                   uint32_t length_unscaled,
+                                                                   uint32_t pixel_size_log2) {
++  NoteGuestPassOutputDownscaled(start_unscaled, length_unscaled);
+   if (!texture_cache_ || !shared_memory_ || !resolve_downscale_pipeline_ ||
+       !resolve_downscale_pipeline_layout_ || !length_unscaled || pixel_size_log2 > 3) {
+     return false;
+@@ -5526,6 +5811,7 @@ bool VulkanCommandProcessor::DownscaleScaledResolveToSharedMemory(uint32_t start
+ 
+     if (uint8_t* destination = memory_->TranslatePhysical(start_unscaled)) {
+       std::memcpy(destination, readback->mapped_data[readback_write_index], length_unscaled);
++      NoteAppResolveReadbackCopy(start_unscaled);
+     }
+     readback->current_index = 1 - readback->current_index;
+   } else if (!AwaitAllQueueOperationsCompletion()) {
+@@ -5550,6 +5836,9 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     return false;
+   }
+   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
++  // Slow-frame log: this resolve took the readback path (bit 31 of the length).
++  MarkLastGpuTimestampTag(0x80000000ull);
++  last_resolve_readback_path_ = true;
+   DebugRecordResolve(written_address, written_length, is_scaled);
+ 
+   auto log_readback_decision = [&](const char* decision, ReadbackResolveMode mode,
+@@ -5581,6 +5870,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   bool force_scaled_resolve_sync_only = false;
+   bool force_scaled_resolve_cpu_copy = false;
+   bool force_window_cpu_copy = false;
++  bool app_range_async = false;  // an app range copy: delivered later (DeliverAppReadbacks)
+   if (readback_mode == ReadbackResolveMode::kDisabled) {
+     constexpr uint32_t kImportSkaterPreviewResolveAddress = UINT32_C(0x04911000);
+     constexpr uint32_t kImportSkaterPreviewResolveLength = UINT32_C(0x2D0000);
+@@ -5618,10 +5908,27 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+         REXCVAR_GET(native_render_force_resolve_readback_max_length);
+     force_window_cpu_copy = force_readback_max_length > 0 &&
+                             written_length <= uint32_t(force_readback_max_length);
+-    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy) {
++    const int32_t force_readback_skip_address =
++        REXCVAR_GET(native_render_force_resolve_readback_skip_address);
++    if (force_window_cpu_copy && force_readback_skip_address > 0 &&
++        written_address == uint32_t(force_readback_skip_address)) {
++      // The app keeps its own image at this address (see the cvar).
++      force_window_cpu_copy = false;
++      REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X} kept GPU-side (the app's image stays)",
++                  written_address, written_length);
++    }
++    // App-registered range (rex/graphics/app_readback.h: Skate 3's crowd impostor atlas).
++    const bool app_range_cpu_copy =
++        !force_scaled_resolve_cpu_copy && !force_window_cpu_copy &&
++        AppResolveReadbackWanted(written_address, written_length, frame_current_);
++    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !app_range_cpu_copy) {
+       log_readback_decision("disabled-after-resolve", readback_mode);
+       return true;
+     }
++    if (app_range_cpu_copy) {
++      force_window_cpu_copy = true;  // same copy recording, no window log line
++      app_range_async = true;
++    }
+     readback_mode = ReadbackResolveMode::kFull;
+     force_scaled_resolve_sync_only = true;
+     log_readback_decision(
+@@ -5634,9 +5941,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     // composes from exactly these CPU copies; visibility here is the whole
+     // diagnosis when the card is wrong (mirrors the D3D12 readback-window
+     // log).
+-    REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X} -> CPU copy (kFull{})",
+-                written_address, written_length,
+-                force_scaled_resolve_cpu_copy ? ", targeted" : ", forced window");
++    if (!app_range_cpu_copy) {
++      REXLOG_INFO("readback-window: resolve dest=0x{:08X} len=0x{:X} -> CPU copy (kFull{})",
++                  written_address, written_length,
++                  force_scaled_resolve_cpu_copy ? ", targeted" : ", forced window");
++    }
+   }
+ 
+   const int32_t max_readback_length = REXCVAR_GET(vulkan_readback_resolve_max_length);
+@@ -5721,6 +6030,17 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   };
+ 
+   uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);
++  if (app_range_async) {
++    // An undelivered copy still in the slot this one writes: deliver it first (normally long done:
++    // the slot is reused 2 copies, 8 GPU frames, later).
++    for (const PendingAppReadback& pending : pending_app_readbacks_) {
++      if (pending.key == resolve_key &&
++          pending.index == readback_buffers_[resolve_key].current_index) {
++        DeliverAppReadbacks(true);
++        break;
++      }
++    }
++  }
+   ReadbackBuffer& readback = readback_buffers_[resolve_key];
+   readback.last_used_frame = frame_current_;
+   uint32_t write_index = readback.current_index;
+@@ -5918,6 +6238,22 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+ 
++  if (app_range_async) {
++    PendingAppReadback pending;
++    pending.key = resolve_key;
++    pending.index = write_index;
++    pending.buffer = readback.buffers[write_index];
++    pending.submission = GetCurrentSubmission();
++    pending.address = written_address;
++    pending.length = written_length;
++    pending.guest_frame = GuestSwapsExecuted();
++    pending.copy_src_select = uint32_t(register_file_->Get<reg::RB_COPY_CONTROL>().copy_src_select);
++    pending.depth_clear = uint32_t(register_file_->values[XE_GPU_REG_RB_DEPTH_CLEAR]);
++    pending_app_readbacks_.push_back(pending);
++    readback.current_index = 1 - readback.current_index;
++    return true;
++  }
++
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
+   uint32_t read_index = write_index;
+@@ -5956,11 +6292,54 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     uint8_t* destination = memory_->TranslatePhysical(written_address);
+     if (destination) {
+       std::memcpy(destination, readback.mapped_data[read_index], written_length);
++      NoteAppResolveReadbackCopy(written_address);
+       if (readback_mode == ReadbackResolveMode::kFull) {
+         texture_cache_->DebugRecordResolveReadback(written_address, written_length, is_scaled);
+         DebugDumpResolveReadback(written_address, written_length, is_scaled,
+                                  readback.mapped_data[read_index]);
+       }
++      uint32_t app_dump_slot = 0, app_dump_index = 0;
++      if (AppResolveReadbackDumpWanted(written_address, app_dump_slot, app_dump_index)) {
++        std::error_code dump_ec;
++        const std::filesystem::path dump_dir = std::filesystem::path("logs") / "readback_dumps";
++        std::filesystem::create_directories(dump_dir, dump_ec);
++        char name[96];
++        std::snprintf(name, sizeof(name), "app%u_%llu_%02u_%08X_%X.bin", app_dump_slot,
++                      static_cast<unsigned long long>(rex::chrono::Clock::QueryHostUptimeMillis()),
++                      app_dump_index, written_address, written_length);
++        if (std::FILE* out = std::fopen((dump_dir / name).string().c_str(), "wb")) {
++          std::fwrite(readback.mapped_data[read_index], 1, written_length, out);
++          std::fclose(out);
++        }
++        const auto copy_control = register_file_->Get<reg::RB_COPY_CONTROL>();
++        REXLOG_INFO("readback-window: app range {} copy {} dest=0x{:08X} len=0x{:X} (copy source {}, depth clear "
++                    "value {:08X}) -> {}",
++                    app_dump_slot, app_dump_index, written_address, written_length,
++                    copy_control.copy_src_select == 4 ? std::string("depth/stencil")
++                                                      : fmt::format("color {}", uint32_t(copy_control.copy_src_select)),
++                    uint32_t(register_file_->values[XE_GPU_REG_RB_DEPTH_CLEAR]), name);
++      }
++      const int32_t dump_address = REXCVAR_GET(native_render_readback_dump_address);
++      if (dump_address > 0 && written_address == uint32_t(dump_address)) {
++        static std::atomic<uint32_t> dumped{0};
++        const uint32_t index = dumped.fetch_add(1);
++        if (index < 40) {
++          std::error_code dump_ec;
++          const std::filesystem::path dump_dir = std::filesystem::path("logs") / "readback_dumps";
++          std::filesystem::create_directories(dump_dir, dump_ec);
++          char name[96];
++          std::snprintf(name, sizeof(name), "%llu_%02u_resolve_%08X_%X.bin",
++                        static_cast<unsigned long long>(rex::chrono::Clock::QueryHostUptimeMillis()), index,
++                        written_address, written_length);
++          std::FILE* out = std::fopen((dump_dir / name).string().c_str(), "wb");
++          if (out) {
++            std::fwrite(readback.mapped_data[read_index], 1, written_length, out);
++            std::fclose(out);
++          }
++          REXLOG_INFO("readback-window: dumped resolve {} dest=0x{:08X} len=0x{:X} -> {}", index, written_address,
++                      written_length, name);
++        }
++      }
+       if (force_window_cpu_copy || force_scaled_resolve_cpu_copy) {
+         // App-armed window content probe (the photo display card composes
+         // from exactly these bytes): strided sample of hash + zero fraction
+@@ -5986,6 +6365,83 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   return true;
+ }
+ 
++void VulkanCommandProcessor::DeliverAppReadbacks(bool wait) {
++  if (pending_app_readbacks_.empty()) {
++    return;
++  }
++  if (wait) {
++    AwaitAllQueueOperationsCompletion();
++  } else {
++    CheckSubmissionFenceAndDeviceLoss(0);  // non-blocking: refresh the completed submission
++  }
++  const uint64_t completed = GetCompletedSubmission();
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  size_t kept = 0;
++  for (size_t i = 0; i < pending_app_readbacks_.size(); ++i) {
++    const PendingAppReadback pending = pending_app_readbacks_[i];
++    if (pending.submission > completed) {
++      pending_app_readbacks_[kept++] = pending;  // still on the GPU (in recording order)
++      continue;
++    }
++    auto it = readback_buffers_.find(pending.key);
++    if (it == readback_buffers_.end() || it->second.buffers[pending.index] != pending.buffer ||
++        it->second.mapped_data[pending.index] == nullptr ||
++        it->second.sizes[pending.index] < pending.length) {
++      continue;  // the buffer went away: drop the copy
++    }
++    const ReadbackBuffer& readback = it->second;
++    VkMappedMemoryRange range = {};
++    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    range.memory = readback.memories[pending.index];
++    range.offset = 0;
++    range.size = VK_WHOLE_SIZE;
++    dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
++    uint8_t* destination = memory_->TranslatePhysical(pending.address);
++    if (destination == nullptr) {
++      continue;
++    }
++    const uint8_t* source = static_cast<const uint8_t*>(readback.mapped_data[pending.index]);
++    std::memcpy(destination, source, pending.length);
++    NoteAppResolveReadbackCopy(pending.address, pending.guest_frame);
++    uint32_t app_dump_slot = 0, app_dump_index = 0;
++    if (AppResolveReadbackDumpWanted(pending.address, app_dump_slot, app_dump_index)) {
++      std::error_code dump_ec;
++      const std::filesystem::path dump_dir = std::filesystem::path("logs") / "readback_dumps";
++      std::filesystem::create_directories(dump_dir, dump_ec);
++      char name[96];
++      std::snprintf(name, sizeof(name), "app%u_%llu_%02u_%08X_%X.bin", app_dump_slot,
++                    static_cast<unsigned long long>(rex::chrono::Clock::QueryHostUptimeMillis()),
++                    app_dump_index, pending.address, pending.length);
++      if (std::FILE* out = std::fopen((dump_dir / name).string().c_str(), "wb")) {
++        std::fwrite(source, 1, pending.length, out);
++        std::fclose(out);
++      }
++      REXLOG_INFO("readback-window: app range {} copy {} dest=0x{:08X} len=0x{:X} (copy source {}, depth clear "
++                  "value {:08X}, guest frame {}, delivered at frame {}) -> {}",
++                  app_dump_slot, app_dump_index, pending.address, pending.length,
++                  pending.copy_src_select == 4 ? std::string("depth/stencil")
++                                               : fmt::format("color {}", pending.copy_src_select),
++                  pending.depth_clear, pending.guest_frame, GuestSwapsExecuted(), name);
++      // Content probe of the dumped copies (strided hash + zero fraction).
++      const uint32_t* words = reinterpret_cast<const uint32_t*>(source);
++      const uint32_t word_count = pending.length >> 2;
++      uint64_t hash = 1469598103934665603ull;
++      uint32_t zero_words = 0;
++      const uint32_t samples = std::min(word_count, 4096u);
++      for (uint32_t s = 0; s < samples; ++s) {
++        const uint32_t w = words[uint64_t(word_count - 1) * s / std::max(samples - 1, 1u)];
++        hash = (hash ^ w) * 1099511628211ull;
++        zero_words += w == 0 ? 1 : 0;
++      }
++      REXLOG_INFO("readback-window: content dest=0x{:08X} len=0x{:X} hash={:016X} zero={}%", pending.address,
++                  pending.length, hash, samples != 0 ? zero_words * 100 / samples : 100);
++    }
++  }
++  pending_app_readbacks_.resize(kept);
++}
++
+ void VulkanCommandProcessor::EvictOldReadbackBuffers(
+     std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map) {
+   if (buffer_map.empty()) {
+@@ -6002,6 +6458,15 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
+     ReadbackBuffer& readback = it->second;
+     bool evict =
+         buffer_map.size() > kMaxReadbackBuffers || readback.last_used_frame < eviction_frame_floor;
++    if (evict && &buffer_map == &readback_buffers_) {
++      // Never free a buffer an app readback copy is still pending in (DeliverAppReadbacks).
++      for (const PendingAppReadback& pending : pending_app_readbacks_) {
++        if (pending.key == it->first) {
++          evict = false;
++          break;
++        }
++      }
++    }
+     if (!evict) {
+       ++it;
+       continue;
+@@ -6140,6 +6605,7 @@ void VulkanCommandProcessor::BeginGpuTimestampFrame() {
+   frame.buckets.clear();
+   frame.bucket_start_queries.clear();
+   frame.bucket_end_queries.clear();
++  frame.bucket_tags.clear();
+ 
+   // The frame-level start/end pair is measured only while a visible overlay or
+   // explicit timestamp diagnostic needs it.
+@@ -6200,6 +6666,14 @@ void VulkanCommandProcessor::ResolveGpuTimestampFrame(VkCommandBuffer command_bu
    }
  
    const ui::vulkan::VulkanDevice::Functions& dfn = GetVulkanDevice()->functions();
@@ -1976,6 +3563,410 @@ index 69863ce..098ec09 100644
    // Copying with the availability word instead of VK_QUERY_RESULT_WAIT_BIT:
    // waiting hangs the device forever if any query in the range never gets its
    // timestamp written (this happened with bucket timestamps at 3x resolution
+@@ -6311,6 +6785,13 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+     uint64_t bucket_draw_us = 0;
+     uint64_t bucket_resolve_us = 0;
+     uint64_t bucket_dump_us = 0;
++    uint64_t frame_bucket_us[size_t(rex::perf::DrawBucket::kCount)] = {};
++    uint32_t frame_bucket_n[size_t(rex::perf::DrawBucket::kCount)] = {};
++    struct LongInterval {
++      int64_t us;
++      uint32_t index;
++    };
++    std::vector<LongInterval> long_intervals;  // >= 2 ms, for the slow-frame log
+     for (uint32_t i = 0; i < frame.buckets.size() && i < frame.bucket_start_queries.size() &&
+                          i < frame.bucket_end_queries.size();
+          ++i) {
+@@ -6340,6 +6821,15 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+       if (size_t(frame.buckets[i]) < size_t(rex::perf::DrawBucket::kCount)) {
+         gpu_profile_bucket_us_[size_t(frame.buckets[i])] += uint64_t(elapsed_us);
+         ++gpu_profile_bucket_n_[size_t(frame.buckets[i])];
++        frame_bucket_us[size_t(frame.buckets[i])] += uint64_t(elapsed_us);
++        ++frame_bucket_n[size_t(frame.buckets[i])];
++        if (elapsed_us >= 2000) long_intervals.push_back({elapsed_us, i});
++        if (i < frame.bucket_tags.size() && frame.bucket_tags[i] &&
++            REXCVAR_GET(vulkan_gpu_pass_census)) {
++          GpuPassCensusEntry& census_entry = gpu_pass_census_[frame.bucket_tags[i]];
++          census_entry.us += uint64_t(elapsed_us);
++          ++census_entry.n;
++        }
+       }
+       rex::perf::CounterId counter_id;
+       switch (frame.buckets[i]) {
+@@ -6396,6 +6886,45 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+                                                        bucket_dump_us);
+     }
+ 
++    // Slow-frame attribution (vulkan_gpu_slow_frame_log_us): which buckets a
++    // single long GPU frame spent its time in, e.g. a GPU-bound stretch where
++    // the presenter starves while the guest and renderer keep 60 Hz.
++    const int32_t slow_us = REXCVAR_GET(vulkan_gpu_slow_frame_log_us);
++    if (slow_us > 0 && frame_span_us > slow_us && REXCVAR_GET(vulkan_gpu_timestamp_buckets)) {
++      static uint32_t slow_frames = 0;
++      if (slow_frames < 40 || (slow_frames & 31) == 0) {
++        std::string breakdown;
++        uint64_t sum_us = 0;
++        for (size_t bucket = 0; bucket < size_t(rex::perf::DrawBucket::kCount); ++bucket) {
++          if (!frame_bucket_us[bucket]) continue;
++          sum_us += frame_bucket_us[bucket];
++          breakdown += fmt::format(" {}={}({})", rex::perf::DrawBucketName(rex::perf::DrawBucket(bucket)),
++                                   frame_bucket_us[bucket], frame_bucket_n[bucket]);
++        }
++        // The long intervals in order, with their tag (resolve gap: the
++        // resolve's destination address and length).
++        std::string longest;
++        for (const LongInterval& li : long_intervals) {
++          const uint64_t tag = li.index < frame.bucket_tags.size() ? frame.bucket_tags[li.index] : 0;
++          longest += fmt::format(" #{} {}={}", li.index, rex::perf::DrawBucketName(frame.buckets[li.index]), li.us);
++          if (tag >> 63) {
++            longest += fmt::format("[pass pitch {} msaa {} fmt {} base {:03X}]", uint32_t(tag >> 32) & 0x3FFFu,
++                                   uint32_t(tag >> 28) & 3u, uint32_t(tag >> 16) & 0xFu, uint32_t(tag) & 0xFFFu);
++          } else if (tag) {
++            longest += fmt::format("[dest {:08X}+{:X}{}]", uint32_t(tag >> 32), uint32_t(tag) & 0x7FFFFFFFu,
++                                   (tag & 0x80000000ull) ? " readback" : "");
++          }
++        }
++        REXGPU_WARN("Vulkan slow GPU frame {}: span={} us buckets={} untimed={} submissions={} intervals={} (n={}) |{} "
++                    "| long:{}",
++                    frame.frame, frame_span_us, sum_us,
++                    uint64_t(frame_span_us) > sum_us ? uint64_t(frame_span_us) - sum_us : 0,
++                    frame.submission >= frame.first_submission ? frame.submission - frame.first_submission + 1 : 0,
++                    frame.buckets.size(), slow_frames, breakdown, longest.empty() ? " none" : longest);
++      }
++      ++slow_frames;
++    }
++
+     // Periodic full attribution log - the per-bucket sums were accumulated
+     // above for every bucket including ones not shown in the FPS overlay.
+     if (frame_span_us > 0 && REXCVAR_GET(vulkan_gpu_timestamp_buckets)) {
+@@ -6426,6 +6955,53 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+             span_avg_us > sum_avg_us ? span_avg_us - sum_avg_us : 0,
+             gpu_profile_submissions_ / gpu_profile_frames_, frame.query_count,
+             kMaxGpuTimestampQueriesPerFrame, breakdown);
++        if (REXCVAR_GET(vulkan_gpu_pass_census) &&
++            (!gpu_pass_census_.empty() || !gpu_pass_census_draws_.empty())) {
++          // Passes by GPU time (draw intervals of each render target), then
++          // resolve destinations by count.
++          std::vector<std::pair<uint64_t, GpuPassCensusEntry>> passes;
++          std::vector<std::pair<uint64_t, GpuPassCensusEntry>> resolves;
++          for (const auto& entry : gpu_pass_census_) {
++            ((entry.first >> 63) ? passes : resolves).push_back(entry);
++          }
++          for (const auto& entry : gpu_pass_census_draws_) {
++            if (!gpu_pass_census_.count(entry.first)) {
++              passes.push_back({entry.first, {}});
++            }
++          }
++          std::sort(passes.begin(), passes.end(),
++                    [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
++          std::sort(resolves.begin(), resolves.end(),
++                    [](const auto& a, const auto& b) { return a.second.n > b.second.n; });
++          const uint32_t frames = gpu_profile_frames_;
++          std::string census;
++          for (size_t i = 0; i < passes.size() && i < 10; ++i) {
++            const uint64_t key = passes[i].first;
++            const auto draws_it = gpu_pass_census_draws_.find(key);
++            const uint32_t draws = draws_it != gpu_pass_census_draws_.end() ? draws_it->second : 0;
++            census += fmt::format(" | pitch {} msaa {} fmt {} base {:03X}: {} us {:.1f} intervals {:.1f} draws",
++                                  uint32_t(key >> 32) & 0x3FFFu, uint32_t(key >> 28) & 3u,
++                                  uint32_t(key >> 16) & 0xFu, uint32_t(key) & 0xFFFu,
++                                  passes[i].second.us / frames, double(passes[i].second.n) / frames,
++                                  double(draws) / frames);
++          }
++          std::string resolve_list;
++          for (size_t i = 0; i < resolves.size() && i < 8; ++i) {
++            const uint64_t key = resolves[i].first;
++            resolve_list += fmt::format(" {:08X}+{:X}{} x{:.1f}", uint32_t(key >> 32),
++                                        uint32_t(key) & 0x7FFFFFFFu,
++                                        (key & 0x80000000ull) ? " readback" : "",
++                                        double(resolves[i].second.n) / frames);
++          }
++          REXGPU_INFO("Vulkan pass census (per frame over {} frames){} | resolves:{} | dead passes skipped: "
++                      "{:.1f} draws {:.1f} resolves",
++                      frames, census, resolve_list.empty() ? " none" : resolve_list,
++                      double(dead_guest_pass_skipped_draws_) / frames,
++                      double(dead_guest_pass_skipped_resolves_) / frames);
++        }
++        dead_guest_pass_skipped_draws_ = dead_guest_pass_skipped_resolves_ = 0;
++        gpu_pass_census_.clear();
++        gpu_pass_census_draws_.clear();
+         std::memset(gpu_profile_bucket_us_, 0, sizeof(gpu_profile_bucket_us_));
+         std::memset(gpu_profile_bucket_n_, 0, sizeof(gpu_profile_bucket_n_));
+         gpu_profile_span_us_ = 0;
+@@ -6440,6 +7016,7 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
+     frame.buckets.clear();
+     frame.bucket_start_queries.clear();
+     frame.bucket_end_queries.clear();
++    frame.bucket_tags.clear();
+   }
+ }
+ 
+@@ -6477,6 +7054,8 @@ uint32_t VulkanCommandProcessor::BeginGpuTimestampedDraw(rex::perf::DrawBucket b
+   frame.buckets.push_back(bucket);
+   frame.bucket_start_queries.push_back(start_query);
+   frame.bucket_end_queries.push_back(UINT32_MAX);
++  frame.bucket_tags.push_back(next_gpu_timestamp_tag_);
++  next_gpu_timestamp_tag_ = 0;
+   deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                                gpu_timestamp_query_pool_,
+                                                frame.query_base + start_query);
+@@ -6487,6 +7066,256 @@ void VulkanCommandProcessor::EndGpuTimestampedDraw(uint32_t start_query) {
+   (void)start_query;
+ }
+ 
++void VulkanCommandProcessor::MarkLastGpuTimestampTag(uint64_t bits) {
++  GpuTimestampFrame& frame = gpu_timestamp_frames_[frame_current_ % kMaxFramesInFlight];
++  if (frame.frame == frame_current_ && !frame.bucket_tags.empty()) frame.bucket_tags.back() |= bits;
++}
++
++// A suppressed (dropped) resolve whose clear targets the EDRAM base an app readback pass drew into within the
++// last 8 frames: its clear still runs (clear only), since the app pass relies on it (log 434: the crowd
++// target pass's depth was never cleared and each frame drew only what lay nearer than the last). Each
++// distinct clear seen while an app pass is live is logged once (24 lines).
++bool VulkanCommandProcessor::AppPassClearWanted(const RegisterFile& regs) {
++  if (app_pass_draw_frame_ == 0 || frame_current_ > app_pass_draw_frame_ + 8) {
++    return false;
++  }
++  const auto copy_control = regs.Get<reg::RB_COPY_CONTROL>();
++  uint32_t depth_base = UINT32_MAX, color_base = UINT32_MAX;
++  bool wanted = false;
++  if (copy_control.depth_clear_enable) {
++    const auto depth = regs.Get<reg::RB_DEPTH_INFO>();
++    depth_base = depth.depth_base | (depth.depth_base_bit_11 << 11);
++    wanted |= depth_base == app_pass_depth_base_;
++  }
++  if (copy_control.color_clear_enable && copy_control.copy_src_select < 4) {
++    const auto color =
++        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[copy_control.copy_src_select]);
++    color_base = color.color_base | (color.color_base_bit_11 << 11);
++    wanted |= color_base == app_pass_color_base_;
++  }
++  if (depth_base == UINT32_MAX && color_base == UINT32_MAX) {
++    return false;
++  }
++  static std::array<uint64_t, 24> s_seen = {};
++  static uint32_t s_seen_count = 0;
++  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
++  const uint64_t combo = (uint64_t(surface.surface_pitch) << 48) | (uint64_t(uint32_t(surface.msaa_samples)) << 44) |
++                         (uint64_t(depth_base & 0xFFFFF) << 20) | uint64_t(color_base & 0xFFFFF);
++  if (s_seen_count < s_seen.size() &&
++      std::find(s_seen.begin(), s_seen.begin() + s_seen_count, combo) == s_seen.begin() + s_seen_count) {
++    s_seen[s_seen_count++] = combo;
++    REXLOG_INFO("readback-window: suppressed resolve (pitch {} msaa {}) clears{}{}; app pass color {:03X} depth "
++                "{:03X}: {}",
++                uint32_t(surface.surface_pitch), uint32_t(surface.msaa_samples),
++                depth_base != UINT32_MAX
++                    ? fmt::format(" depth {:03X} to {:08X}", depth_base, uint32_t(regs[XE_GPU_REG_RB_DEPTH_CLEAR]))
++                    : std::string(),
++                color_base != UINT32_MAX ? fmt::format(" color {:03X}", color_base) : std::string(),
++                app_pass_color_base_, app_pass_depth_base_, wanted ? "the clear runs" : "not the app pass's");
++  }
++  return wanted;
++}
++
++// Round 359: applies a dropped resolve's pending clear (app_pass_pending_clear_, in EDRAM sample space) to
++// the app pass's own render targets - its pitch, sample count and formats - before its draw binds them:
++// what the crowd pass reads on the console after the main scene's 2x-MSAA clear of the same tiles. The
++// clear maps onto the app pass's tiles only at the same pitch. Diagnostics (native_render_app_readback_dumps):
++// the first 4 per contest (reset after 600 frames without one), then a count every 1024 applications.
++void VulkanCommandProcessor::ApplyAppPassPendingClears(const RegisterFile& regs) {
++  const VulkanRenderTargetCache::ResolveClearSamples& clear = app_pass_pending_clear_;
++  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
++  const xenos::MsaaSamples msaa = surface.msaa_samples;
++  const uint32_t pitch_tiles =
++      ((uint32_t(surface.surface_pitch) << uint32_t(msaa >= xenos::MsaaSamples::k4X)) +
++       (xenos::kEdramTileWidthSamples - 1)) /
++      xenos::kEdramTileWidthSamples;
++  const bool log = REXCVAR_GET(native_render_app_readback_dumps) > 0;
++  static uint32_t s_lines = 0;
++  static uint64_t s_lines_frame = 0;
++  static uint64_t s_applied = 0;
++  if (frame_current_ > s_lines_frame + 600) {
++    s_lines = 0;
++  }
++  s_lines_frame = frame_current_;
++  if (pitch_tiles != clear.pitch_tiles) {
++    if (log && s_lines < 4) {
++      ++s_lines;
++      REXLOG_INFO("readback-window: frame {}: the dropped resolve's clear (pitch {} tiles) does not map onto the "
++                  "app pass's tiles (pitch {} tiles): not applied",
++                  frame_current_, clear.pitch_tiles, pitch_tiles);
++    }
++    app_pass_pending_depth_ = false;
++    app_pass_pending_color_ = false;
++    return;
++  }
++  auto apply = [&](bool is_depth, uint32_t base, uint32_t guest_format, uint64_t value) {
++    uint32_t pixels[4] = {};
++    const bool done = render_target_cache_->ClearRenderTargetSamples(
++        is_depth, base, pitch_tiles, msaa, guest_format, clear.x_samples, clear.y_samples, clear.width_samples,
++        clear.height_samples, value, pixels);
++    ++s_applied;
++    if (log && (s_lines < 4 || !(s_applied & 1023))) {
++      ++s_lines;
++      REXLOG_INFO("readback-window: frame {}: the dropped resolve's {} clear (base {:03X} to {:08X}, frame {}, "
++                  "EDRAM samples ({},{}) {}x{} at msaa {} format {}) {} the app pass's own target (msaa {} "
++                  "format {}): pixels ({},{}) {}x{}; {} applied so far",
++                  frame_current_, is_depth ? "depth/stencil" : "colour", base, uint32_t(value),
++                  app_pass_pending_frame_, clear.x_samples, clear.y_samples, clear.width_samples,
++                  clear.height_samples, clear.msaa_samples, is_depth ? clear.depth_format : clear.color_format,
++                  done ? "lands on" : "could NOT be applied to", uint32_t(msaa), guest_format, pixels[0], pixels[1],
++                  pixels[2], pixels[3], s_applied);
++    }
++  };
++  if (app_pass_pending_depth_) {
++    const auto depth = regs.Get<reg::RB_DEPTH_INFO>();
++    const uint32_t depth_base = depth.depth_base | (depth.depth_base_bit_11 << 11);
++    if (depth_base == clear.depth_base) {
++      app_pass_pending_depth_ = false;
++      apply(true, depth_base, uint32_t(depth.depth_format), clear.depth_value);
++    }
++  }
++  if (app_pass_pending_color_) {
++    const auto color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
++    const uint32_t color_base = color.color_base | (color.color_base_bit_11 << 11);
++    if (color_base == clear.color_base) {
++      app_pass_pending_color_ = false;
++      apply(false, color_base, uint32_t(color.color_format), clear.color_value);
++    }
++  }
++}
++
++uint64_t VulkanCommandProcessor::GuestPassKey(const RegisterFile& regs) const {
++  // The census key: bit 63, surface pitch, MSAA, color 0 format and EDRAM base.
++  const auto surface = regs.Get<reg::RB_SURFACE_INFO>();
++  const auto color = regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[0]);
++  return (uint64_t(1) << 63) | (uint64_t(surface.surface_pitch) << 32) |
++         (uint64_t(uint32_t(surface.msaa_samples)) << 28) | (uint64_t(uint32_t(color.color_format)) << 16) |
++         uint64_t(color.color_base | (color.color_base_bit_11 << 11));
++}
++
++void VulkanCommandProcessor::NoteGuestPassReads(uint64_t pass_key, const RegisterFile& regs,
++                                                const Shader* vertex_shader,
++                                                const Shader* pixel_shader) {
++  if (guest_pass_outputs_.empty()) {
++    return;
++  }
++  for (const Shader* shader : {vertex_shader, pixel_shader}) {
++    if (shader == nullptr) {
++      continue;
++    }
++    for (const Shader::TextureBinding& binding : shader->texture_bindings()) {
++      const uint32_t address = uint32_t(regs.GetTextureFetch(binding.fetch_constant).base_address) << 12;
++      auto it = guest_pass_outputs_.upper_bound(address);
++      if (it == guest_pass_outputs_.begin()) {
++        continue;
++      }
++      --it;
++      if (address >= it->second.first || it->second.second == pass_key) {
++        continue;  // outside every output, or the pass reading its own
++      }
++      auto producer = guest_pass_liveness_.find(it->second.second);
++      if (producer != guest_pass_liveness_.end()) {
++        producer->second.read_elsewhere = true;
++      }
++    }
++  }
++}
++
++void VulkanCommandProcessor::NoteGuestPassOutputDownscaled(uint32_t address, uint32_t length) {
++  if (guest_pass_outputs_.empty() || !length) {
++    return;
++  }
++  auto it = guest_pass_outputs_.upper_bound(address);
++  if (it != guest_pass_outputs_.begin()) {
++    --it;
++  }
++  for (; it != guest_pass_outputs_.end() && it->first < address + length; ++it) {
++    if (it->second.first <= address) {
++      continue;
++    }
++    auto producer = guest_pass_liveness_.find(it->second.second);
++    if (producer != guest_pass_liveness_.end()) {
++      producer->second.read_elsewhere = true;
++    }
++  }
++}
++
++void VulkanCommandProcessor::UpdateDeadGuestPasses() {
++  const bool log = REXCVAR_GET(native_render_dead_guest_pass_log);
++  auto describe = [](uint64_t key) {
++    return fmt::format("pitch {} msaa {} fmt {} base {:03X}", uint32_t(key >> 32) & 0x3FFFu,
++                       uint32_t(key >> 28) & 3u, uint32_t(key >> 16) & 0xFu, uint32_t(key) & 0xFFFu);
++  };
++  // Every guest GPU output stays GPU-side only under these conditions: steady gameplay at a scaled
++  // resolution takes IssueCopy's resolve-only path (no CPU copy), and no app readback window is armed.
++  const bool active =
++      REXCVAR_GET(native_render_skip_dead_guest_passes) && ShouldSuppressEmulatedDraws() &&
++      texture_cache_ && texture_cache_->IsDrawResolutionScaled() &&
++      REXCVAR_GET(native_render_force_resolve_readback_max_length) <= 0 &&
++      ResolveAutoReadbackMode(GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve)),
++                              kernel_state_) == ReadbackResolveMode::kDisabled &&
++      IsGameplayStateActive(kernel_state_);
++  if (!active) {
++    if (dead_guest_pass_active_ || !guest_pass_liveness_.empty()) {
++      for (const auto& entry : guest_pass_liveness_) {
++        if (entry.second.dead && log) {
++          REXGPU_INFO("Vulkan dead guest pass: {} runs again (native output or scaled gameplay ended)",
++                      describe(entry.first));
++        }
++      }
++      guest_pass_liveness_.clear();
++      guest_pass_outputs_.clear();
++    }
++    dead_guest_pass_active_ = false;
++    guest_pass_window_frame_ = frame_current_;
++    return;
++  }
++  dead_guest_pass_active_ = true;
++  const bool window_end = frame_current_ - guest_pass_window_frame_ >= kGuestPassWindowFrames;
++  for (auto it = guest_pass_liveness_.begin(); it != guest_pass_liveness_.end();) {
++    GuestPassLiveness& pass = it->second;
++    // Transient passes only: drawn and resolved in each of kGuestPassDeadStreak consecutive frames, so
++    // a reader that starts running again (suppression lifted for a photo or a menu) finds the output
++    // redrawn that frame. One-off compositions (lightmap pages, CAS outfits) are read for a long time
++    // by passes that run emulated again later: never skipped. Any read outside the pass revives it
++    // for the next frame.
++    const bool this_frame = pass.last_frame == frame_current_ && pass.last_resolve_frame == frame_current_;
++    pass.streak = this_frame && !pass.read_elsewhere ? pass.streak + 1 : 0;
++    const bool dead = pass.streak >= kGuestPassDeadStreak;
++    if (dead != pass.dead && log) {
++      const double frames = double(std::max<uint32_t>(pass.frames_seen, 1));
++      if (dead) {
++        REXGPU_INFO(
++            "Vulkan dead guest pass: {} skipped ({:.1f} draws, {:.1f} resolves per frame; output {:08X}+{:X} "
++            "read only by suppressed passes or itself)",
++            describe(it->first), double(pass.draws) / frames, double(pass.resolves) / frames, pass.dest,
++            pass.length);
++      } else {
++        REXGPU_INFO("Vulkan dead guest pass: {} runs again ({})", describe(it->first),
++                    pass.read_elsewhere ? "its output was read outside the pass"
++                                        : "no longer drawn and resolved every frame");
++      }
++    }
++    pass.dead = dead;
++    pass.read_elsewhere = false;
++    if (window_end) {
++      if (!pass.frames_seen && !pass.frames_resolved) {
++        const uint64_t key = it->first;
++        for (auto out = guest_pass_outputs_.begin(); out != guest_pass_outputs_.end();) {
++          out = out->second.second == key ? guest_pass_outputs_.erase(out) : std::next(out);
++        }
++        it = guest_pass_liveness_.erase(it);
++        continue;
++      }
++      pass.frames_seen = pass.frames_resolved = pass.draws = pass.resolves = 0;
++    }
++    ++it;
++  }
++  if (window_end) {
++    guest_pass_window_frame_ = frame_current_;
++  }
++}
++
+ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
+   active_occlusion_query_ = {};
+   occlusion_query_cursor_ = 0;
 diff --git a/src/graphics/vulkan/native_rhi_vulkan.cpp b/src/graphics/vulkan/native_rhi_vulkan.cpp
 index 28fd5b0..cea6e92 100644
 --- a/src/graphics/vulkan/native_rhi_vulkan.cpp
@@ -2802,6 +4793,132 @@ index 28fd5b0..cea6e92 100644
        height, guest_output_out);
  }
  
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index c7be36d..263e492 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -1408,6 +1408,12 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+                                       bool debug_log_team_profile_background_trace) {
+   written_address_out = 0;
+   written_length_out = 0;
++  // Read (and reset) first: every return below must consume it.
++  const bool clear_only = std::exchange(next_resolve_clear_only_, false);
++  const bool record_only = std::exchange(next_resolve_record_only_, false) && clear_only;
++  if (clear_only) {
++    last_clear_only_resolve_ = ResolveClearSamples();
++  }
+ 
+   bool draw_resolution_scaled = IsDrawResolutionScaled();
+ 
+@@ -1418,6 +1424,51 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+     return false;
+   }
+ 
++  // A clear-only resolve's clear in EDRAM sample space (last_clear_only_resolve): the depth and colour
++  // regions share the rectangle and the base offset (32bpp colour only).
++  if (clear_only && resolve_info.coordinate_info.width_div_8 && resolve_info.height_div_8) {
++    ResolveClearSamples& record = last_clear_only_resolve_;
++    const bool clear_depth = resolve_info.IsClearingDepth();
++    const bool clear_color =
++        resolve_info.IsClearingColor() && !resolve_info.color_edram_info.format_is_64bpp;
++    const draw_util::ResolveEdramInfo& edram_info =
++        clear_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++    if ((clear_depth || clear_color) && edram_info.pitch_tiles) {
++      const uint32_t base_offset_tiles =
++          edram_info.base_tiles -
++          (clear_depth ? resolve_info.depth_original_base : resolve_info.color_original_base);
++      const uint32_t base_offset_rows = base_offset_tiles / edram_info.pitch_tiles;
++      const uint32_t msaa_samples_x_log2 =
++          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k4X);
++      const uint32_t msaa_samples_y_log2 =
++          uint32_t(edram_info.msaa_samples >= xenos::MsaaSamples::k2X);
++      record.depth = clear_depth;
++      record.color = clear_color;
++      record.depth_base = resolve_info.depth_original_base;
++      record.color_base = resolve_info.color_original_base;
++      record.pitch_tiles = edram_info.pitch_tiles;
++      record.msaa_samples = uint32_t(edram_info.msaa_samples);
++      record.depth_format = resolve_info.depth_edram_info.format;
++      record.color_format = resolve_info.color_edram_info.format;
++      record.x_samples =
++          (base_offset_tiles - base_offset_rows * edram_info.pitch_tiles) *
++              xenos::kEdramTileWidthSamples +
++          ((uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8) << 3) << msaa_samples_x_log2);
++      record.y_samples =
++          base_offset_rows * xenos::kEdramTileHeightSamples +
++          ((uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8) << 3) << msaa_samples_y_log2);
++      record.width_samples = (uint32_t(resolve_info.coordinate_info.width_div_8) << 3)
++                             << msaa_samples_x_log2;
++      record.height_samples = (resolve_info.height_div_8 << 3) << msaa_samples_y_log2;
++      record.depth_value = resolve_info.rb_depth_clear;
++      record.color_value =
++          resolve_info.rb_color_clear | (uint64_t(resolve_info.rb_color_clear_lo) << 32);
++    }
++  }
++  if (record_only) {
++    return true;
++  }
++
+   // Nothing to copy/clear.
+   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
+     return true;
+@@ -1428,9 +1479,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+   const VkDevice device = vulkan_device->device();
+   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
+ 
+-  // Copying.
++  // Copying (skipped for a clear-only resolve: SetNextResolveClearOnly).
+   bool copied = false;
+-  if (resolve_info.copy_dest_extent_length) {
++  if (resolve_info.copy_dest_extent_length && !clear_only) {
+     draw_util::ResolveCopyShaderConstants copy_shader_constants;
+     uint32_t copy_group_count_x, copy_group_count_y;
+     draw_util::ResolveCopyShaderIndex copy_shader =
+@@ -1755,6 +1806,9 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
+   // Time from here until the next instrumented point (the next draw's setup
+   // work or the draw itself) separately, so the trailing drain of the resolve
+   // work doesn't pollute the resolve buckets.
++  command_processor_.NoteResolveWritten(written_address_out, written_length_out);
++  command_processor_.TagNextGpuTimestampedRegion((uint64_t(written_address_out) << 32) |
++                                                  written_length_out);
+   command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kResolveGap);
+ 
+   return copied && cleared;
+@@ -6917,6 +6971,34 @@ VkClearColorValue VulkanRenderTargetCache::GetResolveClearColorValue(
+   return color_value;
+ }
+ 
++bool VulkanRenderTargetCache::ClearRenderTargetSamples(
++    bool is_depth, uint32_t base_tiles, uint32_t pitch_tiles_at_32bpp,
++    xenos::MsaaSamples msaa_samples, uint32_t guest_format, uint32_t x_samples, uint32_t y_samples,
++    uint32_t width_samples, uint32_t height_samples, uint64_t clear_value, uint32_t* pixels_out) {
++  if (GetPath() != Path::kHostRenderTargets) {
++    return false;
++  }
++  Transfer::Rectangle clear_rectangle;
++  RenderTarget* render_target = nullptr;
++  if (!PrepareHostRenderTargetClearSamples(is_depth, base_tiles, pitch_tiles_at_32bpp,
++                                           msaa_samples, guest_format, x_samples, y_samples,
++                                           width_samples, height_samples, clear_rectangle,
++                                           render_target, clear_transfers_[0]) ||
++      !render_target) {
++    return false;
++  }
++  command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kCopyDump);
++  PerformTransfersAndResolveClears(1, &render_target, clear_transfers_, &clear_value,
++                                   &clear_rectangle);
++  if (pixels_out) {
++    pixels_out[0] = clear_rectangle.x_pixels;
++    pixels_out[1] = clear_rectangle.y_pixels;
++    pixels_out[2] = clear_rectangle.width_pixels;
++    pixels_out[3] = clear_rectangle.height_pixels;
++  }
++  return true;
++}
++
+ void VulkanRenderTargetCache::DeferResolveClear(VulkanRenderTarget& render_target,
+                                                 const Transfer::Rectangle& clear_rectangle,
+                                                 uint64_t clear_value) {
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
 index a1f41cc..0a46d0b 100644
 --- a/src/input/input_system.cpp
@@ -3296,6 +5413,91 @@ index ab2afbc..8ea4a81 100644
  
    auto signal_object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(signal_handle);
    auto wait_object = REX_KERNEL_OBJECTS()->LookupObject<XObject>(wait_handle);
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+index 73f5c99..709a459 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
+@@ -16,6 +16,7 @@
+ #include <string>
+ 
+ #include <rex/cvar.h>
++#include <rex/graphics/app_readback.h>
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/graphics_system.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+@@ -505,12 +506,14 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
+   dwords[offset++] = gpu_fetch.dword_4;
+   dwords[offset++] = gpu_fetch.dword_5;
+ 
+-  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 4);
++  dwords[offset++] = xenos::MakePacketType3(xenos::PM4_XE_SWAP, 5);
+   dwords[offset++] = rex::graphics::xenos::kSwapSignature;
+   dwords[offset++] = frontbuffer_physical_address;
+ 
+   dwords[offset++] = *width;
+   dwords[offset++] = *height;
++  // Guest frame serial (rex/graphics/app_readback.h): pairs GPU-side events with the game's frame.
++  dwords[offset++] = rex::graphics::NoteGuestSwapIssued();
+ 
+   // Fill the rest of the buffer with NOP packets.
+   for (uint32_t i = offset; i < 64; i++) {
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 67f7070..86e644f 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -23,6 +23,9 @@
+ #include <rex/system/function_dispatcher.h>
+ #include <rex/system/thread_state.h>
+ 
++#include <cstring>
++#include <string>
++
+ namespace rex::runtime {
+ 
+ namespace {
+@@ -34,7 +37,41 @@ FunctionDispatcher* GetBoundFunctionDispatcher() {
+ 
+ }  // namespace
+ 
+-static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
++// Reads a big-endian guest word; 0 outside the 32-bit guest space or below 64 KB.
++static uint32_t TrapGuestWord(const uint8_t* base, uint64_t address) {
++  if (!base || address < 0x10000 || address > 0xFFFFFFFCull) return 0;
++  uint32_t value = 0;
++  std::memcpy(&value, base + address, sizeof(value));
++  return rex::byte_swap(value);
++}
++
++static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* base) {
++  // The call site and what it called through: lr is the guest return address
++  // of the failing bctrl/bctr; r3 is usually the object of a virtual call and
++  // r11/r12/ctr the loaded vtable slot. The back chain (0(r1)) with each
++  // frame's saved LR at -8 gives the guest callers.
++  const uint32_t r3 = ctx.r3.u32;
++  const uint32_t vtable = TrapGuestWord(base, r3);
++  REXLOG_ERROR(
++      "Invalid indirect call to {:08X}: return address {:08X}, r1 {:08X}, r3 {:08X} ([r3] {:08X}, "
++      "[[r3]] {:08X}), r4 {:08X}, r5 {:08X}, r11 {:08X}, r12 {:08X}",
++      ctx.last_indirect_target, uint32_t(ctx.lr), ctx.r1.u32, r3, vtable,
++      TrapGuestWord(base, vtable), ctx.r4.u32, ctx.r5.u32, ctx.r11.u32, ctx.r12.u32);
++  std::string chain;
++  uint32_t frame = ctx.r1.u32;
++  for (int i = 0; i < 16 && frame >= 0x10000; ++i) {
++    const uint32_t next = TrapGuestWord(base, frame);
++    if (next <= frame) break;
++    const uint32_t lr = TrapGuestWord(base, uint64_t(next) - 8);
++    chain += fmt::format(" {:08X}", lr);
++    frame = next;
++  }
++  REXLOG_ERROR("Invalid indirect call: guest callers{}", chain.empty() ? " (none)" : chain);
++  if (r3 >= 0x10000) {
++    std::string words;
++    for (uint32_t i = 0; i < 16; ++i) words += fmt::format(" {:08X}", TrapGuestWord(base, uint64_t(r3) + i * 4));
++    REXLOG_ERROR("Invalid indirect call: r3 object words{}", words);
++  }
+   REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+             ctx.last_indirect_target);
+ }
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
 index 0c542aa..ef4437f 100644
 --- a/src/system/xmemory.cpp
@@ -3656,7 +5858,7 @@ index 8a473e7..8564d70 100644
 +
  }  // namespace rex::ui
 diff --git a/src/ui/overlay/simple_settings_overlay.cpp b/src/ui/overlay/simple_settings_overlay.cpp
-index c22345f..5069f64 100644
+index c22345f..551dca0 100644
 --- a/src/ui/overlay/simple_settings_overlay.cpp
 +++ b/src/ui/overlay/simple_settings_overlay.cpp
 @@ -54,7 +54,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
@@ -3664,11 +5866,11 @@ index c22345f..5069f64 100644
  // cvars like the native-renderer knobs don't exist in every embedder, and
  // backend/platform cvars don't exist in every build).
 -constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
-+constexpr std::array<std::string_view, 41> kOptionalSimpleSettingsCvars = {
++constexpr std::array<std::string_view, 42> kOptionalSimpleSettingsCvars = {
      "skate3_native_render_scene",
      "skate3_native_render_scene_msaa",
      "skate3_native_render_scene_shadows",
-@@ -66,10 +66,27 @@ constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
+@@ -66,10 +66,28 @@ constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
      "skate3_native_render_scene_bloom",
      "skate3_native_render_scene_shafts",
      "skate3_native_render_scene_haze",
@@ -3686,6 +5888,7 @@ index c22345f..5069f64 100644
      "skate3_draw_distance_stream_probe",
 +    "skate3_skate2_sky",
 +    "skate3_skate2_night",
++    "skate3_skate2_area_looks",
 +    "skate3_cheat_no_air_timer",
 +    "skate3_cheat_no_fall_damage",
 +    "skate3_cheat_no_hom_bail_timer",
@@ -3696,7 +5899,7 @@ index c22345f..5069f64 100644
      "show_fps_counter",
      "monitor",
      "mnk_sensitivity",
-@@ -148,8 +165,10 @@ struct CategoryInfo {
+@@ -148,8 +166,10 @@ struct CategoryInfo {
    const char* name;
    const char* desc;
  };
@@ -3708,7 +5911,7 @@ index c22345f..5069f64 100644
      {"Controls", "Controller, mouse and keyboard input settings."},
      {"Audio", "Sound output settings."},
      {"Profile", "Local player profile and sign-in."},
-@@ -568,6 +587,20 @@ double CvarDefaultDouble(std::string_view name, double fallback) {
+@@ -568,6 +588,20 @@ double CvarDefaultDouble(std::string_view name, double fallback) {
    return std::strtod(value->c_str(), nullptr);
  }
  
@@ -3729,7 +5932,7 @@ index c22345f..5069f64 100644
  void CopyToBuffer(char* buffer, size_t buffer_size, const std::string& value) {
    size_t count = std::min(value.size(), buffer_size - 1);
    std::copy_n(value.data(), count, buffer);
-@@ -613,23 +646,34 @@ int GraphicsApiIndexFromCvar() {
+@@ -613,23 +647,34 @@ int GraphicsApiIndexFromCvar() {
    return GetGraphicsDeviceList().cvar_name == "vulkan_device" ? 1 : 0;
  }
  
@@ -3771,7 +5974,7 @@ index c22345f..5069f64 100644
  void SetTearingCvars(bool value) {
    if (HasCvar("d3d12_allow_variable_refresh_rate_and_tearing")) {
      SetBoolCvar("d3d12_allow_variable_refresh_rate_and_tearing", value);
-@@ -638,7 +682,7 @@ void SetTearingCvars(bool value) {
+@@ -638,7 +683,7 @@ void SetTearingCvars(bool value) {
      SetBoolCvar("vulkan_allow_present_mode_immediate", value);
    }
    if (HasCvar("vulkan_allow_present_mode_mailbox")) {
@@ -3780,7 +5983,7 @@ index c22345f..5069f64 100644
    }
    if (HasCvar("vulkan_allow_present_mode_fifo_relaxed")) {
      SetBoolCvar("vulkan_allow_present_mode_fifo_relaxed", value);
-@@ -975,7 +1019,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
+@@ -975,7 +1020,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
                                             CloseSettingsCallback close_settings,
                                             CloseGameCallback close_game,
                                             RestartGameCallback restart_game,
@@ -3790,7 +5993,7 @@ index c22345f..5069f64 100644
      : ImGuiDialog(drawer),
        config_path_(std::move(config_path)),
        load_profiles_(std::move(load_profiles)),
-@@ -983,7 +1028,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
+@@ -983,7 +1029,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
        close_settings_(std::move(close_settings)),
        close_game_(std::move(close_game)),
        restart_game_(std::move(restart_game)),
@@ -3800,7 +6003,7 @@ index c22345f..5069f64 100644
    ReloadProfiles();
    LoadSettingsFromCvars();
    SetDrawActive(false);
-@@ -1008,6 +1054,14 @@ void SimpleSettingsDialog::Show() {
+@@ -1008,6 +1055,14 @@ void SimpleSettingsDialog::Show() {
    just_shown_ = true;          // swallow the stale cursor delta too
  }
  
@@ -3815,7 +6018,7 @@ index c22345f..5069f64 100644
  void SimpleSettingsDialog::LoadSettingsFromCvars() {
    device_list_ = GetGraphicsDeviceList();
    graphics_api_index_ = HasGraphicsApiChoice() ? GraphicsApiIndexFromCvar() : 0;
-@@ -1022,6 +1076,7 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
+@@ -1022,6 +1077,7 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
    monitor_index_ = MonitorIndexFromCvar();
    audio_buffer_index_ = AudioBufferIndexFromCvar();
    language_index_ = LanguageIndexFromCvar();
@@ -3823,13 +6026,15 @@ index c22345f..5069f64 100644
    field_of_view_ = FieldOfViewFromCvar();
    fullscreen_ = rex::cvar::Query<bool>("fullscreen");
    vsync_ = rex::cvar::Query<bool>("vsync");
-@@ -1050,6 +1105,38 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
+@@ -1050,6 +1106,40 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
    mode_indicator_ = HasCvar("skate3_native_render_mode_indicator") &&
                      rex::cvar::Query<bool>("skate3_native_render_mode_indicator");
    fps_counter_ = HasCvar("show_fps_counter") && rex::cvar::Query<bool>("show_fps_counter");
 +  update_check_ = HasCvar("skate3_update_check") && rex::cvar::Query<bool>("skate3_update_check");
 +  indoor_lighting_ = !HasCvar("skate3_skate2_indoor_lighting") ||
 +                     rex::cvar::Query<bool>("skate3_skate2_indoor_lighting");
++  area_looks_ = !HasCvar("skate3_skate2_area_looks") ||
++                rex::cvar::Query<bool>("skate3_skate2_area_looks");
 +  cheat_no_air_timer_ = HasCvar("skate3_cheat_no_air_timer") &&
 +                        rex::cvar::Query<bool>("skate3_cheat_no_air_timer");
 +  cheat_no_fall_damage_ = HasCvar("skate3_cheat_no_fall_damage") &&
@@ -3862,17 +6067,19 @@ index c22345f..5069f64 100644
    audio_mute_ = HasCvar("audio_mute") && rex::cvar::Query<bool>("audio_mute");
    rumble_ = HasCvar("hid_rumble_enabled") && rex::cvar::Query<bool>("hid_rumble_enabled");
    mnk_sensitivity_ = HasCvar("mnk_sensitivity")
-@@ -1075,6 +1162,9 @@ bool SimpleSettingsDialog::HasSettingsChanges() const {
+@@ -1075,6 +1165,11 @@ bool SimpleSettingsDialog::HasSettingsChanges() const {
           (HasCvar("audio_device_sample_frames") &&
            audio_buffer_index_ != AudioBufferIndexFromCvar()) ||
           (HasCvar("user_language") && language_index_ != LanguageIndexFromCvar()) ||
 +         (HasCvar("skate3_startup_mode") && startup_mode_index_ !=
 +             std::clamp(rex::cvar::Query<int32_t>("skate3_startup_mode"), 0, 1)) ||
 +         (HasCvar("skate3_skate2_sky") && nsv_sky_index_ != NsvSkyIndexFromCvars()) ||
++         (HasCvar("skate3_skate2_area_looks") &&
++          area_looks_ != rex::cvar::Query<bool>("skate3_skate2_area_looks")) ||
           fullscreen_ != rex::cvar::Query<bool>("fullscreen") ||
           vsync_ != rex::cvar::Query<bool>("vsync") ||
           tearing_ != TearingFromCvar() ||
-@@ -1228,8 +1318,26 @@ void SimpleSettingsDialog::SaveVideo() {
+@@ -1228,8 +1323,30 @@ void SimpleSettingsDialog::SaveVideo() {
          std::clamp(language_index_, 0, static_cast<int>(kLanguageLabels.size()) - 1);
      rex::cvar::SetFlagByName("user_language", std::to_string(language_index_ + 1));
    }
@@ -3890,6 +6097,10 @@ index c22345f..5069f64 100644
 +      SetBoolCvar("skate3_skate2_sky", nsv_sky_index_ == 0);
 +    }
 +  }
++  // Staged like the sky (user, 26 Nov: switching it off while playing slowed the game until a goal loaded).
++  if (HasCvar("skate3_skate2_area_looks")) {
++    SetBoolCvar("skate3_skate2_area_looks", area_looks_);
++  }
    SetBoolCvar("vsync", vsync_);
 -  SetTearingCvars(tearing_);
 +  // Only a changed row rewrites the present-mode flags, so applying another
@@ -3900,7 +6111,7 @@ index c22345f..5069f64 100644
    SetBoolCvar("mnk_mode", mnk_mode_);
    SetBoolCvar("mnk_capture_mouse", mnk_capture_mouse_);
    SaveSimpleSettingsConfig(config_path_);
-@@ -1279,8 +1387,8 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1279,8 +1396,8 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.options = {"DirectX 12", "Vulkan"};
          row.index = &graphics_api_index_;
          row.reset = [this] {
@@ -3911,7 +6122,7 @@ index c22345f..5069f64 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1346,14 +1454,21 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1346,14 +1463,21 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.kind = RowSpec::kEnum;
          row.label = "Framerate Cap";
          row.desc =
@@ -3939,7 +6150,7 @@ index c22345f..5069f64 100644
            row.options.push_back(
                auto_cap > 0.0f
                    ? "Auto (" + std::to_string(int(auto_cap)) + " FPS)"
-@@ -1439,8 +1554,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1439,8 +1563,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.kind = RowSpec::kEnum;
          row.label = "VRR / Tearing";
          row.desc =
@@ -3951,7 +6162,7 @@ index c22345f..5069f64 100644
          row.options = {"Off", "On"};
          row.flag = &tearing_;
          row.reset = [this] { tearing_ = TearingDefault(); };
-@@ -1483,7 +1599,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1483,7 +1608,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.index = &msaa_index_;
          row.reset = [this] {
            msaa_index_ =
@@ -3960,7 +6171,7 @@ index c22345f..5069f64 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1560,7 +1676,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1560,7 +1685,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.reset = [this] {
            static_shadow_res_index_ = StaticShadowResIndexFrom(int32_t(
                CvarDefaultDouble("skate3_native_render_scene_shadow_static_size",
@@ -3969,7 +6180,7 @@ index c22345f..5069f64 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1688,7 +1804,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1688,7 +1813,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.reset = [this] {
            draw_distance_index_ = NearestValueIndex(
                kDrawDistanceScales,
@@ -3978,7 +6189,7 @@ index c22345f..5069f64 100644
            const std::string scale =
                std::to_string(kDrawDistanceScales[draw_distance_index_]);
            rex::cvar::SetFlagByName("skate3_draw_distance_scale", scale);
-@@ -1794,7 +1910,231 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1794,7 +1919,244 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4072,6 +6283,19 @@ index c22345f..5069f64 100644
 +                           : CvarDefaultBool("skate3_skate2_sky", true)            ? 0
 +                                                                                    : 1;
 +        };
++        rows.push_back(std::move(row));
++      }
++      if (HasCvar("skate3_skate2_area_looks")) {
++        RowSpec row;
++        row.kind = RowSpec::kEnum;
++        row.label = "Area Looks";
++        row.desc = "As in Skate 2, each part of New San Vanelona has its own look: color "
++                   "grading, fog, sky, exposure and bloom (Old Town, the Financial District, "
++                   "Lake Sherwin, the Waterfront, the mountain and more), fading over as you "
++                   "move between them. Applied with Apply & Restart.";
++        row.options = {"Off", "On"};
++        row.flag = &area_looks_;
++        row.reset = [this] { area_looks_ = CvarDefaultBool("skate3_skate2_area_looks", true); };
 +        rows.push_back(std::move(row));
 +      }
 +      if (HasCvar("skate3_skate2_indoor_lighting")) {
@@ -4211,7 +6435,7 @@ index c22345f..5069f64 100644
        header("Mouse & Keyboard");
        {
          RowSpec row;
-@@ -1918,7 +2258,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1918,7 +2280,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4220,7 +6444,7 @@ index c22345f..5069f64 100644
        header("Output");
        if (HasCvar("audio_mute")) {
          RowSpec row;
-@@ -1966,7 +2306,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1966,7 +2328,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4229,7 +6453,7 @@ index c22345f..5069f64 100644
        header("Local Profile");
        {
          RowSpec row;
-@@ -2013,7 +2353,40 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -2013,7 +2375,40 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4272,10 +6496,10 @@ index c22345f..5069f64 100644
          RowSpec row;
          row.kind = RowSpec::kEnum;
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 72d7c07..3156e41 100644
+index 72d7c07..26ab2b4 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
-@@ -35,6 +35,13 @@
+@@ -35,6 +35,33 @@
  REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
                      "Allow presentation from non-UI thread");
  
@@ -4286,10 +6510,30 @@ index 72d7c07..3156e41 100644
 +                      "the picture while the game keeps running")
 +    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 +
++REXCVAR_DEFINE_UINT32(presenter_paint_backlog_skip_ms, 40, "UI/Presenter",
++                      "When no window paint has taken a guest output image for this many "
++                      "milliseconds while a newer one waits (the GPU is saturated by guest "
++                      "frames and the swapchain acquire starves, freezing the picture for up "
++                      "to seconds while the game keeps running), skip the next guest output "
++                      "refresh so the GPU has time to present (a dropped frame instead of a "
++                      "freeze). 0 = never skip")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_UINT32(presenter_paint_backlog_max_skips, 2, "UI/Presenter",
++                      "Most consecutive guest output refreshes presenter_paint_backlog_skip_ms "
++                      "may skip before one renders regardless (a minimized window never "
++                      "paints)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++REXCVAR_DEFINE_BOOL(presenter_paint_backlog_log, false, "UI/Presenter",
++                    "Log, once per second while it happens, how many guest output refreshes "
++                    "presenter_paint_backlog_skip_ms skipped and the longest wait for a paint")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
  REXCVAR_DEFINE_BOOL(presenter_strict_guest_output_backpressure, false, "UI/Presenter",
                      "Block guest output when it would replace an unpresented frame in the "
                      "presenter mailbox")
-@@ -296,11 +303,65 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
+@@ -296,11 +323,65 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
    return config;
  }
  
@@ -4355,7 +6599,7 @@ index 72d7c07..3156e41 100644
  void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
                                                [[maybe_unused]] bool statically_from_ui_thread) {
    rex::FatalError("Graphics device lost (probably due to an internal error)");
-@@ -474,6 +535,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+@@ -474,6 +555,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
    // for example.
    if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
      do_paint = true;
@@ -4372,7 +6616,67 @@ index 72d7c07..3156e41 100644
    }
    PaintResult paint_result = PaintResult::kNotPresented;
    bool request_repaint_at_tick = false;
-@@ -646,7 +717,13 @@ bool Presenter::RefreshGuestOutput(
+@@ -584,6 +675,59 @@ bool Presenter::RefreshGuestOutput(
+   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
+   writable_properties.is_8bpc = false;
+   bool is_active = writable_properties.IsActive();
++  // Paint backlog: the last published image is still waiting for a paint and
++  // no paint has consumed anything for presenter_paint_backlog_skip_ms. The
++  // GPU is saturated by guest frames (log 402, Hit And Bounce intro: 16.4 ms
++  // of guest + native GPU work per 16.7 ms frame); every refresh rendered now
++  // would replace an image nobody saw and keep the swapchain acquire starved
++  // (the window froze for up to 1.4 s while the guest ran at 60 fps). Skipping
++  // the refresh (its GPU work: the native renderer's whole frame) leaves the
++  // GPU time to present, trading the freeze for dropped frames.
++  if (is_active && guest_output_active_last_refresh_) {
++    const uint32_t backlog_skip_ms = REXCVAR_GET(presenter_paint_backlog_skip_ms);
++    const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++                                         std::chrono::steady_clock::now().time_since_epoch())
++                                         .count()) +
++                            1;
++    const uint64_t last_paint_ms =
++        guest_output_last_paint_consume_ms_.load(std::memory_order_relaxed);
++    const uint32_t acquired_and_ready =
++        guest_output_mailbox_acquired_and_ready_.load(std::memory_order_acquire);
++    const bool ready_waiting = (acquired_and_ready & 3) != ((acquired_and_ready >> 2) & 3);
++    const uint64_t paint_wait_ms = last_paint_ms && now_ms > last_paint_ms ? now_ms - last_paint_ms : 0;
++    bool skip = backlog_skip_ms && ready_waiting && paint_wait_ms >= backlog_skip_ms &&
++                guest_output_backlog_consecutive_skips_ <
++                    REXCVAR_GET(presenter_paint_backlog_max_skips);
++    if (REXCVAR_GET(presenter_paint_backlog_log)) {
++      if (!guest_output_backlog_log_start_ms_) {
++        guest_output_backlog_log_start_ms_ = now_ms;
++      }
++      ++guest_output_backlog_log_refreshes_;
++      if (skip) {
++        ++guest_output_backlog_log_skips_;
++        guest_output_backlog_log_max_wait_ms_ =
++            std::max(guest_output_backlog_log_max_wait_ms_, paint_wait_ms);
++      }
++      if (now_ms - guest_output_backlog_log_start_ms_ >= 1000) {
++        if (guest_output_backlog_log_skips_) {
++          REXLOG_WARN(
++              "Presenter: paint backlog - skipped {} of {} guest output refreshes in the last "
++              "{} ms (longest wait for a paint {} ms)",
++              guest_output_backlog_log_skips_, guest_output_backlog_log_refreshes_,
++              now_ms - guest_output_backlog_log_start_ms_, guest_output_backlog_log_max_wait_ms_);
++        }
++        guest_output_backlog_log_start_ms_ = now_ms;
++        guest_output_backlog_log_refreshes_ = 0;
++        guest_output_backlog_log_skips_ = 0;
++        guest_output_backlog_log_max_wait_ms_ = 0;
++      }
++    }
++    if (skip) {
++      ++guest_output_backlog_consecutive_skips_;
++      return false;
++    }
++  }
++  guest_output_backlog_consecutive_skips_ = 0;
+   if (is_active) {
+     if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
+                                 frontbuffer_height, refresher, writable_properties.is_8bpc)) {
+@@ -646,7 +790,13 @@ bool Presenter::RefreshGuestOutput(
      guest_output_active_last_refresh_ = false;
    }
  
@@ -4387,7 +6691,22 @@ index 72d7c07..3156e41 100644
      const int32_t timeout_ms =
          REXCVAR_GET(presenter_strict_guest_output_backpressure_timeout_ms);
      std::unique_lock<std::mutex> producer_wait_lock(
-@@ -1537,6 +1614,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
+@@ -996,6 +1146,14 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
+     // UI thread.
+     std::unique_lock<std::mutex> config_lock(guest_output_paint_config_mutex_);
+     *paint_config_out = guest_output_paint_config_;
++    // Only paints request the configuration (captures pass nullptr): a paint
++    // got past its swapchain acquire (presenter_paint_backlog_skip_ms).
++    guest_output_last_paint_consume_ms_.store(
++        uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++                     std::chrono::steady_clock::now().time_since_epoch())
++                     .count()) +
++            1,
++        std::memory_order_relaxed);
+   }
+ 
+   // Lock the mutex to make sure the image that will be acquired now is owned
+@@ -1537,6 +1695,7 @@ void Presenter::DisconnectPaintingFromSurfaceFromUIThread(SurfacePaintConnection
    }
    surface_paint_connection_state_ = new_state;
    surface_paint_connection_has_implicit_vsync_ = false;
@@ -4395,7 +6714,7 @@ index 72d7c07..3156e41 100644
    surface_width_in_paint_connection_ = 0;
    surface_height_in_paint_connection_ = 0;
  }
-@@ -1619,10 +1697,45 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
+@@ -1619,10 +1778,45 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
    if (force_ui_thread_paint_tick) {
      ForceUIThreadPaintTick();
    }
@@ -4482,10 +6801,37 @@ index ce81e1b..e860589 100644
    // should already be loaded into the process and this will increment the
    // reference count. If not attached, the load will fail and we return nullptr.
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 30ac56f..3f3d731 100644
+index 30ac56f..2365aa9 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -417,7 +417,15 @@ bool ReXApp::SetupEnvironment() {
+@@ -212,6 +212,7 @@ void LogLinuxRuntimeDiagnostics() {
+ // not-responding process the user has to kill): give the orderly shutdown a
+ // grace window, then force the exit.
+ void StartForcedExitWatchdog(const char* reason) {
++  REXLOG_INFO("shutdown watchdog armed ({}): the process is terminated in 10 s if teardown hangs", reason);
+   std::thread([reason]() {
+     std::this_thread::sleep_for(std::chrono::seconds(10));
+     // The teardown this guards can wedge with the process heap lock orphaned
+@@ -226,12 +227,12 @@ void StartForcedExitWatchdog(const char* reason) {
+     std::snprintf(msg, sizeof(msg), "%s watchdog terminating process after shutdown timeout\n",
+                   reason);
+ #if REX_PLATFORM_WIN32
+-    OutputDebugStringA(msg);
+-    HANDLE log_handle = GetStdHandle(STD_ERROR_HANDLE);
+-    if (log_handle != INVALID_HANDLE_VALUE && log_handle != nullptr) {
+-      DWORD written = 0;
+-      WriteFile(log_handle, msg, DWORD(std::strlen(msg)), &written, nullptr);
+-    }
++    // Skate 3 log 431: a guest thread spinning forever kept the process alive for minutes after
++    // its window closed (the perf recorder still logged 47 s later) and the next launch stayed
++    // black. Neither marker write may stand between the timeout and the kill:
++    // OutputDebugStringA waits on the system-wide DBWinMutex and WriteFile on a stderr pipe
++    // nobody drains blocks, so the process is terminated first.
++    (void)msg;
+     TerminateProcess(GetCurrentProcess(), EXIT_SUCCESS);
+ #else
+     ssize_t written = write(STDERR_FILENO, msg, std::strlen(msg));
+@@ -417,7 +418,15 @@ bool ReXApp::SetupEnvironment() {
                                          log_level_str, category_levels);
    if (log_file_cvar.empty()) {
      log_config.app_name = std::string(GetName());
@@ -4893,3 +7239,10 @@ index 6cb9254..d2743a7 100644
  }
  
  void GTKWindow::HandleSizeUpdate(WindowDestructionReceiver& destruction_receiver) {
+diff --git a/thirdparty/imgui b/thirdparty/imgui
+index cdda623..e0a2f6d 160000
+--- a/thirdparty/imgui
++++ b/thirdparty/imgui
+@@ -1 +1 @@
+-Subproject commit cdda62349d6068e906c2e0ee340d6ec31eedbb9c
++Subproject commit e0a2f6dea98f76a793a6e62a2bdb7ee9b29f5add

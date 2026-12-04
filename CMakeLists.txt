@@ -255,6 +255,8 @@ set(SKATE3_COMMON_SOURCES
     src/skate3_jumbotron.cpp
     src/skate3_menu_probe.cpp
     src/skate3_nsv_menu.cpp
+    src/skate3_face_draw_pass.cpp
+    src/skate3_select_peds.cpp
     src/native/skate3_native_diagnostics.cpp
     src/native/skate3_native_actor_history.cpp
     src/native/skate3_native_entity.cpp
@@ -269,6 +271,7 @@ set(SKATE3_COMMON_SOURCES
     src/skate3_native_scene_post.cpp
     src/skate3_perf_recorder.cpp
     src/skate3_freeze_capture.cpp
+    src/skate3_write_watch.cpp
     src/skate3_screenshot.cpp
     src/skate3_shader_disasm.cpp
     src/skate3_title_update_installer.cpp
@@ -324,6 +327,8 @@ set(SKATE3_NATIVE_SHADER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/outline.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/overlay2d.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/spline.hlsl
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/crowd.hlsl
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/particle.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/photo_fx.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/ssao.hlsl
     ${CMAKE_CURRENT_SOURCE_DIR}/src/native/shaders/hdr.hlsl
@@ -464,6 +469,9 @@ if(WIN32)
         third_party/rexglue-sdk/thirdparty/crypto/sha256.cpp)
     target_include_directories(skate3_content_tool PRIVATE src "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(skate3_content_tool PRIVATE rex::runtime comdlg32 winhttp)
+    # Dev: offline Xenos microcode disassembly of a game shader (.fpo/.vpo) through the SDK analyzer.
+    add_executable(xenos_disasm EXCLUDE_FROM_ALL tools/xenos_disasm.cpp)
+    target_link_libraries(xenos_disasm PRIVATE rex::runtime)
 endif()
 
 # Offline collision rasterization only; runtime navigation stays in the guest.

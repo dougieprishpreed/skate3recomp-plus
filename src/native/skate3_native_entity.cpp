@@ -107,6 +107,8 @@ std::unordered_map<uint32_t, CtxEntry> g_ctx;
 // render thread reads per serve).
 std::mutex g_vb_mu;
 std::unordered_map<uint32_t, uint64_t> g_vb_fresh;
+// vb object -> the SkaterPresEntity whose DoubleBuffer stamped it (same lock, pruned with g_vb_fresh).
+std::unordered_map<uint32_t, uint32_t> g_vb_owner;
 
 // Telemetry (600-frame window, exchanged to zero at emission).
 std::atomic<uint32_t> g_bind_calls{0};
@@ -317,14 +319,21 @@ void OnRopaDoubleBuffer(uint8_t* base, uint32_t skater, uint32_t index) {
   std::lock_guard<std::mutex> lock(g_vb_mu);
   if (g_vb_fresh.size() > 512) {
     for (auto it = g_vb_fresh.begin(); it != g_vb_fresh.end();) {
-      it = now - it->second > 2000 ? g_vb_fresh.erase(it) : std::next(it);
+      if (now - it->second > 2000) {
+        g_vb_owner.erase(it->first);
+        it = g_vb_fresh.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   if (vb0 != 0) {
     g_vb_fresh[vb0] = now;
+    g_vb_owner[vb0] = skater;
   }
   if (vb1 != 0) {
     g_vb_fresh[vb1] = now;
+    g_vb_owner[vb1] = skater;
   }
 }
 
@@ -565,6 +574,19 @@ bool RopaGarmentDropped(uint8_t* base, uint32_t ctx, uint32_t vb_obj) {
   if (!LookupCtx(ctx, &info)) {
     return false;
   }
+  // The cloth job double-buffered this VB within the last few ticks: the garment is live, whatever the
+  // table of the ctx's mapped entity says. Log 389 (Hit And Bounce): the player's shirt drew with an
+  // active-sim flag (c7.x 0.797) while the mapped entity's table never claimed its VB; the 'dropped'
+  // verdict skinned the simulated vertices every frame (the shirt fanned out from the chest).
+  uint32_t fresh_owner = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_vb_mu);
+    const auto it = g_vb_fresh.find(vb_obj);
+    if (it != g_vb_fresh.end() && NowMs() - it->second <= 150) {
+      const auto ow = g_vb_owner.find(vb_obj);
+      fresh_owner = ow != g_vb_owner.end() ? ow->second : 1u;
+    }
+  }
   uint32_t gate_w = 0, n = 0;
   if (!LoadU32(base, info.entity + (kRopaGate & ~3u), &gate_w) ||
       !LoadU32(base, info.entity + kRopaCount, &n) || n > 8) {
@@ -582,6 +604,16 @@ bool RopaGarmentDropped(uint8_t* base, uint32_t ctx, uint32_t vb_obj) {
         return false;  // still a live cloth target
       }
     }
+  }
+  if (fresh_owner != 0) {
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+      REXLOG_INFO(
+          "native-entity: garment vb={:08X} of ctx={:08X} is still cloth-simulated (owner {:08X}) though "
+          "the mapped entity {:08X} ({}, gate {}, {} garments) does not list it; kept as a live garment",
+          vb_obj, ctx, fresh_owner, info.entity, ClassName(info.cls), gate, n);
+    }
+    return false;
   }
   return true;  // mapped entity, garment table does not claim this vb
 }
@@ -625,10 +657,23 @@ bool ServeRopaWorld(uint8_t* base, uint32_t ctx, uint32_t vb_obj,
   // CPU-simulated, and its VB holds a STALE drape (the floating shirt).
   // DoubleBuffer runs once per garment per COMPLETED sim tick; require it
   // within the last few ticks.
-  if (cpu_garment) {
+  // The world comes from the garment's owner: normally the mapped entity; when its table does not list the
+  // VB but the cloth job is double-buffering it for another skater entity (log 389, Hit And Bounce), that
+  // skater's own world (its table read DoubleBuffer's VB pointers).
+  uint32_t world_entity = info.entity;
+  {
     std::lock_guard<std::mutex> lock(g_vb_mu);
     const auto it = g_vb_fresh.find(vb_obj);
-    cpu_garment = it != g_vb_fresh.end() && NowMs() - it->second <= 150;
+    const bool fresh = it != g_vb_fresh.end() && NowMs() - it->second <= 150;
+    if (!cpu_garment && fresh) {
+      const auto ow = g_vb_owner.find(vb_obj);
+      if (ow != g_vb_owner.end() && ow->second != 0 && ow->second != info.entity) {
+        world_entity = ow->second;
+        cpu_garment = true;
+      }
+    } else {
+      cpu_garment = cpu_garment && fresh;
+    }
   }
   if (!cpu_garment) {
     g_wserve_nomode.fetch_add(1, std::memory_order_relaxed);
@@ -636,7 +681,7 @@ bool ServeRopaWorld(uint8_t* base, uint32_t ctx, uint32_t vb_obj,
   }
   // Structural proof of a live Matrix44 ((0,0,0,1) tail + bank-gate row
   // norms): a despawned entity's recycled memory does not pass both.
-  if (!ReadWorldRowsChecked(base, info.entity, out_rows)) {
+  if (!ReadWorldRowsChecked(base, world_entity, out_rows)) {
     g_wserve_rej.fetch_add(1, std::memory_order_relaxed);
     return false;
   }

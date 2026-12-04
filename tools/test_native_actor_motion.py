@@ -41,7 +41,7 @@ bool skate3_native_render_scene_lw_identity=true;
 bool skate3_native_render_scene_ropa_boxcar=true;
 int skate3_native_render_scene_ropa_bias=0;
 double skate3_native_render_scene_smooth_camera_filter_ms=50;
-double g_latest_cam_tick=0,g_smooth_play=0,g_smooth_scale=1.0;
+double g_latest_cam_tick=0,g_smooth_play=0,g_smooth_scale=1.0,g_camera_restart_t=-1.0;
 std::unordered_map<uint32_t,uint64_t>g_ropa_last_seq;
 constexpr double kMinDynIngestSpacing=0.0035;
 struct SkinSampleVert {uint32_t w[4]{},bone[4]{};float p[3]{};};

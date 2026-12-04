@@ -106,7 +106,11 @@ class ComponentTableTest(unittest.TestCase):
                     'audio-v1/AUDIO_COMPLETE_V2', 'livingworld-v1/LIVINGWORLD_COMPLETE_V1',
                     'nsv_spawns.txt',
                     'CONTENT/00000002/4E53564D4F442D4E455753414E56414E2D534B3245/newsanvan_00000000.big'}
-        self.assertEqual({m for c in nsv_components.COMPONENTS for m in c.markers}, previous)
+        # Since then the navigation bake changed (V5: interaction waypoints reachable) and round 393 added
+        # the Training Facility stream (a new component: existing installs prepare only it).
+        current = {m.replace('NAVIGATION_COMPLETE_V4', 'NAVIGATION_COMPLETE_V5') for m in previous}
+        current.add('training-facility-v1/TRAINING_FACILITY_COMPLETE_V1')
+        self.assertEqual({m for c in nsv_components.COMPONENTS for m in c.markers}, current)
 
     def test_closure_and_needs(self):
         self.assertEqual(nsv_components.parse('dlc_maps'), ['dlc_maps'])

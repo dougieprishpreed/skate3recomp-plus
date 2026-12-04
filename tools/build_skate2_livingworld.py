@@ -37,7 +37,40 @@ CLASSES = ['livingworld_census', 'livingworld_categorygroups',
 # infer a layout size from the number of distinct types in a record.
 FIXED = {'livingworld_census': 32, 'livingworld_entities': 32,
          'livingworld_models': 8, 'livingworld_vehicle_drivers': 40,
-         'livingworld_vehicle_characteristics': 64}
+         'livingworld_vehicle_characteristics': 64,
+         'livingworld_entities_moodresults': 144}
+# Ped reactions. Skate 3 has records of the same names with its own lists: its
+# security_street adds an instant chase (result 374E284EDCA4C99A) on a category
+# Skate 2 never used, and its greet/conversation results name Skate 3's ped
+# types as the other party, which New San Van's renamed types never match.
+# Copy Skate 2's for the prepared ped types. Result numbers agree (all 83
+# shared results keep their value; Skate 3 only appended 15 and 16).
+BEHAVIOUR = ['livingworld_entities_moodreactions', 'livingworld_entities_moodresults']
+# Guards of Skate 2's no-skate zones (security challenges and Hit And Bounce's 'Don't get busted').
+ZONE_GUARDS = ('security_nsz01', 'security_nsz02')
+# The contest crowds' category group root (prepare_records).
+CROWD_ROOT = h64('challenge_spectators')
+# Load group order. The game registers a group's models in list order: a burst while a world loads,
+# then one about every 1.6 s (log 434: University registered 17 in 1.3 s on its loading screen, New San
+# Van 2, then the rest over a minute). A contest crowd only uses loaded types, and Skate 3's own district
+# groups list the crowd's tourists, teens and skaters right after the vehicles. Alphabetical order put New
+# San Van's adults and bums first, so Mountain Mayhem's crowd, loaded 11 s after arriving, found 3 female
+# adults and none of its types. The six crowd categories (Skate 2's large/medium/small_contest: skater,
+# teen, tourist; small_contest's heaviest first) now lead, one variant of each in turn, then the rest
+# alphabetically.
+CROWD_LOAD_ORDER = ('skater_male', 'skater_female', 'teenage_female', 'teenage_male', 'tourist_female',
+                    'tourist_male')
+
+
+def load_group_order(models):
+    def key(name):
+        base = name[len(PREFIX):] if name.startswith(PREFIX) else name
+        for rank, kind in enumerate(CROWD_LOAD_ORDER):
+            variant = base[len(kind):]
+            if base.startswith(kind) and variant.isdigit():
+                return (0, int(variant), rank, name)
+        return (1, 0, 0, name)
+    return sorted(models, key=key)
 
 
 def put(path, data):
@@ -132,7 +165,57 @@ def prepare_assets(source, out):
     return recipes
 
 
-def prepare_records(recipes, out, source, bam_stream):
+# Skate 2's no-skate-zone guards (security_nsz01/02; their reaction list security01 is used by no other
+# ped type) warn a skater and then chase him on the mood category 'presence'. Skate 3 never sends the
+# player's presence: its stimuli reach peds as skaterslam, skaternoise, skatertrick and skaterdamage
+# (log 398: event types 2/5/6/7 only), while the living world still sends AI skaters' presence - so the
+# yellow guards chased AI skaters and ignored the player unless hit. Each zone-guard result for the
+# player's presence is added again on 'skaternoise', the event Skate 3 sends while the player rolls.
+ZONE_GUARD_REACTIONS = 'security01'
+REACTION_RESULTS = 0x4694B0039EAACDB8          # moodreactions: {RefSpec moodresults, u32, u32} list
+PRESENCE, SKATERNOISE, SKATER = h64('presence'), h64('skaternoise'), h64('skater')
+
+
+def zone_guard_noise_reactions(result):
+    """Adds '<result>_skaternoise' copies of the zone guards' player-presence results; returns their names."""
+    by_key = {(r['class'], h64(r['collection'])): r for r in result}
+    react = by_key[('livingworld_entities_moodreactions', h64(PREFIX + ZONE_GUARD_REACTIONS))]
+    entry = next(e for e in react['entries'] if int(e['key'], 16) == REACTION_RESULTS)
+    if entry['pointers']:
+        raise ValueError('zone guard reaction list holds pointers')
+    raw = bytearray.fromhex(entry['data'])
+    n, cap, size = struct.unpack_from('>HHH', raw)
+    if size != 32 or n != cap:
+        raise ValueError(f'unexpected zone guard reaction list {n}/{cap}/{size}')
+    added, names = [], []
+    for i in range(n):
+        element = raw[8 + 32 * i:8 + 32 * (i + 1)]
+        cls, key = struct.unpack_from('>QQ', element)
+        source = by_key.get(('livingworld_entities_moodresults', key))
+        if cls != h64('livingworld_entities_moodresults') or source is None:
+            continue
+        layout = bytearray.fromhex(source['layout']['data'])
+        # Result layout: +0x18 the other party (class, key), +0x30 the category (class, key).
+        if struct.unpack_from('>Q', layout, 0x20)[0] != SKATER or struct.unpack_from('>Q', layout, 0x38)[0] != PRESENCE:
+            continue
+        clone = json.loads(json.dumps(source))
+        clone['collection'] = source['collection'] + '_skaternoise'
+        struct.pack_into('>Q', layout, 0x38, SKATERNOISE)
+        clone['layout']['data'] = layout.hex()
+        result.append(clone)
+        element = bytearray(element)
+        struct.pack_into('>Q', element, 8, h64(clone['collection']))
+        added.append(bytes(element))
+        names.append(clone['collection'])
+    if len(added) != 2:   # warn (first) and angrychase (repeat)
+        raise ValueError(f'expected 2 zone guard player-presence results, found {len(added)}')
+    raw[8 + 32 * n:8 + 32 * n] = b''.join(added)
+    struct.pack_into('>HH', raw, 0, n + len(added), cap + len(added))
+    entry['data'] = raw.hex()
+    return names
+
+
+def prepare_records(recipes, out, source, bam_stream, native_data=None):
     rev = json.loads(Path(__file__).with_name('skate2_livingworld_names.json').read_text())
     if any(h64(n) != int(k, 16) for k, n in rev.items()):
         raise ValueError('living-world naming schema has an invalid key')
@@ -179,6 +262,114 @@ def prepare_records(recipes, out, source, bam_stream):
             recipe = v.string(v.pointers.get(('bin', r.layout)))
             if recipe in recipes:
                 include(key)
+    # Skate 2's no-skate-zone guards: the zone challenges (tools/skate2_security_zones.py) spawn them
+    # on the zones' patrol waypoints; no census names them, so they are prepared by name.
+    for entity in ZONE_GUARDS:
+        include((h64('livingworld_entities'), h64(entity)))
+    # Skate 2's contest crowds. A contest's Crowd.LoadLargeCrowd places crowd members; the crowd presentation (the
+    # engine code both games run: Skate 3 sub_827B4300 / sub_827B46E8) takes its characters from the category
+    # groups under challenge_spectators (large_contest, medium_contest, small_contest: teen, skater and tourist
+    # categories, each listing one ped type) and keeps the models the character manager has loaded. No census
+    # names them, so New San Van had none: every crowd member found no character (user, log 419: 193 members, 0
+    # character types, no crowd). src/ points the crowd's query at nsv_s2_challenge_spectators.
+    group_cls = h64('livingworld_categorygroups')
+    for key, r in records.items():
+        c = key[1] if r.cls == group_cls else 0
+        while c:
+            if c == CROWD_ROOT:
+                include(key)
+                break
+            parent = records.get((group_cls, c))
+            c = parent.parent if parent else 0
+    # Reaction records of the prepared entities, without following their
+    # entity references: 'skater' (the player) and 'ai_skater' stay Skate 3's
+    # own actors in New San Van, so references to entities that were not
+    # prepared keep their key (checked against the native vault below).
+    behaviour = {h64(n): n for n in BEHAVIOUR}
+    entity_cls = h64('livingworld_entities')
+
+    def refs(r):
+        blocks = [(e.target, span(e.target)) for e in r.entries if e.target is not None]
+        if r.layout is not None:
+            blocks.append((r.layout, FIXED.get(cls_names.get(r.cls) or behaviour.get(r.cls), span(r.layout))))
+        for at, size in blocks:
+            for i in range(at, at + size - 15, 4):
+                pair = struct.unpack_from('>QQ', v.bin, i)
+                if pair in records:
+                    yield pair
+
+    def include_behaviour(key):
+        if key in chosen:
+            return
+        r = records[key]
+        chosen.add(key)
+        if r.parent:
+            include_behaviour((r.cls, r.parent))
+        for pair in refs(r):
+            if pair[0] in behaviour:
+                include_behaviour(pair)
+    for key in sorted(chosen):
+        if key[0] == entity_cls:
+            for pair in refs(records[key]):
+                if pair[0] in behaviour:
+                    include_behaviour(pair)
+    native_refs = {pair for key in chosen if key[0] in behaviour
+                   for pair in refs(records[key]) if pair[0] == entity_cls and pair not in chosen}
+    native_vault, native, native_index = None, None, {}
+    if native_data is not None:
+        nf = read_big(native_data/'big/db.big',
+                      lambda n: n in {'data/db/skatercollections.vlt', 'data/db/skatercollections.bin'})
+        native_vault = Vault(nf['data/db/skatercollections.vlt'], nf['data/db/skatercollections.bin'])
+        native_index = {(r.cls, r.collection): r for r in native_vault.records()}
+        native = set(native_index)
+        missing = sorted(name(k) for _, k in native_refs - native)
+        if missing:
+            raise ValueError(f'reaction records name entities Skate 3 lacks: {missing}')
+
+    # References to other classes keep their Skate 2 key, so each must name a record Skate 3 has: a
+    # reference to a missing record resolves to the game's default data (0x820D0850, whose first word
+    # 0x56000000 is then read as the value). Skate 2's pedestrians name the scoring_entities records
+    # 'male' and 'female', which Skate 3 replaced with one per pedestrian type (male_teen,
+    # female_businessman, ...): such a reference takes the record Skate 3's own entity of the same name
+    # inherits for that attribute (Skate 3 ships the same pedestrian types). No replacement = an error.
+    retargeted = []
+
+    def native_inherited_ref(cls, coll, attribute, ref_cls):
+        key, seen = coll, set()
+        while key and (cls, key) in native_index and key not in seen:
+            seen.add(key)
+            nr = native_index[(cls, key)]
+            for ne in nr.entries:
+                if ne.key == attribute and ne.target is not None:
+                    pair = struct.unpack_from('>QQ', native_vault.bin, ne.target)
+                    if pair[0] == ref_cls and (pair[0], pair[1]) in native:
+                        return pair[1]
+            key = nr.parent
+        return None
+
+    native_classes = {c for c, _ in native} if native is not None else set()
+
+    def retarget_missing(r, e, data):
+        """e = None: a fixed layout (no attribute to inherit a replacement for)."""
+        if native is None:
+            return data
+        raw = bytearray.fromhex(data)
+        for i in range(0, len(raw) - 15, 4):
+            pair = struct.unpack_from('>QQ', raw, i)
+            if pair[0] in cls_names or pair[0] in behaviour or not pair[1] or pair in native:
+                continue
+            if pair[0] not in native_classes:
+                continue  # not a reference: no Skate 3 record has this class key
+            replacement = native_inherited_ref(r.cls, r.collection, e.key, pair[0]) if e is not None else None
+            if replacement is None:
+                where = name(e.key) if e is not None else 'its layout'
+                raise ValueError(f'{name(r.collection)}: {where} names {name(pair[0])}/{name(pair[1])}, '
+                                 'which Skate 3 lacks, and Skate 3 gives that entity no replacement')
+            struct.pack_into('>Q', raw, i + 8, replacement)
+            retargeted.append(f'{name(r.collection)}: {name(pair[0])}/{name(pair[1])} -> '
+                              f'{name(replacement)}')
+        return raw.hex()
+    cls_names.update(behaviour)
     renamed = {k: PREFIX + name(k[1]) for k in chosen}
     remap = {k: h64(n) for k, n in renamed.items()}
     # Block boundaries let variable-size entry blobs retain their exact bytes
@@ -194,6 +385,8 @@ def prepare_records(recipes, out, source, bam_stream):
             pair = struct.unpack_from('>QQ', raw, i)
             if pair in remap:
                 struct.pack_into('>Q', raw, i+8, remap[pair])
+            elif pair in native_refs:
+                pass
             elif pair[0] in cls_names and pair[1]:
                 raise ValueError(f'unprepared living-world reference: {name(pair[0])}/{name(pair[1])}')
         ptrs = []
@@ -229,6 +422,8 @@ def prepare_records(recipes, out, source, bam_stream):
                 layout['data'] = raw.hex()
                 if recipe in recipes:
                     model_groups['vehicles' if recipes[recipe] == 'vehicle' else 'pedestrians'].append(coll)
+        if layout is not None:
+            layout['data'] = retarget_missing(r, None, layout['data'])
         es = []
         for e in r.entries:
             row = dict(key=f'{e.key:016X}', type=r.types.index(e.type), flags=e.flags)
@@ -238,6 +433,7 @@ def prepare_records(recipes, out, source, bam_stream):
                 row['string'] = v.string(e.target) or ''
             else:
                 row.update(blob(e.target))
+                row['data'] = retarget_missing(r, e, row['data'])
             es.append(row)
         result.append(dict(**{'class': cls}, collection=coll,
                            parent=f'{remap[(r.cls,r.parent)]:016X}' if r.parent else '0',
@@ -246,7 +442,7 @@ def prepare_records(recipes, out, source, bam_stream):
     groups = dict(model_groups, actors=model_groups['vehicles'] + model_groups['pedestrians'])
     for family, models in groups.items():
         raw = struct.pack('>4H', len(models), len(models), 24, 0) + b''.join(
-            struct.pack('>QQQ', h64('livingworld_models'), h64(n), 0) for n in sorted(models))
+            struct.pack('>QQQ', h64('livingworld_models'), h64(n), 0) for n in load_group_order(models))
         result.append(dict(**{'class': 'livingworld_load_groups'},
                            collection=PREFIX+family, parent='0', layout=None,
                            types=[f'{h64("Attrib::RefSpec"):016X}'], entries=[
@@ -271,13 +467,15 @@ def prepare_records(recipes, out, source, bam_stream):
             assert key in renamed, label
             lines.append(f'value {value} {remap[key]:016X} {renamed[key]}')
     put(out/'worldpainter.txt', ('\n'.join(lines)+'\n').encode())
+    zone_guard_noise_reactions(result)
     json_file(out/'vault_records.json', dict(records=result))
     if len(voices) != 38:
         raise ValueError('expected all 38 pedestrian voice mappings')
     put(out/'pedestrian_voices.txt', ('NSV_PED_VOICES_V1\n38\n' +
         ''.join(f'{key:016X} {voice}\n' for key, voice in sorted(voices))).encode('ascii'))
     return dict(records=len(result), classes=dict(collections.Counter(r['class'] for r in result)),
-                vehicle_models=len(model_groups['vehicles']), pedestrian_models=len(model_groups['pedestrians']))
+                vehicle_models=len(model_groups['vehicles']), pedestrian_models=len(model_groups['pedestrians']),
+                retargeted_references=retargeted)
 
 
 def prepare_speech_audio(source, out, native_data):
@@ -377,7 +575,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out/'LIVINGWORLD_COMPLETE_V1').unlink(missing_ok=True)
     recipes = prepare_assets(args.source, out)
-    counts = prepare_records(recipes, out, args.source, bam_stream)
+    counts = prepare_records(recipes, out, args.source, bam_stream, native_data)
     counts.update(recipes=len(recipes), traffic_banks=prepare_traffic_audio(args.source, out, native_data),
                   pedestrian_models_enabled=True, original_pedestrian_speech=True, original_bank_registration=True)
     json_file(out/'summary.json', counts)

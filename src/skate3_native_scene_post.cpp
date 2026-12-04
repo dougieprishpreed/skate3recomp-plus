@@ -1289,6 +1289,7 @@ bool ApplyVolumetricPass(const NativeGuestOutputRenderContext& context,
   cmd->SetBindingLayout(g_r.hdr_layout);
   cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
   cmd->SetConstantBuffer(6, g_r.shadow_cb, cb_offset);
+  cmd->SetTexture(7, g_r.area_lut_srv);   // t5 (layout slot; the volumetric shaders never read it)
 
   float c[32] = {};
   // 1) Own linearize when AO did not produce the plane this frame (needs
@@ -1464,7 +1465,9 @@ bool EnsureHdrPipeline(const NativeGuestOutputRenderContext& context) {
     // CBV is APPENDED so the table param indices stay 1..5 (Vulkan's set-0
     // derivation orders buffer params by declaration order regardless).
     nrhi::BindingLayoutDesc ld;
-    ld.param_count = 7;
+    // Param 7 = t5: the Skate 2 area colour cube (Texture3D) ps_tonemap grades through; every draw on this
+    // layout binds it (g_r.area_lut_srv), the bloom and volumetric shaders never read it.
+    ld.param_count = 8;
     ld.params[0] = {nrhi::BindingParamKind::kConstants, /*b*/ 0, 32,
                     nrhi::Visibility::kAll};
     ld.params[1] = {nrhi::BindingParamKind::kTextureTable, /*t*/ 0, 1,
@@ -1479,6 +1482,8 @@ bool EnsureHdrPipeline(const NativeGuestOutputRenderContext& context) {
                     nrhi::Visibility::kPixel};
     ld.params[6] = {nrhi::BindingParamKind::kConstantBuffer, /*b*/ 1, 1,
                     nrhi::Visibility::kPixel};
+    ld.params[7] = {nrhi::BindingParamKind::kTextureTable, 5, 1,
+                    nrhi::Visibility::kPixel};
     ld.static_sampler_count = 2;
     ld.static_samplers[0] = {/*s*/ 0, nrhi::Filter::kPoint,
                              nrhi::AddressMode::kClamp, 1};
@@ -1488,6 +1493,39 @@ bool EnsureHdrPipeline(const NativeGuestOutputRenderContext& context) {
     g_r.hdr_layout = device->CreateBindingLayout(ld);
     if (g_r.hdr_layout == nullptr) {
       return fail("binding layout");
+    }
+  }
+  if (g_r.area_lut == nullptr) {
+    // The area colour cube (contents undefined until the first upload; its weight is 0 until then).
+    nrhi::TextureDesc lut;
+    lut.kind = nrhi::TextureKind::k3D;
+    lut.width = 32;
+    lut.height = 32;
+    lut.depth = 32;
+    lut.format = nrhi::Format::kR8G8B8A8_UNORM;
+    lut.initial_state = nrhi::ResourceState::kPixelShaderResource;
+    g_r.area_lut = device->CreateTexture(lut);
+    if (g_r.area_lut == nullptr) {
+      return fail("area colour cube");
+    }
+    nrhi::TextureViewDesc lv;
+    lv.dimension = nrhi::ViewDimension::k3D;
+    lv.mip_levels = 1;
+    g_r.area_lut_srv = device->CreateTextureView(g_r.area_lut, lv);
+    if (g_r.area_lut_srv == nullptr) {
+      return fail("area colour cube view");
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+      nrhi::BufferDesc desc;
+      desc.size = 256 * 32 * 32;
+      desc.heap = nrhi::HeapKind::kUpload;
+      desc.bind_class = nrhi::BufferBindClass::kCopySrc;
+      g_r.area_lut_upload[i] = device->CreateBuffer(desc);
+      g_r.area_lut_upload_ptr[i] =
+          g_r.area_lut_upload[i] ? static_cast<uint8_t*>(device->Map(g_r.area_lut_upload[i])) : nullptr;
+      if (g_r.area_lut_upload_ptr[i] == nullptr) {
+        return fail("area colour cube upload");
+      }
     }
   }
   for (nrhi::Pipeline** p : {&g_r.pso_bloom_first, &g_r.pso_bloom_down,
@@ -1639,6 +1677,8 @@ void ApplyHdrPost(const NativeGuestOutputRenderContext& context,
 
   cmd->SetBindingLayout(g_r.hdr_layout);
   cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+  // t5 = the Skate 2 area colour cube (only ps_tonemap reads it).
+  cmd->SetTexture(7, g_r.area_lut_srv);
   // The layout carries the shadow constant slice at b1 (the volumetric
   // march); bind it for every draw on this layout; the bloom/tonemap
   // shaders never read it, but the descriptor must hold a valid buffer.
@@ -1669,7 +1709,7 @@ void ApplyHdrPost(const NativeGuestOutputRenderContext& context,
     c[5] = float(sh);
     c[6] = 1.0f / float(sw);
     c[7] = 1.0f / float(sh);
-    c[8] = float(REXCVAR_GET(skate3_native_render_scene_bloom_threshold));
+    c[8] = float(REXCVAR_GET(skate3_native_render_scene_bloom_threshold)) * g_r.area_bloom_threshold_scale;
     c[9] = float(REXCVAR_GET(skate3_native_render_scene_bloom_knee));
     c[10] = intensity;
     // Debug view (ps_tonemap p0.w); the classic ssao_debug cvar maps onto
@@ -1736,9 +1776,12 @@ void ApplyHdrPost(const NativeGuestOutputRenderContext& context,
   cmd->FlushBarriers();
   set_consts(width, height, width, height,
              bloom ? float(REXCVAR_GET(
-                         skate3_native_render_scene_bloom_intensity))
+                         skate3_native_render_scene_bloom_intensity)) * g_r.area_bloom_intensity_scale
                    : 0.0f,
              1.0f);
+  // p1.y = the Skate 2 area colour grade's weight (UpdateAreaLook; 0 = none).
+  c[13] = g_r.area_look_weight;
+  cmd->SetRootConstants(0, 32, c, 0);
   cmd->SetViewport(viewport);
   cmd->SetScissor(scissor);
   cmd->SetRenderTargets(context.guest_output, nullptr);

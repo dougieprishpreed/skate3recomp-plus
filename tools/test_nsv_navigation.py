@@ -93,12 +93,91 @@ class NavigationTests(unittest.TestCase):
         self.assertFalse(any(contains(p,100,82) for p in layer.polygons))
         self.assertTrue(any(contains(p,100,107) for p in layer.polygons),'no-sidewalk road keeps its earlier roadside availability')
 
-    def bake(self, triangles, center=(100,100), floors=None, roads=None, crossings=None, water=None, pavement=None):
+    def bake(self, triangles, center=(100,100), floors=None, roads=None, crossings=None, water=None, pavement=None,
+             waypoints=None):
         triangles = np.asarray(triangles,dtype=np.float32)
         with tempfile.TemporaryDirectory(prefix='nsv-nav-test-新-') as tmp:
-            data,_ = bake_cell(triangles,triangles.min(1),triangles.max(1),center,BAKER,Path(tmp),floors,roads,crossings,water,pavement)
+            data,_ = bake_cell(triangles,triangles.min(1),triangles.max(1),center,BAKER,Path(tmp),floors,roads,crossings,water,pavement,
+                               waypoints=waypoints)
         self.assertIsNotNone(data)
         return read_rw_object(data)[0][0]
+
+    def test_interaction_waypoint_gets_its_clearance_band_back(self):
+        # A bench (seat 0.45 m, above the 0.2 m climb) with its sit waypoint 0.1 m in front.
+        geometry = floor(80,80,120,120)+box(98,90,98.5,110,.45)
+        n = len(geometry)
+        authored = dict(floors=[1]*n, roads=[], crossings=[], water=[], pavement=[])
+        def reach(layer, x, z):
+            best = 1e9
+            for p in layer.polygons:
+                if max(v[1] for v in p.vertices) > .2 or min(v[1] for v in p.vertices) < -.2:
+                    continue
+                if contains(p, x, z):
+                    return 0.0
+                v = np.array(p.vertices)[:, [0, 2]]
+                for a, b in zip(v, np.roll(v, -1, axis=0)):
+                    t = np.clip(np.dot((x, z)-a, b-a)/max(np.dot(b-a, b-a), 1e-12), 0, 1)
+                    best = min(best, float(np.hypot(*(a+t*(b-a)-(x, z)))))
+            return best
+        plain = self.bake(geometry, **authored)
+        self.assertGreater(reach(plain, 97.9, 100), .3)
+        layer = self.bake(geometry, waypoints=[(97.9, 0, 100)], **authored)
+        self.assertLess(reach(layer, 97.9, 100), .15)
+        # Only around the waypoint: the rest of the bench front keeps its clearance,
+        # and the seat top (another level) never becomes floor.
+        self.assertGreater(reach(layer, 97.9, 93), .3)
+        self.assertFalse(any(min(v[1] for v in p.vertices) > .2 for p in layer.polygons))
+        with self.assertRaises(ValueError):
+            self.bake(geometry, waypoints=[(97.9, 0, 100)])
+        # A reach waypoint (sit, ATM, ...): the runtime keeps pedestrians ~0.12 m inside the
+        # mesh, so the floor continues under the prop there and the waypoint lies well inside.
+        def margin(layer, x, z):
+            best = 1e9
+            for p in layer.polygons:
+                v = np.array(p.vertices)
+                if v[:, 1].max() > .2:
+                    continue
+                for j in range(len(v)):
+                    if p.neighbors[j]:
+                        continue
+                    a, b = v[j][[0, 2]], v[(j+1) % len(v)][[0, 2]]
+                    t = np.clip(np.dot((x, z)-a, b-a)/max(np.dot(b-a, b-a), 1e-12), 0, 1)
+                    best = min(best, float(np.hypot(*(a+t*(b-a)-(x, z)))))
+            return best
+        self.assertLess(margin(layer, 97.9, 100), .12)
+        carved = self.bake(geometry, waypoints=[(97.9, 0, 100, 1)], **authored)
+        self.assertEqual(reach(carved, 97.9, 100), 0.0)
+        self.assertGreater(margin(carved, 97.9, 100), .2)
+        self.assertGreater(reach(carved, 97.9, 93), .3)
+        self.assertFalse(any(min(v[1] for v in p.vertices) > .2 for p in carved.polygons))
+        with self.assertRaises(ValueError):
+            self.bake(geometry, waypoints=[(97.9, 0, 100, 2)], **authored)
+        # A block placed in a hole of the floor (no floor modelled under it): the same.
+        holed = (floor(80,80,98,120)+floor(98.5,80,120,120)+floor(98,80,98.5,90)+floor(98,110,98.5,120)+
+                 box(98,90,98.5,110,.45))
+        holed_areas = dict(floors=[1]*len(holed), roads=[], crossings=[], water=[], pavement=[])
+        carved = self.bake(holed, waypoints=[(97.9, 0, 100, 1)], **holed_areas)
+        self.assertEqual(reach(carved, 97.9, 100), 0.0)
+        self.assertGreater(margin(carved, 97.9, 100), .2)
+        self.assertFalse(any(min(v[1] for v in p.vertices) > .2 for p in carved.polygons))
+        # Bus stop: the waypoint is on a 0.6 m walkway between the seat and a 0.4 m curb,
+        # open only at its ends 5 m away. Erosion removes the whole walkway.
+        stop = floor(80,80,99.1,120)+box(98,95,98.5,105,.45)+floor(99.1,80,120,120,-.4)
+        n = len(stop)
+        authored = dict(floors=[1]*n, roads=[], crossings=[], water=[], pavement=[])
+        self.assertGreater(reach(self.bake(stop, **authored), 98.8, 100), .3)
+        layer = self.bake(stop, waypoints=[(98.8, 0, 100)], **authored)
+        self.assertLess(reach(layer, 98.8, 100), .15)
+        ground = {p.offset: p for p in layer.polygons if all(abs(v[1]) < .2 for v in p.vertices)}
+        start = next(o for o, p in ground.items() if contains(p, 90, 100))
+        seen, queue = {start}, deque([start])
+        while queue:
+            for nb in ground[queue.popleft()].neighbors:
+                if nb in ground and nb not in seen:
+                    seen.add(nb); queue.append(nb)
+        self.assertLess(min(reach(type(layer)(0, layer.bounds, layer.agent_settings,
+                                              tuple(ground[o] for o in seen), 0), 98.8, 100), 1e9), .15,
+                        'the walkway must connect to the sidewalk')
 
     def test_forbidden_ocean_keeps_raised_deck(self):
         geometry = floor(80,80,120,120,-12)+floor(90,90,110,110,0)

@@ -215,9 +215,10 @@ def record_json(cls, name, parent, types, layout, entries):
             'entries': entries}
 
 
-def ambience_records(s2, bed_map):
+def ambience_records(s2, s3, bed_map):
     """One aud_wp_ambiences record per Skate 2 bed area: its volume and fades,
-    the bed number Skate 3 plays it from."""
+    the bed number Skate 3 plays it from. Inherited values are pinned to
+    Skate 2's (pinned_inheritance)."""
     names = {h64(n): n for n in wp.VALUES['ambience'].values()}
     out = {}
     for r in s2.records():
@@ -227,18 +228,83 @@ def ambience_records(s2, bed_map):
         if bed not in bed_map:
             raise SystemExit(f'{names[r.collection]}: Skate 2 bed {bed} missing')
         layout = struct.pack('>fIff', volume, bed_map[bed][0], fade_in, fade_out)
+        types = list(r.types)
+        entries = pinned_inheritance(s2, s3, AUD_WP_AMBIENCES, r.parent, set(), types)
         out[names[r.collection]] = record_json('aud_wp_ambiences', PREFIX + names[r.collection],
-                                               r.parent, r.types, layout, [])
+                                               r.parent, types, layout, entries)
     missing = set(names.values()) - set(out)
     if missing:
         raise SystemExit(f'Skate 2 vault lacks ambience records {sorted(missing)}')
     return out
 
 
-def emitter_records(s2, known):
+def chain_attributes(v, cls, key):
+    """{attribute: (type key, flags, payload)} a record of `cls` named `key` gets from itself and its
+    ancestors in vault `v` (the nearest definition wins). payload: ('array', width, pad, items bytes)
+    or ('value', word)."""
+    index = getattr(v, '_records_by_key', None)
+    if index is None:
+        index = {(r.cls, r.collection): r for r in v.records()}
+        v._records_by_key = index
+    out, seen = {}, set()
+    while key and (cls, key) in index and key not in seen:
+        seen.add(key)
+        r = index[(cls, key)]
+        for e in r.entries:
+            if e.key in out:
+                continue
+            if e.target is not None:
+                n, _, width, pad = struct.unpack_from('>HHHH', v.bin, e.target)
+                payload = ('array', width, pad, bytes(v.bin[e.target + 8:e.target + 8 + width * n]))
+            else:
+                payload = ('value', e.value)
+            out[e.key] = (e.type, e.flags, payload)
+        key = r.parent
+    return out
+
+
+def pinned_inheritance(s2, s3, cls, parent, own, types):
+    """Entries that keep a ported record on Skate 2's inherited values. A record keeps its Skate 2
+    parent's key, but in the game that key names Skate 3's record of the same name, whose values can
+    differ: Skate 3's 'default' aud_wp_emitters holds one null emitter (aud_emitter/0, weight 10) where
+    Skate 2's holds no list, so a zone without its own arrays (e_svm_vistas) inherited a null entry and
+    the random emitter built its bank path from no record (logs 444-446: the Mega Park crash). Every
+    attribute whose Skate 3 inheritance differs from Skate 2's is written into the record itself: Skate
+    2's value, or an empty array where Skate 2 inherits none. `types` (the record's type keys) gains any
+    type the pinned entries need."""
+    a2, a3 = chain_attributes(s2, cls, parent), chain_attributes(s3, cls, parent)
+    entries = []
+    for key in sorted(set(a2) | set(a3)):
+        if key in own:
+            continue
+        if key in a2 and key in a3 and a2[key][2] == a3[key][2]:
+            continue
+        if key in a2:
+            type_key, flags, payload = a2[key]
+        else:
+            type_key, flags, payload = a3[key]
+            if payload[0] != 'array':
+                raise SystemExit(f'{key:016X}: Skate 3 parent {parent:016X} defines a value Skate 2 lacks; '
+                                 'an absent value cannot be pinned')
+            payload = ('array', payload[1], payload[2], b'')  # Skate 2 inherits no list
+        if type_key not in types:
+            types.append(type_key)
+        entry = {'key': f'{key:016X}', 'type': types.index(type_key), 'flags': flags}
+        if payload[0] == 'array':
+            _, width, pad, items = payload
+            count = len(items) // width if width else 0
+            entry['data'] = (struct.pack('>HHHH', count, count, width, pad) + items).hex()
+        else:
+            entry['value'] = payload[1]
+        entries.append(entry)
+    return entries
+
+
+def emitter_records(s2, s3, known):
     """One aud_wp_emitters record per Skate 2 sound zone (e_* and the
     transition zones t_*): Skate 2's record with the aud_emitter references
-    Skate 3 lacks removed, together with their weights."""
+    Skate 3 lacks removed, together with their weights. Inherited values are
+    pinned to Skate 2's (pinned_inheritance)."""
     names = {h64(n): n for n in wp.VALUES['emitters'].values()}
     out, dropped = {}, {}
     for r in s2.records():
@@ -268,7 +334,9 @@ def emitter_records(s2, known):
             array = struct.pack('>HHHH', len(items), len(items), width, pad) + b''.join(items)
             entries.append({'key': f'{e.key:016X}', 'type': r.types.index(e.type),
                             'flags': e.flags, 'data': array.hex()})
-        out[name] = record_json('aud_wp_emitters', PREFIX + name, r.parent, r.types,
+        types = list(r.types)
+        entries += pinned_inheritance(s2, s3, AUD_WP_EMITTERS, r.parent, {e.key for e in r.entries}, types)
+        out[name] = record_json('aud_wp_emitters', PREFIX + name, r.parent, types,
                                 s2.bin[r.layout:r.layout + 16], entries)
     missing = set(names.values()) - set(out)
     if missing:
@@ -344,8 +412,8 @@ def main():
         if shared is None:
             out[f'beds/{number}_dlc_ambience.snr'] = header
             out[f'beds/{number}_dlc_ambience.sns'] = stream
-    ambiences = ambience_records(s2, bed_map)
-    zones, dropped = emitter_records(s2, known)
+    ambiences = ambience_records(s2, s3, bed_map)
+    zones, dropped = emitter_records(s2, s3, known)
     manifest['zones_dropped'] = {k: v for k, v in dropped.items() if v}
     vault_records = {'source': 'tools/build_skate2_audio.py',
                      'records': list(ambiences.values()) + list(zones.values())}

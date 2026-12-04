@@ -154,6 +154,10 @@ struct GuestTexture {
   uint32_t payload_size = 0;
   uint64_t payload_fp = 0;
   uint64_t recheck_frame = 0;
+  // HOT content in an app readback range (the crowd atlas and its coverage, rex/graphics/app_readback.h):
+  // the range's CPU copy count this decode was taken after. A new count re-decodes; the 8x8 probe grid
+  // below cannot see those images change (log 440).
+  uint32_t app_copy_count = 0;
   // Consecutive failed decodes of this entry (payload still streaming in):
   // drives the escalating retry backoff at commit; the first failure
   // retries fast (the payload usually lands within a few frames; a fixed
@@ -763,6 +767,18 @@ struct RendererState {
   // every HDR-path PSO/target creation reads this, never the cvar.
   nrhi::Format hdr_scene_format = nrhi::Format::kR16G16B16A16_FLOAT;
   nrhi::BindingLayout* hdr_layout = nullptr;
+  // Skate 2 per-area colour grading (skate3_skate2_area_looks): the crossfaded 32^3 RGBA8 colour cube
+  // ps_tonemap grades the final colour through (t5; created with the HDR pipeline, PSR between uploads),
+  // its upload ring (persistently mapped, 256-byte rows) and this frame's blend weight (0 = off).
+  nrhi::Texture* area_lut = nullptr;
+  nrhi::TextureView* area_lut_srv = nullptr;
+  nrhi::Buffer* area_lut_upload[3] = {};
+  uint8_t* area_lut_upload_ptr[3] = {};
+  float area_look_weight = 0.0f;
+  // Skate 2's per-area bloom (scene.area_bloom) on the native bloom: threshold x (first field / 0.5) and
+  // strength x the last field, both relative to bloom_default (0.5 .. 1.0), 1 when off.
+  float area_bloom_threshold_scale = 1.0f;
+  float area_bloom_intensity_scale = 1.0f;
   nrhi::Pipeline* pso_bloom_first = nullptr;  // mip-0 extract (threshold+Karis)
   nrhi::Pipeline* pso_bloom_down = nullptr;
   nrhi::Pipeline* pso_bloom_up = nullptr;     // additive ONE/ONE tent upsample
@@ -938,6 +954,14 @@ struct RendererState {
   // no z-write): darken = straight alpha, default = additive glow.
   nrhi::Pipeline* pso_spline_darken = nullptr;
   nrhi::Pipeline* pso_spline_default = nullptr;
+  // Contest crowd impostor billboards (crowd.hlsl), drawn inside the scene pass after the splines:
+  // alpha-tested cutouts (i_stencil.b >= 0.5) with depth test and write.
+  nrhi::Pipeline* pso_crowd = nullptr;
+  bool crowd_failed = false;
+  // Particle effects (particle.hlsl, CaptureParticleDraw), drawn after the crowd: lionREC's SRCALPHA /
+  // INVSRCALPHA blend, depth test, no depth write.
+  nrhi::Pipeline* pso_particle = nullptr;
+  bool particle_failed = false;
   // Dynamic CSM shadows: casters render
   // into a 3-tile (depth, coverage) atlas with MIN blend (depth clear 1,
   // "uncoverage" clear 1 -> covered texels write 0), then the game's exact
@@ -1171,8 +1195,16 @@ struct RendererState {
   // zero) instead of the whole static item list. Reset on re-prime (clear).
   // Render thread only.
   std::unordered_set<uint64_t> world_shadow_drawn;
-  static constexpr uint32_t kUiRegionSize = 1u << 20;
+  // Per-frame vertex space shared, in draw order, by the in-world neon splines (route ribbons, waypoint
+  // beams), the contest crowd, particles and every 2D draw (HUD, menus). kUiRegions frames rotate through
+  // the ring. ui_region_size starts at kUiRegionMin and doubles (up to kUiRegionMax) when a frame needs
+  // more (round 368: Lighthouse Rally's route ribbons filled the fixed 1 MB and the HUD and pause menu
+  // text, drawn last, were dropped: 38,000 draws in 30 s).
+  static constexpr uint32_t kUiRegionMin = 1u << 20;
+  static constexpr uint32_t kUiRegionMax = 32u << 20;
   static constexpr uint32_t kUiRegions = 8;
+  uint32_t ui_region_size = kUiRegionMin;
+  uint64_t ui_region_want = 0;  // bytes a frame asked for beyond the region (grows the next frame)
   nrhi::Buffer* ui_ring = nullptr;
   uint8_t* ui_ring_cpu = nullptr;
   // Last successfully resolved words-key per streamed-art site

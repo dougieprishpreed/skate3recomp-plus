@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -62,6 +63,14 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_ped_moods, true, "Skate 3",
                     "warnings, anger, chases, guards). Skate 3 lists which ped types react to what "
                     "once at startup, before New San Van's ped types are loaded, so without this "
                     "they ignore everything. False = leave them unreactive");
+REXCVAR_DEFINE_BOOL(skate3_skate2_ped_bench_seating, true, "Skate 3",
+                    "New San Van peds: let a ped that walked up to a bench seat sit down when the bench "
+                    "stops it a few centimetres short. Skate 2's benches are part of the city's solid "
+                    "ground, so Skate 3's sit routine cannot let the ped through them the way it does "
+                    "with its own movable benches. A ped held within 20 cm of its seat counts as "
+                    "arrived and is placed on the seat, as Skate 2 does. False = Skate 3's 5 cm rule "
+                    "(peds stand in front of the bench)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_ped_behaviour_log, false, "Skate 3",
                     "Diagnostics: log pedestrian chase, warning and taser decisions (one line "
                     "per change per ped) and interaction points (benches, ATMs, fountains) as "
@@ -163,6 +172,33 @@ std::atomic<uint32_t> g_wrap_entries[2], g_wrap_blocked_bit[2], g_wrap_filtered[
 // perception/slot counters were removed after that log.
 std::unordered_map<uint64_t, uint32_t> g_ped_keys[2];  // ped key -> wrapper entries (g_add_path_mutex)
 std::atomic<bool> g_manager_logged{false};
+
+// Log 398: New San Van's yellow zone guards (nsv_s2_security_nsz01/02) chased AI skaters
+// (Skate 2 reaction: their 'presence') but never the skating player, and no
+// warn/chase want ever named the player. The mood manager's gate (vtable +16,
+// sub_82BFED98: receiving ped type, sender type, category slot) decides which
+// events a ped may react to; counted here per (sender, category) for the zone
+// guards, offered/accepted. Categories: 2 skaterslam, 5 skaternoise, 6
+// skatertrick, 7 skaterdamage, 8 presence, 10 collision (name table 0x82FCB028).
+constexpr uint64_t kZoneGuardKeys[] = {0xCE11A3B3EAEDFDB8ull, 0x9D5CA4A5D4AD2212ull};  // nsv_s2_security_nsz01/02
+constexpr uint64_t kSkaterEntity = 0x34B64D0369E3E3DAull;    // h64("skater"), the player
+constexpr uint64_t kAiSkaterEntity = 0xCB59C2182C87F89Full;  // h64("ai_skater")
+std::atomic<uint32_t> g_zone_gate[3][21][2];  // [sender: player, AI skater, other][category 0-19, other][offered, accepted]
+
+std::string ZoneGuardSummary() {
+  static const char* const kSenders[] = {"player", "AI skater", "other"};
+  std::string text;
+  for (int s = 0; s < 3; ++s) {
+    for (int c = 0; c < 21; ++c) {
+      const uint32_t offered = g_zone_gate[s][c][0].exchange(0, std::memory_order_relaxed);
+      const uint32_t accepted = g_zone_gate[s][c][1].exchange(0, std::memory_order_relaxed);
+      if (!offered) continue;
+      text += fmt::format("{}{} category {}: {}/{}", text.empty() ? "" : ", ", kSenders[s],
+                          c == 20 ? std::string("other") : std::to_string(c), offered, accepted);
+    }
+  }
+  return text.empty() ? "none" : text;
+}
 
 std::string KnowledgeSummary() {
   std::string text;
@@ -271,6 +307,7 @@ void Count(Hook hook) {
   REXLOG_INFO("ped-ai: interaction checks yes/no in the last 15 s: {}", WaypointSummary());
   REXLOG_INFO("ped-ai: interaction points noticed in the last 15 s: {}", NoticeSummary());
   REXLOG_INFO("ped-ai: knowledge pipeline in the last 15 s: {}", KnowledgeSummary());
+  REXLOG_INFO("ped-ai: zone guard mood gate in the last 15 s (offered/accepted): {}", ZoneGuardSummary());
   REXLOG_INFO("ped-ai: in the last 15 s: {}", HandPropSummary());
 }
 
@@ -586,20 +623,72 @@ extern "C" REX_FUNC(sub_82E32768) {
   if (lr == 0x82E395A4u && Enabled()) CountStep(kStep4Reaction);
 }
 
+// Log 360 (user: a ped loitered in front of a Downtown West bench, never sat):
+// New San Van peds claim sit points (LockFirstWaypoint) and start plugins (13
+// starts, 4 exits). Per-ped lines for the plugin start and exit (behaviour
+// enter: r4 = context, ped at +4, as LockFirstWaypoint) give each bench ped's
+// timeline next to its claim line.
+static std::atomic<uint32_t> g_plugin_samples{0};
+static void PluginLine(uint8_t* base, uint32_t context, const char* what) {
+  if (!skate3::world_loading::IsSkate2Gameplay() || g_plugin_samples.fetch_add(1) >= 160) return;
+  uint32_t ped = 0;
+  Read32(base, context + 4, ped);
+  REXLOG_INFO("ped-ai[nsv]: ped {:08X} interaction plugin {}", ped, what);
+}
+
+namespace {
+void ForgetSitApproach(uint8_t* base, uint32_t context);  // bench seating, with LockToCurrentPosition below
+}  // namespace
+
 extern "C" REX_FUNC(sub_826A7378) {  // DisableCollisionsWithBehaviourSource enter (plugin start)
+  ForgetSitApproach(base, ctx.r4.u32);
+  const uint32_t context = ctx.r4.u32;
+  __imp__sub_826A7378(ctx, base);
   if (Enabled()) {
     g_plugin_starts[skate3::world_loading::IsSkate2Gameplay() ? 1 : 0].fetch_add(
         1, std::memory_order_relaxed);
+    // [ped+5916] = the source's collision component (826953D0) whose collision
+    // with this ped was switched off; none = the bench is static world.
+    uint32_t ped = 0, source = 0, component = 0;
+    Read32(base, context + 4, ped);
+    Read32(base, context + 16, source);
+    Read32(base, ped + 5916, component);
+    PluginLine(base, context, !source ? "started (no point source)"
+                              : component ? "started (the bench's collision with this ped is off)"
+                                          : "started (the point's source has no collision to switch off)");
   }
-  __imp__sub_826A7378(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_8269F1B8) {  // ExitPlugin enter
+  ForgetSitApproach(base, ctx.r4.u32);
   if (Enabled()) {
     g_plugin_exits[skate3::world_loading::IsSkate2Gameplay() ? 1 : 0].fetch_add(
         1, std::memory_order_relaxed);
+    PluginLine(base, ctx.r4.u32, "exits");
   }
   __imp__sub_8269F1B8(ctx, base);
+}
+
+// PlayRemappedAnimation enter (vtable 8230C1A0 slot 12; r3 = behaviour with the
+// remap name copied to +32, r4 = context, ped at +4). Round 293: New San Van
+// bench peds timed out walking to a sit waypoint the walk mesh did not reach;
+// a per-ped line for the sit clips shows each ped that actually sits.
+static std::atomic<uint32_t> g_sit_samples{0};
+extern "C" REX_FUNC(sub_826ADDE8) {
+  if (Enabled()) {
+    char name[33] = {};
+    for (uint32_t i = 0; i < 32; ++i) {
+      uint8_t c = 0;
+      if (!Read8(base, ctx.r3.u32 + 32 + i, c) || c == 0) break;
+      name[i] = (c >= 0x20 && c < 0x7f) ? char(c) : '?';
+    }
+    if (std::strstr(name, "Sit") && g_sit_samples.fetch_add(1, std::memory_order_relaxed) < 60) {
+      uint32_t ped = 0;
+      Read32(base, ctx.r4.u32 + 4, ped);
+      REXLOG_INFO("ped-ai[{}]: ped {:08X} plays {}", MapTag(), ped, name);
+    }
+  }
+  __imp__sub_826ADDE8(ctx, base);
 }
 
 // Owner message classification (ped AI owner vtable +0xA4, sub_82E38400;
@@ -844,10 +933,12 @@ extern "C" REX_FUNC(sub_82E23B28) {
   }
   if (now - s.since_us >= 15000000) {
     REXLOG_INFO("ped-ai[{}]: ped rays in the last 15 s: {} frames, peds in list max {}, rays queued max {}, frames "
-                "with a refused cast {} (first refusal at ray {}..{}), taser rays {} ({} refused)",
+                "with a refused cast {} (first refusal at ray {}..{}), taser rays {} ({} refused); population gates "
+                "{:02X} (20 peds, 10 ped census, 08 vehicles); {}",
                 MapTag(), s.frames, s.max_peds, s.max_rays, s.refused_frames,
                 s.first_refusal_min == ~0u ? 0 : s.first_refusal_min, s.first_refusal_max, s.taser_rays,
-                s.taser_refused);
+                s.taser_refused, skate3::world_loading::PopulationGatesForLog(base),
+                skate3::world_loading::PedSpawnWindowForLog());
     s = RayGatherStats{};
     s.since_us = now;
   }
@@ -1103,6 +1194,9 @@ std::atomic<uint32_t> g_dmo_lines[2][6];
 extern "C" REX_FUNC(sub_8254ED30) {  // livingworld_entities record r4 into handle r3
   const uint32_t out = ctx.r3.u32;
   __imp__sub_8254ED30(ctx, base);
+  uint32_t record = 0;
+  Read32(base, out, record);
+  skate3::world_loading::NotePedRequestLookup(0, record != 0);
   if (t_dmo.active && !t_dmo.found) {
     t_dmo.found = true;
     Read32(base, out, t_dmo.collection);
@@ -1278,10 +1372,10 @@ extern "C" REX_FUNC(sub_82E42A58) {
 // summary (per-ped lines toggled hundreds of times: log 340); then the
 // interaction's LockFirstWaypoint enter (sub_826A0580) shows a ped committing.
 enum Transfer : uint32_t {
-  kTAvailable, kTInFront, kTCanSit, kTChasing, kTNearCrosswalk, kTransferCount
+  kTAvailable, kTInFront, kTCanSit, kTChasing, kTNearCrosswalk, kTDisposable, kTransferCount
 };
 constexpr const char* kTransferNames[kTransferCount] = {"available", "in-front", "can-sit",
-                                                        "chasing", "near-crosswalk"};
+                                                        "chasing", "near-crosswalk", "disposable"};
 std::atomic<uint32_t> g_transfer[kTransferCount][2][2];  // [condition][map][result]
 std::atomic<uint32_t> g_locks[2];
 std::atomic<uint32_t> g_lock_samples{0};
@@ -1337,10 +1431,168 @@ extern "C" REX_FUNC(sub_8269CC38) {
   if (Enabled()) CountTransfer(kTNearCrosswalk, ctx.r3.u32 & 0xFFu);
 }
 
+// HasDisposableHandProp (factory 826C5478, vtable 8230888C slot 8 = sub_8269D170):
+// the trash bin plugin's first transfer term. True when the ped holds a hand prop
+// whose record byte +60 ([ped+5764]) marks it disposable.
+extern "C" REX_FUNC(sub_8269D170) {
+  __imp__sub_8269D170(ctx, base);
+  if (Enabled()) CountTransfer(kTDisposable, ctx.r3.u32 & 0xFFu);
+}
+
+// ThrowHandPropAtTrashBin enter (factory 826CB458, vtable 82309BC8 slot 12 =
+// sub_826A7998; r4 = context, ped at +4, behaviour source at +16): looks up the
+// source's component of type 824F3080 (sub_82965630), takes its target and
+// throws (sub_82E3E648). Round 293: New San Van bins are static world props, so
+// the lookup may fail and the throw silently not happen. Per-ped line for each.
+thread_local int t_bin_throw = 0;  // 1 inside the enter; bit 2 component found; bit 4 thrown
+static std::atomic<uint32_t> g_bin_samples{0};
+extern "C" REX_FUNC(sub_826A7998) {
+  if (!Enabled()) { __imp__sub_826A7998(ctx, base); return; }
+  const uint32_t context = ctx.r4.u32;
+  uint32_t ped = 0, source = 0;
+  Read32(base, context + 4, ped);
+  Read32(base, context + 16, source);
+  const int saved = t_bin_throw;
+  t_bin_throw = 1;
+  __imp__sub_826A7998(ctx, base);
+  const int seen = t_bin_throw;
+  t_bin_throw = saved;
+  if (g_bin_samples.fetch_add(1, std::memory_order_relaxed) < 40)
+    REXLOG_INFO("ped-ai[{}]: ped {:08X} throws its hand prop at a trash bin: source {}, bin component {}, thrown {}",
+                MapTag(), ped, source ? "yes" : "no", (seen & 2) ? "yes" : "no", (seen & 4) ? "yes" : "no");
+}
+
+extern "C" REX_FUNC(sub_82E3E648) {  // throw a hand prop at a target (ped r3, target r4)
+  if (t_bin_throw) t_bin_throw |= 4;
+  __imp__sub_82E3E648(ctx, base);
+}
+
+// LockToCurrentPosition enter (factory 826CA438, vtable 82308E30 slot 12 =
+// sub_826A32F8): Skate 3's moveontowaypoint runs it once a ped is within
+// INTERACTION_DIST of its waypoint (OnWaypoint). A line for each ped that claimed
+// an interaction point (LockFirstWaypoint) shows who arrived.
+std::mutex g_claimed_mutex;
+std::unordered_set<uint32_t> g_claimed_peds;
+static std::atomic<uint32_t> g_arrive_samples{0};
+
+// New San Van bench seating (skate3_skate2_ped_bench_seating). Captures of logs
+// 364 and 365: bench peds stop 0.08-0.18 m in front of the seat spot with their
+// root ~0.27 m from the bench face, pushed straight out along the bench normal
+// (8 degrees off; the walk-mesh edge would be 40 degrees off), so the 0.05 m
+// OnWaypoint test never passes and the plugin times out after 60 s. sit.xml
+// starts with DisableCollisionsWithBehaviourSource (sub_826A7378: board byte
+// +3277 bit 0, plus the source's component 826953D0 in [ped+5916]); in Skate 3
+// the bench is a movable object, whose collision with the ped that drops. Skate
+// 2's benches are static world instances (EB000D) and the point's source is a
+// bare "Sitting_Waypoint" entity, so nothing drops. Skate 2's own
+// moveontowaypoint used LockToWaypointPosition (sub_826A3368: lock the mover at
+// the waypoint's position), Skate 3's LockToCurrentPosition (sub_826A32F8: lock
+// where the ped stands). For an NSV ped in the sit plugin, DistanceFromWaypointXZ
+// (value sub_826AB9C0, compare sub_82C12AB8 from 826ABB08) reads 0 once the ped
+// is within kSitReach and has not got 1 cm closer for kSitStallUs, and the lock
+// takes the waypoint's position.
+namespace {
+constexpr double kSitReach = 0.20, kSitKeep = 0.30, kSitCloser = 0.01;
+constexpr int64_t kSitStallUs = 400000;
+struct SitApproach {
+  double best = 1e9;
+  int64_t best_us = 0;
+  bool arrived = false;
+};
+std::mutex g_sit_mutex;
+std::unordered_map<uint32_t, SitApproach> g_sit_approach;
+thread_local uint32_t t_sit_ped = 0;  // inside DistanceFromWaypointXZ for an NSV sitter
+std::atomic<uint32_t> g_seat_samples{0};
+
+int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// An NSV ped inside the sit plugin (DisableCollisionsWithBehaviourSource set
+// board byte +3277 bit 0; only sit.xml runs it; its exit sub_826A7410 clears it).
+bool NsvSitter(uint8_t* base, uint32_t ped) {
+  if (!REXCVAR_GET(skate3_skate2_ped_bench_seating) || !skate3::world_loading::IsSkate2Gameplay()) return false;
+  uint32_t board = 0;
+  uint8_t flags = 0;
+  return ped && Read32(base, ped + 5896, board) && Read8(base, board + 3277, flags) && (flags & 1u);
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_826AB9C0) {  // DistanceFromWaypointXZ (r3 = condition, r4 = context, ped at +4)
+  uint32_t ped = 0;
+  Read32(base, ctx.r4.u32 + 4, ped);
+  const uint32_t saved = t_sit_ped;
+  t_sit_ped = NsvSitter(base, ped) ? ped : 0;
+  __imp__sub_826AB9C0(ctx, base);
+  t_sit_ped = saved;
+}
+
+extern "C" REX_FUNC(sub_82C12AB8) {  // numeric condition compare (r3 = condition, f1 = value)
+  if (t_sit_ped && uint32_t(ctx.lr) == 0x826ABB0Cu) {
+    const double distance = ctx.f1.f64;
+    const int64_t now = NowUs();
+    bool arrived = false;
+    {
+      std::lock_guard<std::mutex> lock(g_sit_mutex);
+      if (distance > kSitKeep) {
+        g_sit_approach.erase(t_sit_ped);
+      } else {
+        if (g_sit_approach.size() > 512) g_sit_approach.clear();
+        SitApproach& a = g_sit_approach[t_sit_ped];
+        if (distance < a.best - kSitCloser) {
+          a.best = distance;
+          a.best_us = now;
+        }
+        if (!a.arrived && distance <= kSitReach && a.best_us && now - a.best_us >= kSitStallUs) {
+          a.arrived = true;
+          if (Enabled() && g_seat_samples.fetch_add(1, std::memory_order_relaxed) < 60)
+            REXLOG_INFO("ped-ai[nsv]: ped {:08X} is held {:.2f} m from its seat: arrived, placed on the seat",
+                        t_sit_ped, distance);
+        }
+        arrived = a.arrived;
+      }
+    }
+    if (arrived) ctx.f1.f64 = 0.0;
+  }
+  __imp__sub_82C12AB8(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_826A32F8) {  // LockToCurrentPosition enter
+  uint32_t ped = 0, waypoint = 0;
+  Read32(base, ctx.r4.u32 + 4, ped);
+  if (Enabled()) {
+    bool claimed = false;
+    {
+      std::lock_guard<std::mutex> lock(g_claimed_mutex);
+      claimed = g_claimed_peds.erase(ped) != 0;
+    }
+    if (claimed && g_arrive_samples.fetch_add(1, std::memory_order_relaxed) < 60)
+      REXLOG_INFO("ped-ai[{}]: ped {:08X} reached its interaction point (LockToCurrentPosition)", MapTag(), ped);
+  }
+  if (NsvSitter(base, ped) && Read32(base, ped + 5912, waypoint) && waypoint) {
+    // The arrival stays (OnWaypoint is re-tested every tick) until the plugin
+    // ends or the ped is more than kSitKeep away.
+    sub_826A3368(ctx, base);  // LockToWaypointPosition enter (Skate 2's moveontowaypoint)
+    return;
+  }
+  __imp__sub_826A32F8(ctx, base);
+}
+
+namespace {
+void ForgetSitApproach(uint8_t* base, uint32_t context) {
+  uint32_t ped = 0;
+  if (!Read32(base, context + 4, ped)) return;
+  std::lock_guard<std::mutex> lock(g_sit_mutex);
+  g_sit_approach.erase(ped);
+}
+}  // namespace
+
 // Sender component lookups inside the message handler sub_82E38FB8.
 extern "C" REX_FUNC(sub_82965630) {
   const uint32_t lr = uint32_t(ctx.lr);
   __imp__sub_82965630(ctx, base);
+  if (t_bin_throw && ctx.r3.u32) t_bin_throw |= 2;  // ThrowHandPropAtTrashBin's bin component lookup
   if ((lr != 0x82E39068u && lr != 0x82E390DCu) || !Enabled()) return;
   const int map = skate3::world_loading::IsSkate2Gameplay() ? 1 : 0;
   const int found = ctx.r3.u32 != 0;
@@ -1427,7 +1679,7 @@ std::vector<uint64_t> g_nsv_entity_keys;  // game thread only: the rebuild's NSV
 // one), and Skate 3's own ped types list those same plain keys. So no NSV ped
 // ever matched a bench or ATM (log 350/351: every transfer check passed,
 // zero locks). Point the lists back at the plain keys (Skate 3's own
-// waypoint_* entities) once per world load. Code only, idempotent.
+// waypoint_* entities) once per world load, in memory; idempotent.
 struct WaypointRename {
   uint64_t from, to;
   const char* name;
@@ -1476,7 +1728,14 @@ void PatchNsvWaypointLists(PPCContext& ctx, uint8_t* base) {
     auto call = ctx;
     call.r3.u64 = kLivingWorldEntitiesClass;
     call.r4.u64 = key;
-    sub_82B69B08(call, base);  // FindCollection (adds a reference)
+    // FindCollection takes NO reference (sub_82B69B08 -> sub_82B6BC30 class -> sub_82B6DE10 table lookup;
+    // only an attribute instance, sub_82B6CC78, adds one, and sub_82B69978 drops it). Logs 427-429: this
+    // patch released one anyway, once per New San Van load, so every NSV ped type (and nsv_s2_regular)
+    // fell to zero references and went on the vault's garbage list; the next collection pass
+    // (sub_82B6BE10: contest start or end, a map switch) deleted them: from then on the spawn request's
+    // livingworld_entities lookup (sub_8254ED30) failed for every NSV ped ('no record'), no ped spawned
+    // until a restart, and the next NSV load found 0 ped types here.
+    sub_82B69B08(call, base);
     const uint32_t collection = call.r3.u32;
     if (!collection) continue;
     bool touched = false;
@@ -1502,9 +1761,6 @@ void PatchNsvWaypointLists(PPCContext& ctx, uint8_t* base) {
       }
     }
     types += touched ? 1 : 0;
-    call = ctx;
-    call.r3.u32 = collection;
-    sub_82B69978(call, base);  // release FindCollection's reference
   }
   REXLOG_INFO("skate2-peds: interaction point lists of {} New San Van ped types now name the city's own points "
               "({} entries renamed{})", types, renamed, odd ? ", some entries were not entity references" : "");
@@ -1525,6 +1781,29 @@ void RegisterNsvPedMoods(PPCContext& ctx, uint8_t* base) {
   REXLOG_INFO("skate2-peds: {} New San Van ped types (under nsv_s2_regular) added to the mood table (manager {:08X})",
               g_nsv_mood_entities, manager);
   if (REXCVAR_GET(skate3_skate2_ped_waypoints)) PatchNsvWaypointLists(ctx, base);
+}
+
+// Attrib collection delete (r3 the collection: references +4, parent collection +16, key +24). From the
+// vault's garbage pass (sub_82B6BE10 -> sub_82B6C898, return address 82B6C8E8) it deletes collections whose
+// references fell to zero. A vault's own records keep the vault's reference, so a vault record deleted
+// there means some code released a reference it never took (logs 427-429: PatchNsvWaypointLists did, and
+// every New San Van ped type was deleted at the next contest). Read-only; the ped behaviour log names the
+// first 24 (the count keeps going).
+extern "C" REX_FUNC(sub_82B6C438) {
+  if (Enabled() && uint32_t(ctx.lr) == 0x82B6C8E8u && ctx.r3.u32 >= 0x10000) {
+    static std::atomic<uint32_t> deleted{0};
+    const uint32_t n = deleted.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 24) {
+      const uint32_t collection = ctx.r3.u32;
+      uint32_t parent = 0;
+      Read32(base, collection + 16, parent);
+      REXLOG_INFO("ped-ai[{}]: the vault's garbage pass deleted collection {:016X} (parent {:016X}) at {:08X}; "
+                  "{} deleted so far",
+                  MapTag(), Read64(base, collection + 24), parent >= 0x10000 ? Read64(base, parent + 24) : 0,
+                  collection, n);
+    }
+  }
+  __imp__sub_82B6C438(ctx, base);
 }
 
 // Collections of class r3 whose parent chain reaches key r4, into vector r5
@@ -1578,6 +1857,56 @@ extern "C" REX_FUNC(sub_82E41060) {  // push wrapper (board r3, event r4)
   __imp__sub_82E41060(ctx, base);
 }
 
+// Trespass check (sub_8289B7E8, virtual; r3 = the checked actor, position at +48): the WorldPainter area at
+// the position (layer 6, livingworld_security_guard_areas) is NoSkateZone_Area / HighAlert_Area
+// (sub_82C0E890). Log 389: New San Van's zone guards never reacted to the player; the layer was untranslated
+// (skate3_skate2_no_skate_areas). Logs each actor's in/out changes in New San Van (ped behaviour log).
+extern "C" REX_FUNC(sub_8289B7E8) {
+  const uint32_t actor = ctx.r3.u32;
+  float pos[3] = {};
+  const bool log = Enabled() && skate3::world_loading::IsSkate2Gameplay();
+  if (log) {
+    for (int i = 0; i < 3; ++i) {
+      uint32_t w = 0;
+      Read32(base, actor + 48 + i * 4, w);
+      std::memcpy(&pos[i], &w, 4);
+    }
+  }
+  __imp__sub_8289B7E8(ctx, base);
+  if (!log) return;
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, uint32_t> last;
+  static uint32_t lines = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  const uint32_t result = ctx.r3.u32 & 0xFF;
+  const auto [it, fresh] = last.try_emplace(actor, result);
+  if (!fresh && it->second == result) return;
+  it->second = result;
+  if (lines++ < 200)
+    REXLOG_INFO("ped-ai[nsv]: trespass check for {:08X} at ({:.1f}, {:.1f}, {:.1f}) returns {}{}", actor, pos[0],
+                pos[1], pos[2], result, fresh ? " (first)" : "");
+}
+
+// Mood manager gate (vtable +16): r5 = &receiving ped type key, r6 = &sender
+// type key, r8 = &category slot; r3 = accepted. Zone guards only (see
+// ZoneGuardSummary).
+extern "C" REX_FUNC(sub_82BFED98) {
+  const bool count = Enabled() && skate3::world_loading::IsSkate2Gameplay();
+  uint64_t receiver = 0, sender = 0;
+  uint32_t category = 0;
+  if (count) {
+    receiver = Read64(base, ctx.r5.u32);
+    sender = Read64(base, ctx.r6.u32);
+    Read32(base, ctx.r8.u32, category);
+  }
+  __imp__sub_82BFED98(ctx, base);
+  if (!count || (receiver != kZoneGuardKeys[0] && receiver != kZoneGuardKeys[1])) return;
+  const int s = sender == kSkaterEntity ? 0 : sender == kAiSkaterEntity ? 1 : 2;
+  const int c = category < 20 ? int(category) : 20;
+  g_zone_gate[s][c][0].fetch_add(1, std::memory_order_relaxed);
+  if (ctx.r3.u32 & 0xFF) g_zone_gate[s][c][1].fetch_add(1, std::memory_order_relaxed);
+}
+
 extern "C" REX_FUNC(sub_82E41400) {  // wrapper's filter: reached = global check and bit passed
   if (Enabled() && ctx.lr == 0x82E410B8) {
     g_wrap_filtered[skate3::world_loading::IsSkate2Gameplay() ? 1 : 0].fetch_add(
@@ -1613,10 +1942,24 @@ extern "C" REX_FUNC(sub_82E41B98) {
 std::atomic<uint32_t> g_notice[2][3];  // [map][noticed, type in list, wants to use]
 std::mutex g_notice_mutex;
 std::unordered_set<uint64_t> g_notice_types;
+// Matched point types per map: key -> {type in list, wants to use}. The
+// caller keeps the point's type key in r28 across the roll (its compare
+// 'cmpld r10,r28' picked the entry).
+std::map<uint64_t, std::pair<uint32_t, uint32_t>> g_notice_by_type[2];
 thread_local bool t_notice_match = false;
+thread_local uint64_t t_notice_point_type = 0;
 extern "C" REX_FUNC(sub_8269A588) {  // chance roll of a matched list entry
+  const uint64_t point_type = ctx.r28.u64;
   __imp__sub_8269A588(ctx, base);
   t_notice_match = true;
+  t_notice_point_type = point_type;
+}
+
+const char* WaypointName(uint64_t key) {
+  for (const auto& r : kWaypointRenames) {
+    if (key == r.to || key == r.from) return r.name;
+  }
+  return nullptr;
 }
 extern "C" REX_FUNC(sub_82E3B060) {
   const uint32_t ped = ctx.r3.u32;
@@ -1624,16 +1967,23 @@ extern "C" REX_FUNC(sub_82E3B060) {
   t_notice_match = false;
   __imp__sub_82E3B060(ctx, base);
   const bool matched = t_notice_match;
+  const uint64_t point_type = t_notice_point_type;
   t_notice_match = saved;
   if (!Enabled()) return;
   const int map = skate3::world_loading::IsSkate2Gameplay() ? 1 : 0;
+  const bool use = matched && (ctx.r3.u32 & 0xFF);
   g_notice[map][0].fetch_add(1, std::memory_order_relaxed);
   if (matched) g_notice[map][1].fetch_add(1, std::memory_order_relaxed);
-  if (matched && (ctx.r3.u32 & 0xFF)) g_notice[map][2].fetch_add(1, std::memory_order_relaxed);
+  if (use) g_notice[map][2].fetch_add(1, std::memory_order_relaxed);
   uint32_t entity = 0;
   Read32(base, ped + 5660, entity);
   const uint64_t ped_type = entity ? Read64(base, entity + 24) : 0;
   std::lock_guard<std::mutex> lock(g_notice_mutex);
+  if (matched && g_notice_by_type[map].size() < 32) {
+    auto& counts = g_notice_by_type[map][point_type];
+    ++counts.first;
+    counts.second += use ? 1 : 0;
+  }
   if (g_notice_types.size() < 40 && g_notice_types.insert(ped_type ^ (uint64_t(map) << 63) ^ (matched ? 1 : 0)).second)
     REXLOG_INFO("ped-ai[{}]: ped {:08X} (type {:016X}) noticed an interaction point: {}", MapTag(), ped, ped_type,
                 matched ? "its type is in the ped type's list" : "type NOT in the ped type's list");
@@ -1644,6 +1994,21 @@ std::string NoticeSummary() {
     text += std::string(map ? "; nsv " : "s3 ") + std::to_string(g_notice[map][0].exchange(0)) + " noticed, " +
             std::to_string(g_notice[map][1].exchange(0)) + " type in list, " +
             std::to_string(g_notice[map][2].exchange(0)) + " roll true";
+    std::lock_guard<std::mutex> lock(g_notice_mutex);
+    if (g_notice_by_type[map].empty()) continue;
+    // Per point type: in the ped's list / the roll chose to use it.
+    text += " (";
+    bool first = true;
+    for (const auto& [key, counts] : g_notice_by_type[map]) {
+      char hex[20];
+      std::snprintf(hex, sizeof(hex), "%016llX", static_cast<unsigned long long>(key));
+      const char* name = WaypointName(key);
+      text += std::string(first ? "" : ", ") + (name ? name : hex) + " " + std::to_string(counts.first) + "/" +
+              std::to_string(counts.second);
+      first = false;
+    }
+    text += ")";
+    g_notice_by_type[map].clear();
   }
   return text;
 }
@@ -1656,9 +2021,13 @@ extern "C" REX_FUNC(sub_826A0580) {
   if (!Enabled()) return;
   const int map = skate3::world_loading::IsSkate2Gameplay() ? 1 : 0;
   g_locks[map].fetch_add(1, std::memory_order_relaxed);
-  if (g_lock_samples.fetch_add(1, std::memory_order_relaxed) < 40) {
-    uint32_t ped = 0;
-    Read32(base, context + 4, ped);
+  uint32_t ped = 0;
+  Read32(base, context + 4, ped);
+  {
+    std::lock_guard<std::mutex> lock(g_claimed_mutex);
+    if (g_claimed_peds.size() < 256) g_claimed_peds.insert(ped);
+  }
+  if (g_lock_samples.fetch_add(1, std::memory_order_relaxed) < 120) {
     REXLOG_INFO("ped-ai[{}]: ped {:08X} claims an interaction point (LockFirstWaypoint)", MapTag(),
                 ped);
   }

@@ -115,6 +115,14 @@ def _patch_mesh(arena: bytearray, at: int, size: int, old_box, lo_new, hi_new):
     u32 = lambda o: struct.unpack_from('>I', data, o)[0]
     table, count = u32(0x34), u32(0x40)
     gran = struct.unpack_from('>f', data, 0x38)[0]
+    # The mesh's vertices are all corners of the box being rewritten, so a box wider than the 16-bit offsets
+    # reach at this granularity takes a coarser one (round 392: S.K.A.T.E. play-area boundaries, ~200 m;
+    # a box that fits keeps the original granularity and bytes).
+    new_gran = gran
+    span = max(h - l for l, h in zip(lo_new, hi_new))
+    if span / gran > 0xFFF0:
+        new_gran = float(np.float32(span / 0xFFF0))
+        struct.pack_into('>f', arena, at + 0x38, new_gran)
     struct.pack_into('>3f', arena, at, *lo_new)
     struct.pack_into('>3f', arena, at + 16, *hi_new)
     for index in range(count):
@@ -124,13 +132,13 @@ def _patch_mesh(arena: bytearray, at: int, size: int, old_box, lo_new, hi_new):
         if mode == 2:
             raw = np.frombuffer(bytes(data), dtype='>i4', count=nv * 3, offset=vs).reshape(-1, 3)
             new = _corner_map(raw * gran, old_box, lo_new, hi_new)
-            ints = [int(round(x / gran)) for p in new for x in p]
+            ints = [int(round(x / new_gran)) for p in new for x in p]
             struct.pack_into(f'>{nv * 3}i', arena, at + vs, *ints)
         elif mode == 1:
             origin = np.array(struct.unpack_from('>3i', data, vs), dtype=np.int64)
             raw = np.frombuffer(bytes(data), dtype='>u2', count=nv * 3, offset=vs + 12).reshape(-1, 3)
             new = _corner_map((raw.astype(np.int64) + origin) * gran, old_box, lo_new, hi_new)
-            q = np.array([[int(round(x / gran)) for x in p] for p in new], dtype=np.int64)
+            q = np.array([[int(round(x / new_gran)) for x in p] for p in new], dtype=np.int64)
             org = q.min(axis=0)
             off = q - org
             if off.max() > 0xFFFF:
@@ -189,7 +197,7 @@ def facing_matrix(position, facing):
     return [fz, 0.0, -fx, 0.0, 0.0, 1.0, 0.0, 0.0, fx, 0.0, fz, 0.0, *position, 1.0]
 
 
-def move_locator_groups(rx2: bytes, moves: dict) -> bytes:
+def move_locator_groups(rx2: bytes, moves: dict, childless_ok=frozenset()) -> bytes:
     """Arena bytes with the named LOCATIONDESCDATA groups' transforms replaced.
 
     Each moved group must have '<name>::' child records, and they all move onto the group's
@@ -218,9 +226,10 @@ def move_locator_groups(rx2: bytes, moves: dict) -> bytes:
             g = g0 + i * 0x80
             name = name_at(g + 0x68)
             if name in moves:
-                if not children.get(name):
+                # childless_ok: duplicates only aligned with a goal's real start (goals build_package).
+                if not children.get(name) and name not in childless_ok:
                     raise ValueError(f'locator group {name} has no child records')
-                for at in [g] + children[name]:
+                for at in [g] + children.get(name, []):
                     struct.pack_into('>16f', out, at, *moves[name])
                 found.add(name)
     missing = set(moves) - found

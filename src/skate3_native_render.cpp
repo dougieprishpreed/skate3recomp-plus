@@ -1027,6 +1027,7 @@ extern "C" REX_FUNC(sub_827C1188) {
   if (skate3::native_render::Enabled()) {
     skate3::native_lw::OnLwEntityTick(base, entity);
   }
+  skate3::world_loading::GiverPresTick(ctx, base, entity);
 }
 
 // Sk8::SkaterPresEntity::StartJobs, bracketed as a pack owner:
@@ -1211,11 +1212,15 @@ extern "C" REX_FUNC(sub_826147C8) {
 extern "C" REX_FUNC(sub_824FD550) {
   if (skate3::native_render::Enabled()) {
     skate3::native_scene::OnTakePhoto();
+    skate3::native_scene::RestoreNativeGrab(base);
+    skate3::native_scene::DumpGrabTarget(base, "pre");
   }
   __imp__sub_824FD550(ctx, base);
   // Post-call: the grab has CPU-read the shot; the card compose that
   // follows reads already-copied memory. Event-closes the shutter burst.
   if (skate3::native_render::Enabled()) {
+    skate3::native_scene::DumpGrabTarget(base, "post");
+    skate3::native_scene::NsvGrabDone(base);
     skate3::native_scene::OnPhotoGrabDone();
   }
 }
@@ -1286,6 +1291,14 @@ extern "C" REX_FUNC(sub_827F0D00) {
   std::memcpy(&max_expo, &max_bits, sizeof(max_expo));
   if (!(max_expo > 0.0f) || max_expo > 16.0f) {
     return;
+  }
+  // Skate 2's per-area exposure (skate3_skate2_area_looks): the maximum of the auto-exposure tuning block
+  // Skate 2 paints under the camera (WorldPainter layer 0x1B, its rendering/exp_* records; 1.5-2.2 where
+  // Skate 3's zones hold 2.5), crossfaded between areas by world_loading::UpdateAreaLooks.
+  const float area_expo = skate3::world_loading::AreaLookExposure();
+  if (area_expo > 0.0f && area_expo <= 16.0f) {
+    max_expo = area_expo;
+    std::memcpy(&max_bits, &max_expo, sizeof(max_bits));
   }
   skate3::native_scene::GuestReadRecoveryScope guest_read_recovery(base);
   uint32_t prev_bits = REX_LOAD_U32(self + 3240);

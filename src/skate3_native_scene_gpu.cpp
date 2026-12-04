@@ -42,9 +42,13 @@
 #endif
 
 #include <rex/cvar.h>
+#include <rex/graphics/app_readback.h>
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/kernel/guest_presence.h>
 #include <rex/logging.h>
+#include <rex/system/kernel_state.h>
+#include <rex/system/xmemory.h>
+#include <rex/thread/mutex.h>
 
 #include "native/skate3_native_diag.h"
 #include "native/skate3_native_performance.h"
@@ -148,6 +152,26 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_night_sunlight, false, "Skate 3",
                     "dimmed (off: the sun is gone at night; sunlit surfaces outdoors, and "
                     "inside covered places where the sun reaches, fall to their shade level)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Skate 2 per-area looks (user, 22 Nov: Skate 2's look changes from area to area, e.g. entering Lake
+// Sherwin). Skate 2 paints five render layers with WorldPainter (colour cube 0x13, fog 0x19, sky 0x1A,
+// exposure 0x1B, bloom 0x1C) over its render_locations defaults; all five are ported from Skate 2's own paint
+// and records (tools/build_skate2_area_looks.py, mods/skate2/area-looks-v1): the colour cube here (the
+// postfx uber's 3D LUT step in ps_tonemap), fog in the frame build (Skate 3's own record -> g_FogK1 /
+// g_FogColour formula), the sky material in the Skate 2 sky branch, the exposure in the auto-exposure pin,
+// the bloom on the native bloom's threshold and strength.
+REXCVAR_DEFINE_BOOL(skate3_skate2_area_looks, true, "Skate 3",
+                    "New San Vanelona: Skate 2's per-area looks (colour grading, fog, sky, exposure and "
+                    "bloom painted per area by Skate 2, fading between areas under the camera). The ESC "
+                    "menu's World > Area Looks")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(skate3_skate2_area_looks_fade_seconds, 2.0, "Skate 3",
+                      "Area looks: seconds to fade from one area's colour cube, fog, sky, exposure and "
+                      "bloom to the next (0-30; Skate 2's own fade time is not in its data)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_skate2_area_looks_log, false, "Skate 3",
+                    "Log each change of the area colour cube, fog, sky, exposure and bloom under the "
+                    "camera (skate2-looks)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(skate3_skate2_ocean_glare, 0.25, "Skate 3",
                       "New San Vanelona's sea and lakes: how much of the extra sky reflection "
                       "the water shows at a low angle, as across the bay (0-1; 1 = Skate 2's "
@@ -196,8 +220,11 @@ REXCVAR_DECLARE(int32_t, skate3_native_render_scene_perf_interval);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_perf_items);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_occlusion_cull);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_display_yield);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_nsv_native_shot);
+REXCVAR_DECLARE(int32_t, native_render_readback_dump_address);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_grab_native);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_native);
+REXCVAR_DECLARE(bool, skate3_skate2_goals_log);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_postfx_motion_blur);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_readback);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_photo_yield);
@@ -227,6 +254,8 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_haze);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_showcase);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_sort_opaque);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_splines);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_crowds);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_particles);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_ssao);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_ssao_debug);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_ssao_full_res);
@@ -257,6 +286,7 @@ REXCVAR_DECLARE(double, skate3_native_render_scene_ssr_intensity);
 REXCVAR_DECLARE(double, skate3_native_render_scene_ssr_thickness);
 REXCVAR_DECLARE(double, skate3_native_render_scene_world_v2_tan_sign);
 REXCVAR_DECLARE(int32_t, native_render_force_resolve_readback_max_length);
+REXCVAR_DECLARE(int32_t, native_render_force_resolve_readback_skip_address);
 REXCVAR_DECLARE(int32_t, native_render_suppress_mode);
 REXCVAR_DECLARE(int32_t, skate3_native_render_scene_2d_async_px);
 REXCVAR_DECLARE(int32_t, skate3_native_render_scene_debug);
@@ -2687,8 +2717,15 @@ bool EnsureGuestTextureFromWords(const NativeGuestOutputRenderContext& context,
 // half-written fullscreen payload shows a frame of mixed old/new content:
 // a subtle whole-screen brightness flicker on fades and video. The guest
 // copy retries until the probe fingerprint reads stable across it.
+// App readback content (the crowd atlas and coverage; app_copy = true): the image landed in guest memory
+// from a GPU readback on the command processor thread, which also runs this, so there is no concurrent
+// writer: the payload is untiled straight from guest memory (no 2.9 MB scratch copy, no tear-guard
+// probes), and only the top-left region_w x region_h texels the crowd's quads sample are decoded and
+// uploaded (0 = whole texture; texels outside keep older content nothing samples). Log 441: whole-atlas
+// re-decodes of atlas + coverage cost 1.7-3.9 ms each, 30 times a second, and Mountain Mayhem stuttered.
 bool UpdateGuestTexture2DInPlace(const NativeGuestOutputRenderContext& context,
-                                 uint8_t* base, GuestTexture& t) {
+                                 uint8_t* base, GuestTexture& t, bool app_copy = false,
+                                 uint32_t region_w = 0, uint32_t region_h = 0) {
   if (!t.valid || t.texture == nullptr || t.srv_mips != 1 || t.incomplete) {
     return false;
   }
@@ -2745,32 +2782,45 @@ bool UpdateGuestTexture2DInPlace(const NativeGuestOutputRenderContext& context,
     return false;
   }
   const uint32_t pitch_blocks = info.extent.block_pitch_h;
-  const uint32_t cols = (width + block_w - 1) / block_w;
-  const uint32_t rows = (height + block_h - 1) / block_h;
+  const uint32_t full_cols = (width + block_w - 1) / block_w;
+  const uint32_t full_rows = (height + block_h - 1) / block_h;
+  const uint32_t cols =
+      region_w != 0 ? std::clamp((region_w + block_w - 1) / block_w, 1u, full_cols) : full_cols;
+  const uint32_t rows =
+      region_h != 0 ? std::clamp((region_h + block_h - 1) / block_h, 1u, full_rows) : full_rows;
   const uint32_t min_size = info.memory.base_size;
   uint32_t size = min_size;
   if (info.is_tiled) {
     size = std::max(size, rex::graphics::texture_util::GetTiledAddressUpperBound2D(
-                              cols + ox, rows + oy, pitch_blocks, bytes_per_block_log2));
+                              full_cols + ox, full_rows + oy, pitch_blocks, bytes_per_block_log2));
   }
-  static thread_local std::vector<uint8_t> inplace_scratch;
-  inplace_scratch.resize(size);
-
-  // Tear-guarded guest copy: retry while the writer races us.
   uint64_t fp = 0;
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    const uint64_t fp_before = SampleProbeFingerprint(base, t);
-    if (!GuestTryCopy(inplace_scratch.data(), base + (0xA0000000u | addr), size)) {
-      if (min_size >= size ||
-          !GuestTryCopy(inplace_scratch.data(), base + (0xA0000000u | addr), min_size)) {
-        return false;  // payload unreadable: let the full path sort it out
+  const uint8_t* guest = nullptr;
+  if (app_copy) {
+    // Direct reads: the readback memcpy has just written these committed pages (min_size = the
+    // texture's own extent; the tiled upper bound may reach past it).
+    size = min_size;
+    guest = base + (0xA0000000u | addr);
+  } else {
+    static thread_local std::vector<uint8_t> inplace_scratch;
+    inplace_scratch.resize(size);
+
+    // Tear-guarded guest copy: retry while the writer races us.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      const uint64_t fp_before = SampleProbeFingerprint(base, t);
+      if (!GuestTryCopy(inplace_scratch.data(), base + (0xA0000000u | addr), size)) {
+        if (min_size >= size ||
+            !GuestTryCopy(inplace_scratch.data(), base + (0xA0000000u | addr), min_size)) {
+          return false;  // payload unreadable: let the full path sort it out
+        }
+        size = min_size;
       }
-      size = min_size;
+      fp = SampleProbeFingerprint(base, t);
+      if (fp != 0 && fp == fp_before) {
+        break;
+      }
     }
-    fp = SampleProbeFingerprint(base, t);
-    if (fp != 0 && fp == fp_before) {
-      break;
-    }
+    guest = inplace_scratch.data();
   }
 
   // Upload footprint (single mip at offset 0).
@@ -2797,7 +2847,6 @@ bool UpdateGuestTexture2DInPlace(const NativeGuestOutputRenderContext& context,
   }
   const bool swap_rb_565 =
       rex::graphics::GetBaseFormat(info.format) == xenos::TextureFormat::k_5_6_5;
-  const uint8_t* guest = inplace_scratch.data();
   const uint32_t row_bytes = cols * bytes_per_block;
   const uint32_t run_blocks = std::clamp(16u >> bytes_per_block_log2, 1u, 8u);
   // Rows stage through a CACHED buffer; the endian/565 swaps read the row
@@ -2873,8 +2922,10 @@ bool UpdateGuestTexture2DInPlace(const NativeGuestOutputRenderContext& context,
   context.cmd->FlushBarriers();
 
   t.upload_flip = !t.upload_flip;
-  t.payload_fp = fp;
-  t.near_black = SampleProbeNearBlack(base, t);
+  if (!app_copy) {
+    t.payload_fp = fp;  // app content is keyed by its copy count, not the probes
+    t.near_black = SampleProbeNearBlack(base, t);
+  }
   t.recheck_frame = 0;
   return true;
 }
@@ -4046,6 +4097,136 @@ bool EnsureSplinePsos(const NativeGuestOutputRenderContext& context) {
   return true;
 }
 
+// Contest crowd impostor pipeline (crowd.hlsl; see CaptureCrowdDraw): world-space quads drawn inside the
+// scene pass with the scene's depth (test and write: alpha-tested cutouts). Rebuilt with the scene family
+// (HDR / MSAA changes). A failure only turns the crowd off (logged once); the rest of the scene stays.
+bool EnsureCrowdPso(const NativeGuestOutputRenderContext& context) {
+  nrhi::Device* device = context.device;
+  if (g_r.pso_crowd != nullptr) {
+    device->DestroyDeferred(g_r.pso_crowd);
+    g_r.pso_crowd = nullptr;
+  }
+  if (g_r.crowd_failed) return false;
+  nrhi::ShaderMacro defs[2] = {{"HDR", "1"}, {nullptr, nullptr}};
+  nrhi::Shader* vs = device->CreateShader(
+      MakeShaderDesc(nrhi::ShaderStage::kVertex, "crowd.hlsl", kShaderCrowdSource, "vs_main", nullptr, ""));
+  nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(nrhi::ShaderStage::kPixel, "crowd.hlsl",
+                                                         kShaderCrowdSource, "ps_main",
+                                                         g_r.hdr_active ? defs : nullptr,
+                                                         g_r.hdr_active ? "HDR=1" : ""));
+  if (vs == nullptr || ps == nullptr) {
+    REXLOG_ERROR("native-scene: crowd impostor shader compile failed; contest crowds stay hidden");
+    if (vs) device->DestroyDeferred(vs);
+    if (ps) device->DestroyDeferred(ps);
+    g_r.crowd_failed = true;
+    return false;
+  }
+  static constexpr nrhi::InputElementDesc input_crowd[3] = {
+      {"POSITION", 0, 0, nrhi::Format::kR32G32B32A32_FLOAT, 0},
+      {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 16},
+      {"TEXCOORD", 1, 2, nrhi::Format::kR32G32B32A32_FLOAT, 24}};
+  nrhi::GraphicsPipelineDesc cp;
+  cp.layout = g_r.layout;
+  cp.vs = vs;
+  cp.ps = ps;
+  cp.cull = nrhi::CullMode::kNone;
+  cp.depth_clip = true;
+  cp.depth.test_enable = true;
+  cp.depth.write_enable = true;
+  cp.depth.func = kReversedZ ? nrhi::CompareFunc::kGreaterEqual : nrhi::CompareFunc::kLessEqual;
+  cp.input_elements = input_crowd;
+  cp.input_element_count = 3;
+  cp.vertex_stride = 40;
+  cp.rtv_format = g_r.hdr_active ? g_r.hdr_scene_format : context.guest_output->format();
+  cp.dsv_format = nrhi::Format::kD32_FLOAT;
+  cp.sample_count = g_r.msaa;
+  // crowdimposter.xml: ALPHABLEND SRCALPHA / INVSRCALPHA, COLORWRITE RGB (alpha test in crowd.hlsl).
+  cp.blend.enable = true;
+  cp.blend.src = nrhi::BlendFactor::kSrcAlpha;
+  cp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
+  cp.blend.src_alpha = nrhi::BlendFactor::kZero;
+  cp.blend.dst_alpha = nrhi::BlendFactor::kOne;
+  cp.blend.write_mask = 0x7;
+  g_r.pso_crowd = device->CreateGraphicsPipeline(cp);
+  device->DestroyDeferred(vs);
+  device->DestroyDeferred(ps);
+  if (g_r.pso_crowd == nullptr) {
+    REXLOG_ERROR("native-scene: crowd impostor pipeline creation failed; contest crowds stay hidden");
+    g_r.crowd_failed = true;
+    return false;
+  }
+  return true;
+}
+
+// Particle effects pipeline (particle.hlsl; see CaptureParticleDraw): the game's lionREC pass 0 state
+// (lionREC.xml): SRCALPHA / INVSRCALPHA, alpha test >= 1 (in the shader), depth test, no depth write; the
+// quads face the camera or tumble, so no culling. Rebuilt with the scene family (HDR / MSAA / showcase).
+// A failure only hides the particles (logged once).
+bool EnsureParticlePso(const NativeGuestOutputRenderContext& context) {
+  nrhi::Device* device = context.device;
+  if (g_r.pso_particle != nullptr) {
+    device->DestroyDeferred(g_r.pso_particle);
+    g_r.pso_particle = nullptr;
+  }
+  if (g_r.particle_failed) return false;
+  nrhi::ShaderMacro defs[3];
+  uint32_t def_count = 0;
+  if (g_r.hdr_active) defs[def_count++] = {"HDR", "1"};
+  if (g_r.showcase_shaders) defs[def_count++] = {"SHOWCASE", "1"};
+  defs[def_count] = {nullptr, nullptr};
+  char variant[24];
+  std::snprintf(variant, sizeof(variant), "%s%s%s", g_r.hdr_active ? "HDR=1" : "",
+                g_r.hdr_active && g_r.showcase_shaders ? ";" : "", g_r.showcase_shaders ? "SHOWCASE=1" : "");
+  nrhi::Shader* vs = device->CreateShader(
+      MakeShaderDesc(nrhi::ShaderStage::kVertex, "particle.hlsl", kShaderParticleSource, "vs_main", nullptr, ""));
+  nrhi::Shader* ps = device->CreateShader(MakeShaderDesc(nrhi::ShaderStage::kPixel, "particle.hlsl",
+                                                         kShaderParticleSource, "ps_main",
+                                                         def_count != 0 ? defs : nullptr, variant));
+  if (vs == nullptr || ps == nullptr) {
+    REXLOG_ERROR("native-scene: particle shader compile failed; particle effects stay hidden");
+    if (vs) device->DestroyDeferred(vs);
+    if (ps) device->DestroyDeferred(ps);
+    g_r.particle_failed = true;
+    return false;
+  }
+  static constexpr nrhi::InputElementDesc input_particle[3] = {
+      {"POSITION", 0, 0, nrhi::Format::kR32G32B32A32_FLOAT, 0},
+      {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 16},
+      {"TEXCOORD", 1, 2, nrhi::Format::kR32G32B32A32_FLOAT, 24}};
+  nrhi::GraphicsPipelineDesc pp;
+  pp.layout = g_r.layout;
+  pp.vs = vs;
+  pp.ps = ps;
+  pp.cull = nrhi::CullMode::kNone;
+  pp.depth_clip = true;
+  pp.depth.test_enable = true;
+  pp.depth.write_enable = false;
+  pp.depth.func = kReversedZ ? nrhi::CompareFunc::kGreaterEqual : nrhi::CompareFunc::kLessEqual;
+  pp.input_elements = input_particle;
+  pp.input_element_count = 3;
+  pp.vertex_stride = 40;
+  pp.rtv_format = g_r.hdr_active ? g_r.hdr_scene_format : context.guest_output->format();
+  pp.dsv_format = nrhi::Format::kD32_FLOAT;
+  pp.sample_count = g_r.msaa;
+  pp.blend.enable = true;
+  pp.blend.src = nrhi::BlendFactor::kSrcAlpha;
+  pp.blend.dst = nrhi::BlendFactor::kInvSrcAlpha;
+  pp.blend.op = nrhi::BlendOp::kAdd;
+  pp.blend.src_alpha = nrhi::BlendFactor::kZero;
+  pp.blend.dst_alpha = nrhi::BlendFactor::kOne;
+  pp.blend.op_alpha = nrhi::BlendOp::kAdd;
+  pp.blend.write_mask = 0x7;
+  g_r.pso_particle = device->CreateGraphicsPipeline(pp);
+  device->DestroyDeferred(vs);
+  device->DestroyDeferred(ps);
+  if (g_r.pso_particle == nullptr) {
+    REXLOG_ERROR("native-scene: particle pipeline creation failed; particle effects stay hidden");
+    g_r.particle_failed = true;
+    return false;
+  }
+  return true;
+}
+
 // Dynamic-shadow caster + per-tile blur/convert PSOs.
 bool EnsureShadowPsos(const NativeGuestOutputRenderContext& context) {
   nrhi::Device* device = context.device;
@@ -4163,7 +4344,7 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
 
   if (!g_r.ui_ring) {
     g_r.ui_ring = CreateUploadBuffer(
-        device, size_t(RendererState::kUiRegionSize) * RendererState::kUiRegions);
+        device, size_t(g_r.ui_region_size) * RendererState::kUiRegions);
     g_r.ui_ring_cpu = g_r.ui_ring
                           ? static_cast<uint8_t*>(device->Map(g_r.ui_ring))
                           : nullptr;
@@ -4172,6 +4353,34 @@ bool EnsureHeapsAndRings(const NativeGuestOutputRenderContext& context) {
       return false;
     }
   }
+  return true;
+}
+
+// Grows the per-frame vertex region (see RendererState::ui_region_size) so one frame's `need` bytes fit
+// with a quarter to spare: doubling, at most kUiRegionMax. A new ring replaces the old one, which retires
+// with this submission (frames still in flight keep reading it). Never shrinks during a session.
+bool GrowUiRing(nrhi::Device* device, uint64_t need, const char* why) {
+  uint64_t size = g_r.ui_region_size;
+  while (size < need + need / 4 && size < RendererState::kUiRegionMax) size *= 2;
+  if (size <= g_r.ui_region_size || g_r.ui_ring == nullptr) return false;
+  nrhi::Buffer* ring = CreateUploadBuffer(device, size_t(size) * RendererState::kUiRegions);
+  uint8_t* cpu = ring != nullptr ? static_cast<uint8_t*>(device->Map(ring)) : nullptr;
+  if (cpu == nullptr) {
+    if (ring != nullptr) device->DestroyDeferred(ring);
+    static bool s_warned = false;
+    if (!s_warned) {
+      s_warned = true;
+      REXLOG_WARN("native-scene: could not grow the per-frame vertex space to {} MB; draws past {} MB drop",
+                  size >> 20, g_r.ui_region_size >> 20);
+    }
+    return false;
+  }
+  device->DestroyDeferred(g_r.ui_ring);
+  g_r.ui_ring = ring;
+  g_r.ui_ring_cpu = cpu;
+  REXLOG_INFO("native-scene: per-frame vertex space for splines, crowd, particles and 2D grown {} -> {} MB ({})",
+              g_r.ui_region_size >> 20, size >> 20, why);
+  g_r.ui_region_size = uint32_t(size);
   return true;
 }
 
@@ -5163,6 +5372,8 @@ bool EnsurePipeline(const NativeGuestOutputRenderContext& context) {
       }
       return false;
     }
+    EnsureCrowdPso(context);  // optional: a failure only hides the contest crowds
+    EnsureParticlePso(context);  // optional: a failure only hides the particle effects
     REXLOG_INFO("native-scene: pipelines created (MSAA x{}, {}{})", g_r.msaa,
                 g_r.hdr_active ? "HDR" : "classic",
                 g_r.showcase_shaders ? ", showcase variants" : "");
@@ -6620,6 +6831,9 @@ constexpr uint32_t kGrabGuestView = 0xA0000000u | kGrabGuestAddr;
 // UpdatePhotoGrabWindow clears it and flips to the emulated fallback if
 // native frames stop landing).
 std::atomic<bool> g_photo_grab_native_armed{false};
+// PerfClock ns when the current photo flow armed (-1 = no flow): native grab writes stop at the flow's first
+// shutter request (see the grab write block in RenderScene).
+std::atomic<int64_t> g_photo_flow_armed_ns{-1};
 // Last successful guest write (PerfClock ns): the watchdog liveness signal.
 std::atomic<int64_t> g_grab_last_write_ns{-1};
 // The photo display-card quad was in the 2D stream this instant (PerfClock
@@ -6647,6 +6861,10 @@ std::atomic<int64_t> g_photo_display_yield_end_ns{-1};
 // *(0x83083C5C), width/height at mgr+380/384). The GPU address has been
 // 0x04911000 in every observed session, but refuse to write if the dims
 // chain does not confirm the expected 1152x640 raster.
+std::mutex g_last_native_grab_mutex;
+std::vector<uint8_t> g_last_native_grab;   // the last tiled BE ARGB image WriteGrabToGuest landed
+int64_t g_last_native_grab_ns = -1;
+
 bool GrabTargetValid(uint8_t* base) {
   uint32_t mgr = 0, w = 0, h = 0;
   if (!GuestTryLoadU32(base, 0x83083C5C, &mgr) || mgr == 0 ||
@@ -6685,7 +6903,60 @@ bool WriteGrabToGuest(uint8_t* base, const uint8_t* src) {
       }
     }
   }
+  {
+    // Kept for RestoreNativeGrab: the shutter burst's emulated resolve may overwrite this image before
+    // GrabScreenshot reads it.
+    std::lock_guard lock(g_last_native_grab_mutex);
+    g_last_native_grab.assign(staging.begin(), staging.end());
+    g_last_native_grab_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                PerfClock::now().time_since_epoch()).count();
+  }
   return GuestTryCopy(base + kGrabGuestView, staging.data(), staging.size());
+}
+
+// GrabScreenshot is about to CPU-read the screenshot target (guest thread, sub_824FD550 pre-call). In New
+// San Van the shutter burst's EMULATED resolve of the shot lands there in false colours (user, logs
+// 373/386: the cover photo's world green/red/purple; the native frames and Skate 3 maps are fine): the
+// prepared Skate 2 world is built for the native renderer. Put the last native grab image back so the
+// photo is the native frame the editor showed. Only while the native grab is armed and fresh (<0.5 s).
+bool RestoreNativeGrabImpl(uint8_t* base) {
+  if (base == nullptr || !REXCVAR_GET(skate3_native_render_scene_photo_nsv_native_shot) ||
+      !g_photo_grab_native_armed.load(std::memory_order_relaxed) ||
+      (skate3::world_loading::RenderWorldIdentity() & 1u) == 0 || !GrabTargetValid(base)) {
+    return false;
+  }
+  // The last native frame of this photo flow (writes stop at the first shutter: the frame the editor showed).
+  const int64_t armed = g_photo_flow_armed_ns.load(std::memory_order_relaxed);
+  std::lock_guard lock(g_last_native_grab_mutex);
+  if (g_last_native_grab.size() != size_t(RendererState::kBlurWidth) * RendererState::kBlurHeight * 4 ||
+      armed < 0 || g_last_native_grab_ns < armed) {
+    return false;
+  }
+  return GuestTryCopy(base + kGrabGuestView, g_last_native_grab.data(), g_last_native_grab.size());
+}
+
+// New San Van (skate3_native_render_scene_photo_nsv_native_shot), GrabScreenshot post-call: the grab has read
+// the native shot (the skip kept the emulated shot resolve out). The cover is composed right after on the GPU
+// and samples this target from the GPU's copy (log 393 readback dumps: the grab reads after resolve 01, the
+// composed card is resolve 02, issued after the grab returned), which holds the emulated shot in false
+// colours. End the skip now so the compose's resolves land, put the native image back in guest memory and
+// report the range as CPU-written, so the GPU side reloads it before the compose samples it.
+bool NsvGrabDoneImpl(uint8_t* base) {
+  if (REXCVAR_GET(native_render_force_resolve_readback_skip_address) == 0) {
+    return false;  // not armed for this shutter (cvar off, Skate 3 map or no burst)
+  }
+  REXCVAR_SET(native_render_force_resolve_readback_skip_address, 0);
+  if (!RestoreNativeGrabImpl(base)) {
+    return false;
+  }
+  rex::memory::Memory* memory = rex::system::kernel_memory();
+  if (memory == nullptr) {
+    return false;
+  }
+  return memory->TriggerPhysicalMemoryCallbacks(rex::thread::global_critical_region::AcquireDirect(),
+                                                kGrabGuestView,
+                                                RendererState::kBlurWidth * RendererState::kBlurHeight * 4,
+                                                true, false);
 }
 
 // The photo-grab window (see skate3_native_render_scene_photo_readback /
@@ -6725,6 +6996,7 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
                              .count();
   const auto disarm_burst = [&] {
     s_burst_armed = false;
+    REXCVAR_SET(native_render_force_resolve_readback_skip_address, 0);
     if (s_burst_max_saved <= 0) {
       REXCVAR_SET(native_render_force_resolve_readback_max_length,
                   s_burst_max_saved);
@@ -6759,6 +7031,22 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
   // Same window arms the photo postfx constant capture (CapturePfxConstants
   // runs on the guest thread at the draw-done hook).
   g_photo_flow_frame.store(want, std::memory_order_relaxed);
+  // Logs 367/373: after a New San Van photo goal the photo editor showed an unloaded world, then
+  // another place's scenery with the pro skating in the air, and the photo came out in debug colours.
+  // Once a second while the photo flow is up: where the frame's camera is and whether New San Van is
+  // still the gameplay world (skate3_skate2_goals_log).
+  if (want && REXCVAR_GET(skate3_skate2_goals_log)) {
+    static int64_t s_photo_trace_ns = 0;
+    static int s_photo_trace_lines = 0;
+    if (now_ns - s_photo_trace_ns > 1'000'000'000 && s_photo_trace_lines < 120) {
+      s_photo_trace_ns = now_ns;
+      ++s_photo_trace_lines;
+      float cam[3]{};
+      skate3::native_scene::GetFrameCamera(cam);
+      REXLOG_INFO("skate2-goals: photo flow camera ({:.1f}, {:.1f}, {:.1f}); New San Van gameplay {}", cam[0], cam[1],
+                  cam[2], skate3::world_loading::IsSkate2Gameplay());
+    }
+  }
   const auto arm_emulated = [&] {
     s_readback_saved = REXCVAR_GET(native_render_force_resolve_readback_max_length);
     if (s_readback_saved <= 0) {
@@ -6807,6 +7095,7 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
   if (want && !s_armed) {
     s_armed = true;
     s_arm_ns = now_ns;
+    g_photo_flow_armed_ns.store(now_ns, std::memory_order_relaxed);
     g_grab_last_write_ns.store(-1, std::memory_order_relaxed);
     g_r.grab_writes = 0;
     g_r.grab_cpu_us = 0;
@@ -6831,6 +7120,7 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
     }
   } else if (!want && s_armed) {
     s_armed = false;
+    g_photo_flow_armed_ns.store(-1, std::memory_order_relaxed);
     if (s_burst_armed) {
       disarm_burst();
     }
@@ -6865,13 +7155,18 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
   // the photo still works; one-way for the rest of this window. Skipped
   // while the display-card yield is active: grab writes legitimately stop
   // there (the photo was already taken and saved).
-  if (s_armed && !s_emulated_armed &&
+  // (Writes held from the flow's first shutter are not a stall either: see the grab write block in
+  // RenderScene.)
+  const int64_t hold_req = g_photo_grab_request_ns.load(std::memory_order_relaxed);
+  const int64_t hold_armed = g_photo_flow_armed_ns.load(std::memory_order_relaxed);
+  const bool writes_held = hold_req >= 0 && hold_armed >= 0 && hold_req >= hold_armed;
+  if (s_armed && !s_emulated_armed && !writes_held &&
       !g_photo_display_yielding.load(std::memory_order_relaxed) &&
       g_photo_grab_native_armed.load(std::memory_order_relaxed)) {
     const int64_t last_write = g_grab_last_write_ns.load(std::memory_order_relaxed);
     const int64_t yield_end =
         g_photo_display_yield_end_ns.load(std::memory_order_relaxed);
-    const int64_t basis = std::max(std::max(last_write, s_arm_ns), yield_end);
+    const int64_t basis = std::max(std::max(last_write, s_arm_ns), std::max(yield_end, hold_req));
     if (now_ns - basis > 700'000'000) {
       g_photo_grab_native_armed.store(false, std::memory_order_relaxed);
       if (s_burst_armed) {
@@ -6913,6 +7208,12 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
     // request that never grabs.
     const int64_t done_ns = g_photo_grab_done_ns.load(std::memory_order_relaxed);
     const bool grab_done = done_ns > req && now_ns - done_ns > 150'000'000;
+    // New San Van: the shot's emulated resolve stays out of guest memory only until GrabScreenshot has read
+    // the native image; the cover's layers resolve to the same target afterwards and must land (user, 391:
+    // with the skip kept to the end of the burst the cover had no magazine elements).
+    if (s_burst_armed && done_ns > req && REXCVAR_GET(native_render_force_resolve_readback_skip_address) != 0) {
+      REXCVAR_SET(native_render_force_resolve_readback_skip_address, 0);
+    }
     const bool burst_want =
         req >= 0 && now_ns - req < 1'500'000'000 && !grab_done;
     if (burst_want && !s_burst_armed) {
@@ -6930,6 +7231,16 @@ void UpdatePhotoGrabWindow(uint8_t* base) {
       if (!s_burst_halfpx_saved) {
         REXCVAR_SET(readback_resolve_half_pixel_offset, true);
       }
+      // New San Van (logs 386-388): the emulated resolve of the shot lands in the screenshot target in false
+      // colours (the prepared Skate 2 world is built for the native renderer), and GrabScreenshot reads the
+      // target only after waiting for that resolve (388: restore at 26.366, resolves 26.503-26.716, read
+      // before 26.57). That resolve stays GPU-side; the native image written there is what the grab reads.
+      // (Switch, default off since log 392: the cover's layers resolve to this target before the grab
+      // returns, so the skip also kept the whole cover out: the New San Van cover was the bare photo.)
+      const bool keep_native_shot = REXCVAR_GET(skate3_native_render_scene_photo_nsv_native_shot) &&
+                                    (skate3::world_loading::RenderWorldIdentity() & 1u) != 0;
+      REXCVAR_SET(native_render_force_resolve_readback_skip_address,
+                  keep_native_shot ? int32_t(kGrabGuestAddr) : 0);
       s_burst_open_ns = now_ns;
       REXLOG_INFO(
           "native-scene: photo grab REQUEST - shutter burst OPEN "
@@ -9859,6 +10170,81 @@ static void DumpShadowState(const FrameScene& scene, uint32_t marker,
 // 100 m of the camera, with where its lowest point falls in each shadow map
 // (CSM height window + cascade, the props' world-shadow map). For prop feet
 // that change shade as the camera moves.
+// Skate 2 per-area colour grading: the colour cube Skate 2 painted under the camera (world_loading::
+// AreaColourCubeAt), crossfaded from the previous one, uploaded to g_r.area_lut while it changes; ps_tonemap
+// grades by g_r.area_look_weight (the setting fades the weight in and out). Outside New San Van, with no
+// package data, or before the camera first stands on painted ground, the weight is 0.
+static void UpdateAreaLook(nrhi::Cmd* cmd, const FrameScene& scene, uint64_t frame_number) {
+  namespace wl = skate3::world_loading;
+  static std::vector<uint8_t> shown, from;
+  static int target = -1;
+  static bool fading = false, dirty = false;
+  static double fade_start = 0.0, last = 0.0;
+  static float weight = 0.0f;
+  constexpr size_t kCube = 32 * 32 * 32 * 4;
+  // Bloom record (five floats; Skate 3's bloom_default keeps Skate 2's values after two fields of its own):
+  // the first is read as the bright-pass threshold and the last as the overall strength (Skate 3's
+  // bloom_dof_tap4_minusthresholdPS subtracts a threshold, postfx_fast_uberPS adds the result), applied to
+  // the native bloom relative to bloom_default (0.5, 1.0), so most of the city keeps today's bloom.
+  g_r.area_bloom_threshold_scale = scene.area_look_active ? std::clamp(scene.area_bloom[0] / 0.5f, 0.25f, 4.0f) : 1.0f;
+  g_r.area_bloom_intensity_scale = scene.area_look_active ? std::clamp(scene.area_bloom[4], 0.0f, 4.0f) : 1.0f;
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  const double dt = last > 0.0 ? std::clamp(now - last, 0.0, 0.5) : 0.0;
+  last = now;
+  const double fade = std::clamp(REXCVAR_GET(skate3_skate2_area_looks_fade_seconds), 0.0, 30.0);
+  const bool want = REXCVAR_GET(skate3_skate2_area_looks) && wl::IsSkate2Gameplay() &&
+                    wl::AreaColourCubeCount() > 0 && g_r.area_lut != nullptr;
+  if (want) {
+    const int cube = wl::AreaColourCubeAt(scene.cam_pos[0], scene.cam_pos[2]);
+    if (cube >= 0 && cube != target) {
+      const uint8_t* data = wl::AreaColourCube(cube);
+      if (shown.empty()) {
+        shown.assign(data, data + kCube);
+        dirty = true;
+      } else {
+        from = shown;
+        fade_start = now;
+        fading = true;
+      }
+      if (REXCVAR_GET(skate3_skate2_area_looks_log)) {
+        REXLOG_INFO("skate2-looks: colour cube {} -> {} at ({:.0f}, {:.0f})",
+                    target >= 0 ? wl::AreaColourCubeName(target) : "none", wl::AreaColourCubeName(cube),
+                    scene.cam_pos[0], scene.cam_pos[2]);
+      }
+      target = cube;
+    }
+  }
+  const float goal = want && !shown.empty() ? 1.0f : 0.0f;
+  weight = fade <= 0.0 ? goal
+                       : goal > weight ? std::min(goal, weight + float(dt / fade))
+                                       : std::max(goal, weight - float(dt / fade));
+  g_r.area_look_weight = shown.empty() ? 0.0f : weight;
+  if (fading && target >= 0) {
+    const float t = fade <= 0.0 ? 1.0f : float(std::clamp((now - fade_start) / fade, 0.0, 1.0));
+    const uint8_t* to = wl::AreaColourCube(target);
+    for (size_t i = 0; i < kCube; ++i) {
+      shown[i] = uint8_t(float(from[i]) + (float(to[i]) - float(from[i])) * t + 0.5f);
+    }
+    fading = t < 1.0f;
+    dirty = true;
+  }
+  if (!dirty || shown.empty() || g_r.area_lut == nullptr) return;
+  const uint32_t ring = uint32_t(frame_number % 3);
+  uint8_t* dst = g_r.area_lut_upload_ptr[ring];
+  if (dst == nullptr) return;
+  for (uint32_t z = 0; z < 32; ++z) {
+    for (uint32_t y = 0; y < 32; ++y) {
+      std::memcpy(dst + size_t(z) * 32 * 256 + size_t(y) * 256, shown.data() + (size_t(z) * 32 + y) * 128, 128);
+    }
+  }
+  cmd->Barrier(g_r.area_lut, nrhi::ResourceState::kPixelShaderResource, nrhi::ResourceState::kCopyDest);
+  cmd->FlushBarriers();
+  cmd->CopyBufferToTexture(g_r.area_lut, 0, 0, g_r.area_lut_upload[ring], 0, 256, 32, 32, 32);
+  cmd->Barrier(g_r.area_lut, nrhi::ResourceState::kCopyDest, nrhi::ResourceState::kPixelShaderResource);
+  cmd->FlushBarriers();
+  dirty = false;
+}
+
 static void LogShadowProbe(const FrameScene& scene) {
   REXLOG_WARN("shadow-probe: indoor-map={} local_indoor={} atlas={}", scene.indoor_lighting_map,
               REXCVAR_GET(skate3_skate2_local_indoor_lighting), g_r.indoor_regions.valid);
@@ -12751,7 +13137,19 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       constants[44] = scene.sky_sun[3];  // overlay.x = sun angular scale
       constants[45] = scene.sky_sun[4];  // overlay.y = pre-tone multiplier
       constants[46] = sky_clouds ? 1.0f : 0.0f;  // overlay.z = S2 cloud layer at t8
-      constants[47] = 0.0f;
+      // Skate 2's per-area sky material on the Skate 2 sky (scene.area_sky: material_sky tint rgb,
+      // saturation = sky_defaultPS m_params[1], pre-tone multiplier = m_params[0].y, sun glow scale =
+      // m_params[0].x): overlay.w = saturation, misc.xzw = tint (identity otherwise).
+      constants[47] = 1.0f;
+      constants[48] = constants[50] = constants[51] = 1.0f;
+      if (sky_clouds && scene.area_look_active) {
+        constants[44] = scene.area_sky[5];
+        constants[45] = scene.area_sky[4];
+        constants[47] = scene.area_sky[3];
+        constants[48] = scene.area_sky[0];
+        constants[50] = scene.area_sky[1];
+        constants[51] = scene.area_sky[2];
+      }
       constants[49] = scene.sky_sun[5];  // misc.y = scene exposure
     }
     // SSR: record reflective items, env fams 5/6/13 on their exact branch
@@ -13914,9 +14312,18 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   // video: the FMV triple resolves; content changes always decode inline
   // (frame-exact playback), and the caller additionally gates serving on
   // last_change_frame >= the movie session start (see the triple loop).
+  // hot: content the game re-renders every frame in place (the crowd impostor atlas, read back from its
+  // resolves): probed every other frame in gameplay too. Hot content inside an app readback range (the
+  // crowd atlas and its coverage) re-decodes on every new CPU copy of the range instead
+  // (GuestTexture::app_copy_count); the crowd log line reports those re-decodes.
+  static uint32_t s_app_redecodes = 0;
+  static uint64_t s_app_redecode_ns = 0, s_app_redecode_max_ns = 0;
+  // region_w/h (hot app readback content only): the top-left texels the caller samples (see
+  // UpdateGuestTexture2DInPlace); 0 = all.
   const auto resolve_2d_texture = [&](const uint32_t fetch[6],
                                       bool force_inline = false,
-                                      bool video = false) -> const GuestTexture* {
+                                      bool video = false, bool hot = false, uint32_t region_w = 0,
+                                      uint32_t region_h = 0) -> const GuestTexture* {
     if ((fetch[0] & 0x3u) != 2 || fetch[1] == 0) {
       return &g_r.white;
     }
@@ -13954,31 +14361,44 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     if (it != g_r.tex_store.end()) {
       it->second.last_used_frame = frame_number;
     }
-    if (it != g_r.tex_store.end() && it->second.valid &&
-        frame_number >= it->second.recheck_frame &&
-        REXCVAR_GET(skate3_native_render_scene_tex_revalidate)) {
+    // App readback content (hot only): the range's CPU copy count. Each copy is a new image of the whole
+    // texture, so a new count re-decodes; the 8x8 probe grid is not consulted for it (log 440: the crowd
+    // atlas's probes sat on empty background between the characters, the fingerprint changed only when
+    // the atlas's background alpha flipped between the round intro and the event, and Monster Open's crowd
+    // showed one atlas frame for the whole event).
+    const uint32_t app_copies =
+        hot ? rex::graphics::AppResolveReadbackCopyCount(fetch[1] & 0xFFFFF000u) : 0;
+    const bool app_changed = app_copies != 0 && it != g_r.tex_store.end() && it->second.valid &&
+                             (app_copies != it->second.app_copy_count || it->second.incomplete);
+    if (app_changed ||
+        (app_copies == 0 && it != g_r.tex_store.end() && it->second.valid &&
+         frame_number >= it->second.recheck_frame &&
+         REXCVAR_GET(skate3_native_render_scene_tex_revalidate))) {
       // Content liveness for CPU-rewritten UI art: video frames and APT
       // re-rasterized tiles rewrite the same payload with the fetch words
       // unchanged; without the probe the words-keyed cache would freeze
       // them on their first decoded content. Incomplete decodes (truncated
       // tiled-mip copy) re-decode here too, like the 3D route revalidator;
       // the 2D-only art (menu thumbnails) has no other heal path.
-      const uint64_t fp = SampleProbeFingerprint(base, it->second);
-      if ((fp != 0 && fp != it->second.payload_fp) || it->second.incomplete) {
+      const uint64_t fp = app_changed ? 0 : SampleProbeFingerprint(base, it->second);
+      if (app_changed || (fp != 0 && fp != it->second.payload_fp) || it->second.incomplete) {
         // Rolling-capped heal telemetry for menu-class art (the map-switch
         // thumbnail wrong-image reports): names the key, the route taken
         // and the fingerprint transition.
         static std::atomic<uint32_t> s_2d_heal_logs{0};
         const bool log_heal =
-            uint64_t(px_w) * px_h >= 32768 &&
+            !app_changed && uint64_t(px_w) * px_h >= 32768 &&
             s_2d_heal_logs.fetch_add(1, std::memory_order_relaxed) < 64;
         // Content changes decode INLINE while the per-frame budget lasts
         // (1-frame latency for animating UI); fullscreen-class art gets an
         // extended budget; serving it stale/blank is a whole-screen
         // artifact, and the run-copy untiler made even 1280x720 cheap.
+        // App readback content always decodes inline: an async heal commits
+        // a fresh entry without the copy count, and the next frame would
+        // decode the same image again.
         const bool fullscreen_class = uint64_t(px_w) * px_h >= 460'000;
         inline_redecode =
-            video || !async_ui || hot_inline_budget_ns > 0 ||
+            app_changed || video || !async_ui || hot_inline_budget_ns > 0 ||
             (fullscreen_class && hot_inline_budget_ns > -4'000'000);
         if (log_heal) {
           REXLOG_INFO(
@@ -13992,11 +14412,18 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           // Same layout = update the committed texture in place (no
           // CreateCommittedResource churn, SRV slot kept, tear-guarded).
           const auto up_t0 = PerfClock::now();
-          if (UpdateGuestTexture2DInPlace(context, base, it->second)) {
+          if (UpdateGuestTexture2DInPlace(context, base, it->second, app_changed,
+                                          app_changed ? region_w : 0, app_changed ? region_h : 0)) {
             const uint64_t up_ns = perf_ns_since(up_t0);
             hot_inline_budget_ns -= int64_t(up_ns);
             g_pw_tex_decode.Add(up_ns);
             it->second.last_change_frame = frame_number;
+            if (app_changed) {
+              it->second.app_copy_count = app_copies;
+              ++s_app_redecodes;
+              s_app_redecode_ns += up_ns;
+              s_app_redecode_max_ns = std::max(s_app_redecode_max_ns, up_ns);
+            }
             return &it->second;
           }
           if (tr2d) {
@@ -14021,7 +14448,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         // 16-frame recheck left the pre-resolve memory content, the
         // loading-poster flash, on screen for its full window.
         it->second.recheck_frame =
-            frame_number + (g_in_menus_frame.load(std::memory_order_relaxed) ? 2 : 16);
+            frame_number + (hot || g_in_menus_frame.load(std::memory_order_relaxed) ? 2 : 16);
       }
     }
     if (it == g_r.tex_store.end()) {
@@ -14082,6 +14509,12 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cmd->FlushBarriers();
       gt.last_used_frame = frame_number;
       gt.last_change_frame = frame_number;
+      gt.app_copy_count = app_copies;  // 0 outside app readback ranges
+      if (app_copies != 0) {
+        ++s_app_redecodes;
+        s_app_redecode_ns += decode_ns;
+        s_app_redecode_max_ns = std::max(s_app_redecode_max_ns, decode_ns);
+      }
       if (tr2d) {
         REXLOG_INFO("2d-trace: f{} key={:016X} INLINE decode valid={} inc={} "
                     "fp={:016X}",
@@ -14118,9 +14551,34 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     return it->second.valid ? &it->second : &g_r.white;
   };
-  const uint32_t ui_region =
-      uint32_t(frame_number % RendererState::kUiRegions) * RendererState::kUiRegionSize;
+  // Size the frame's vertex region before any pass takes from it: the published splines, crowd,
+  // particles and 2D draws are known now (a publish landing between these reads and a pass's own
+  // snapshot is caught by ui_requested below and grows the next frame).
+  if (g_r.ui_ring_cpu != nullptr) {
+    uint64_t spline_b = 0, crowd_b = 0, particle_b = 0, twod_b = 0;
+    size_t spline_n = 0, twod_n = 0;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      for (const SplineDraw& s : g_scene_spline) spline_b += s.verts.size();
+      spline_n = g_scene_spline.size();
+      crowd_b = uint64_t(g_scene_crowd.size()) * sizeof(CrowdDraw::verts);
+      particle_b = uint64_t(g_scene_particles.verts.size()) * sizeof(float);
+      for (const Draw2d& d : g_scene_2d) twod_b += d.verts.size();
+      twod_n = g_scene_2d.size();
+    }
+    const uint64_t need = std::max(spline_b + crowd_b + particle_b + twod_b, g_r.ui_region_want);
+    g_r.ui_region_want = 0;
+    if (need > g_r.ui_region_size) {
+      const std::string why = fmt::format(
+          "a frame needs {} KB: splines {} KB in {} draws, crowd {} KB, particles {} KB, 2D {} KB in {} draws",
+          need >> 10, spline_b >> 10, spline_n, crowd_b >> 10, particle_b >> 10, twod_b >> 10, twod_n);
+      GrowUiRing(context.device, need, why.c_str());
+    }
+  }
+  const uint32_t ui_cap = g_r.ui_region_size;
+  const uint32_t ui_region = uint32_t(frame_number % RendererState::kUiRegions) * ui_cap;
   uint32_t ui_offset = 0;
+  uint64_t ui_requested = 0;  // every pass's asked-for bytes, drawn or not
 
   // In-world neon splines (waypoint arrows / marker beams): replayed inside
   // the scene pass, depth-tested against the world like the emulated frame,
@@ -14135,7 +14593,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     }
     for (const SplineDraw& s : scene_spline) {
       const uint32_t bytes = uint32_t(s.verts.size());
-      if (bytes == 0 || ui_offset + bytes > RendererState::kUiRegionSize) {
+      ui_requested += bytes;
+      if (bytes == 0 || ui_offset + bytes > ui_cap) {
         continue;
       }
       std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, s.verts.data(), bytes);
@@ -14170,6 +14629,226 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
       cmd->Draw(s.count, 0);
       ui_offset += bytes;
       ++drawn_spline;
+    }
+    // Goals log, every 5 s while splines draw: does each deathrace's route stay drawn after the race
+    // (user, round 369: the vertex space filled after starting the deathraces one after another)? Old
+    // routes would show as draws far from the camera, typically faded out (every vertex fade 0).
+    static int64_t s_next_spline_log_ms = 0;
+    const int64_t spline_now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+    if (!scene_spline.empty() && spline_now_ms >= s_next_spline_log_ms &&
+        REXCVAR_GET(skate3_skate2_goals_log)) {
+      s_next_spline_log_ms = spline_now_ms + 5000;
+      uint64_t verts = 0, bytes_all = 0;
+      uint32_t faded = 0;
+      float near_m = 1e30f, far_m = 0.0f;
+      for (const SplineDraw& s : scene_spline) {
+        verts += s.count;
+        bytes_all += s.verts.size();
+        const float* v = reinterpret_cast<const float*>(s.verts.data());
+        const size_t n = s.verts.size() / 28;
+        float max_fade = 0.0f;
+        for (size_t i = 0; i < n; ++i) max_fade = std::max(max_fade, v[i * 7 + 6]);
+        faded += max_fade <= 0.0f ? 1u : 0u;
+        if (n != 0) {
+          const float dx = v[0] - scene.cam_pos[0], dy = v[1] - scene.cam_pos[1], dz = v[2] - scene.cam_pos[2];
+          const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+          near_m = std::min(near_m, d);
+          far_m = std::max(far_m, d);
+        }
+      }
+      REXLOG_INFO("native-scene: neon splines this frame: {} draws, {} vertices ({} KB), {} faded out (every "
+                  "vertex fade 0); draw starts {:.0f}-{:.0f} m from the camera; vertex space {} MB a frame",
+                  scene_spline.size(), verts, bytes_all >> 10, faded, near_m, far_m, ui_cap >> 20);
+    }
+  }
+
+  // Contest crowd impostors (CaptureCrowdDraw / crowd.hlsl): one quad per crowd member, textured from the
+  // impostor atlas the game re-renders every frame (hot: probed every other frame).
+  uint32_t drawn_crowd = 0, crowd_waiting = 0;
+  if (REXCVAR_GET(skate3_native_render_scene_crowds) && g_r.pso_crowd != nullptr && g_r.ui_ring_cpu != nullptr) {
+    std::vector<CrowdDraw> scene_crowd;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      scene_crowd = g_scene_crowd;
+    }
+    // The atlas readback ranges (CaptureCrowdDraw arms them) are dropped 2 s after the last crowd frame,
+    // so the emulated crowd target pass they keep running (app_readback.h) stops with the crowd.
+    {
+      static int64_t s_last_crowd_ms = 0;
+      static bool s_ranges_armed = false;
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      if (!scene_crowd.empty()) {
+        s_last_crowd_ms = now_ms;
+        s_ranges_armed = true;
+      } else if (s_ranges_armed && now_ms - s_last_crowd_ms > 2000) {
+        rex::graphics::SetAppResolveReadbackRange(0, 0, 0);
+        rex::graphics::SetAppResolveReadbackRange(1, 0, 0);
+        s_ranges_armed = false;
+      }
+    }
+    // Pair the quads with the atlas image they were framed for (CrowdFrame): when a new atlas copy has
+    // landed, take the crowd set the game captured in the copy's own guest frame and draw it until the
+    // next copy. No match (the set not published yet / not kept): the live set this frame, retried next
+    // frame (the 360 behaviour), counted in the log line.
+    static std::vector<CrowdDraw> s_paired;
+    static uint32_t s_paired_copy = 0;
+    static uint32_t s_pairs = 0, s_unpaired_frames = 0;
+    static int64_t s_unpaired_delta = 0;
+    const std::vector<CrowdDraw>* draw_set = &scene_crowd;
+    if (scene_crowd.empty()) {
+      s_paired.clear();
+      s_paired_copy = 0;
+    } else {
+      const uint64_t copy_info =
+          rex::graphics::AppResolveReadbackCopyInfo(scene_crowd[0].diffuse_fetch[1] & 0xFFFFF000u);
+      const uint32_t copy = uint32_t(copy_info), copy_frame = uint32_t(copy_info >> 32);
+      if (copy != 0 && copy != s_paired_copy) {
+        std::lock_guard<std::mutex> lock(g_2d_mutex);
+        const CrowdFrame& kept = g_crowd_history[copy_frame % kCrowdHistory];
+        if (kept.guest_frame == copy_frame && !kept.draws.empty()) {
+          s_paired = kept.draws;
+          s_paired_copy = copy;
+          ++s_pairs;
+        } else {
+          s_paired.clear();
+          ++s_unpaired_frames;
+          s_unpaired_delta = int64_t(g_frame_crowd_guest_frame) - int64_t(copy_frame);
+        }
+      }
+      if (!s_paired.empty()) {
+        draw_set = &s_paired;
+      }
+    }
+    // The atlas region the quads sample (top-left, + 2 texels for bilinear), from their UVs.
+    uint32_t region_w = 0, region_h = 0;
+    if (!draw_set->empty()) {
+      float max_u = 0.0f, max_v = 0.0f;
+      for (const CrowdDraw& c : *draw_set) {
+        for (int v = 0; v < 6; ++v) {
+          max_u = std::max(max_u, c.verts[v * 10 + 4]);
+          max_v = std::max(max_v, c.verts[v * 10 + 5]);
+        }
+      }
+      const uint32_t atlas_w = ((*draw_set)[0].diffuse_fetch[2] & 0x1FFFu) + 1;
+      const uint32_t atlas_h = (((*draw_set)[0].diffuse_fetch[2] >> 13) & 0x1FFFu) + 1;
+      region_w = std::min(atlas_w, uint32_t(std::ceil(std::clamp(max_u, 0.0f, 1.0f) * atlas_w)) + 2);
+      region_h = std::min(atlas_h, uint32_t(std::ceil(std::clamp(max_v, 0.0f, 1.0f) * atlas_h)) + 2);
+    }
+    float crowd_consts[28];
+    constexpr float kNoOrigin[3] = {0.0f, 0.0f, 0.0f};
+    RebasedViewProj(scene.view_proj, kNoOrigin, crowd_consts, kReversedZ);
+    for (const CrowdDraw& c : *draw_set) {
+      constexpr uint32_t bytes = sizeof(c.verts);
+      ui_requested += bytes;
+      if (ui_offset + bytes > ui_cap) break;
+      const GuestTexture* atlas =
+          resolve_2d_texture(c.diffuse_fetch, false, false, true, region_w, region_h);
+      const GuestTexture* coverage =
+          resolve_2d_texture(c.stencil_fetch, false, false, true, region_w, region_h);
+      if (atlas == nullptr || coverage == nullptr || atlas == &g_r.white) {
+        ++crowd_waiting;  // decode in flight (or no atlas bound): skip this frame
+        continue;
+      }
+      std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, c.verts, bytes);
+      std::memcpy(crowd_consts + 16, c.colorize_red, sizeof(c.colorize_red));
+      std::memcpy(crowd_consts + 20, c.colorize_blue, sizeof(c.colorize_blue));
+      crowd_consts[24] = 1.0f;  // shade (the static world-shadow term is not ported: see crowd.hlsl)
+      crowd_consts[25] = crowd_consts[26] = crowd_consts[27] = 0.0f;
+      cmd->SetPipeline(g_r.pso_crowd);
+      cmd->SetRootConstants(0, 28, crowd_consts, 0);
+      cmd->SetTexture(1, atlas->srv);
+      cmd->SetTexture(2, coverage->srv);
+      cmd->SetVertexBuffer(g_r.ui_ring, ui_region + ui_offset, bytes, 40);
+      cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+      cmd->Draw(6, 0);
+      ui_offset += bytes;
+      ++drawn_crowd;
+    }
+    static int64_t s_next_log_ms = 0;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (!scene_crowd.empty() && now_ms >= s_next_log_ms && REXCVAR_GET(skate3_skate2_goals_log)) {
+      s_next_log_ms = now_ms + 5000;
+      REXLOG_INFO("native-scene: crowd impostors this frame: {} captured, {} drawn, {} waiting for the atlas "
+                  "decode (atlas fetch {:08X} {:08X} {:08X} {:08X}, stencil fetch {:08X} {:08X} {:08X} {:08X}); "
+                  "atlas + coverage re-decodes since the last line: {} (avg {:.2f} ms, max {:.2f} ms, region "
+                  "{}x{}), atlas readback copies {}; quads paired with their atlas frame {}, frames drawn "
+                  "unpaired {} (last: newest captured frame - copy frame = {})",
+                  scene_crowd.size(), drawn_crowd, crowd_waiting, scene_crowd[0].diffuse_fetch[0],
+                  scene_crowd[0].diffuse_fetch[1], scene_crowd[0].diffuse_fetch[2], scene_crowd[0].diffuse_fetch[3],
+                  scene_crowd[0].stencil_fetch[0], scene_crowd[0].stencil_fetch[1],
+                  scene_crowd[0].stencil_fetch[2], scene_crowd[0].stencil_fetch[3], s_app_redecodes,
+                  s_app_redecodes != 0 ? double(s_app_redecode_ns) / 1e6 / s_app_redecodes : 0.0,
+                  double(s_app_redecode_max_ns) / 1e6, region_w, region_h,
+                  rex::graphics::AppResolveReadbackCopyCount(scene_crowd[0].diffuse_fetch[1] & 0xFFFFF000u),
+                  s_pairs, s_unpaired_frames, s_unpaired_delta);
+      s_app_redecodes = 0;
+      s_app_redecode_ns = s_app_redecode_max_ns = 0;
+      s_pairs = s_unpaired_frames = 0;
+    }
+  }
+
+  // Particle effects (CaptureParticleDraw / particle.hlsl): after the crowd, as the game draws them; one
+  // draw per effect type in the game's order, textured from its fetch slot 0 (particletextures.rx2).
+  uint32_t drawn_particles = 0, particle_batches = 0, particles_waiting = 0, particles_over = 0;
+  if (REXCVAR_GET(skate3_native_render_scene_particles) && g_r.pso_particle != nullptr &&
+      g_r.ui_ring_cpu != nullptr) {
+    ParticleFrame frame;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      frame = g_scene_particles;
+    }
+    float consts[20];
+    constexpr float kNoOrigin[3] = {0.0f, 0.0f, 0.0f};
+    RebasedViewProj(scene.view_proj, kNoOrigin, consts, kReversedZ);
+    // gate.zw = the showcase blackout gate (see the spline pass above).
+    const auto side_visible = [](float v) {
+      return v < 255.5f || ((uint32_t(v + 0.5f) - 256u) & 1024u) == 0u;
+    };
+    consts[18] = g_r.showcase_rows[2];
+    consts[19] = float((side_visible(g_r.showcase_rows[0]) ? 1 : 0) | (side_visible(g_r.showcase_rows[1]) ? 2 : 0));
+    for (const ParticleBatch& b : frame.batches) {
+      ++particle_batches;
+      const uint32_t bytes = b.count * 40u;
+      if (b.count == 0 || size_t(b.first + b.count) * 10 > frame.verts.size()) continue;
+      ui_requested += bytes;
+      if (ui_offset + bytes > ui_cap) {
+        ++particles_over;
+        continue;
+      }
+      const GuestTexture* tex = resolve_2d_texture(b.fetch);
+      if (tex == nullptr) {
+        ++particles_waiting;  // decode in flight: skip a frame
+        continue;
+      }
+      std::memcpy(g_r.ui_ring_cpu + ui_region + ui_offset, frame.verts.data() + size_t(b.first) * 10, bytes);
+      // The texture's own addressing (fetch word 0 clamp_x, bits 10-12: 0 = wrap).
+      consts[16] = ((b.fetch[0] >> 10) & 7u) == 0 ? 1.0f : 0.0f;
+      consts[17] = 0.0f;
+      cmd->SetPipeline(g_r.pso_particle);
+      cmd->SetRootConstants(0, 20, consts, 0);
+      cmd->SetTexture(1, tex->srv);
+      cmd->SetVertexBuffer(g_r.ui_ring, ui_region + ui_offset, bytes, 40);
+      cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+      cmd->Draw(b.count, 0);
+      ui_offset += bytes;
+      drawn_particles += b.count / 6;
+    }
+    static int64_t s_next_log_ms = 0;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (!frame.batches.empty() && now_ms >= s_next_log_ms && REXCVAR_GET(skate3_skate2_goals_log)) {
+      s_next_log_ms = now_ms + 5000;
+      REXLOG_INFO("native-scene: particles this frame: {} effect draws, {} particles drawn, {} draws waiting "
+                  "for a texture decode, {} over the ring (first texture fetch {:08X} {:08X} {:08X})",
+                  particle_batches, drawn_particles, particles_waiting, particles_over,
+                  frame.batches[0].fetch[0], frame.batches[0].fetch[1], frame.batches[0].fetch[2]);
     }
   }
 
@@ -14321,6 +15000,7 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   // classic path.
   cmd->ProfileRegion(nrhi::ProfileStage::kBloom);
   if (hdr_on) {
+    UpdateAreaLook(cmd, scene, frame_number);
     ApplyHdrPost(context, cmd, viewport, scissor, loading_native,
                  frame_number);
     post_ran = true;
@@ -14850,6 +15530,31 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
           newest = i;
         }
       }
+      // Hold the writes from the photo flow's first shutter request until the flow ends: the game composes the
+      // magazine cover in this same target during the shutter (frame art, masthead and caption layers resolved
+      // to 0x04911000 and read back by the CPU; log 392: all 7 resolves land before GrabScreenshot returns,
+      // 3 of them identical on every shutter), and a native write landing between a layer's resolve and its
+      // CPU read replaces that layer with the photo (users 384-392: the photo over the masthead). The burst
+      // renders the shot emulated anyway, which is what the grab then reads.
+      const int64_t grab_req = g_photo_grab_request_ns.load(std::memory_order_relaxed);
+      const int64_t flow_armed = g_photo_flow_armed_ns.load(std::memory_order_relaxed);
+      const bool writes_held = grab_req >= 0 && flow_armed >= 0 && grab_req >= flow_armed;
+      static bool s_hold_logged = false;
+      if (writes_held && newest >= 0) {
+        if (!s_hold_logged) {
+          s_hold_logged = true;
+          REXLOG_INFO("native-scene: photo shutter - native writes to the screenshot target held for the rest of the "
+                      "photo flow (the cover is composed there)");
+        }
+        for (int i = 0; i < 2; ++i) {
+          if (g_r.grab_pending[i] && g_r.grab_submission[i] < grab_completed) {
+            g_r.grab_pending[i] = false;  // completed, retired unwritten
+          }
+        }
+        newest = -1;
+      } else if (!writes_held) {
+        s_hold_logged = false;
+      }
       if (newest >= 0) {
         static bool s_grab_write_warned = false;
         const auto tile_t0 = PerfClock::now();
@@ -15069,6 +15774,21 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     to_rt(g_r.blur_tex[1]);
   }
 
+  // New San Van goal start black screen (round 371, skate3::world_loading::GoalStartBlack): the world under
+  // the 2D UI goes black from a goal start until its sign-up screen is up (2D drawn without the popup blur),
+  // and from signing up until this frame's scene is the intro's first; the 2D pass still draws on top.
+  {
+    bool ui_up = false;
+    {
+      std::lock_guard<std::mutex> lock(g_2d_mutex);
+      ui_up = !g_scene_2d.empty();
+    }
+    if (skate3::world_loading::GoalStartBlack(scene.generation, ui_up && scene.ui_blur <= 0.0f)) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      cmd->ClearRenderTarget(context.guest_output, black);
+    }
+  }
+
   // 2D overlay (HUD/APT): replay the frame's captured 2D draws over the
   // resolved output, in submission order, with the game's own transform
   // constants and textures. In gameplay these draws compose the game's
@@ -15096,7 +15816,8 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
         if (bytes == 0 || d.stride != 28) {
           return;
         }
-        if (ui_offset + bytes > RendererState::kUiRegionSize) {
+        ui_requested += bytes;
+        if (ui_offset + bytes > ui_cap) {
           g_draws_2d_dropped.fetch_add(1, std::memory_order_relaxed);
           return;
         }
@@ -15368,6 +16089,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
                nrhi::ResourceState::kGuestOutput);
   cmd->FlushBarriers();
   cmd->ProfileRegion(nrhi::ProfileStage::kTail);
+  // A frame that asked for more vertex space than its region (the published lists changed after the
+  // sizing above) grows the region for the next frame.
+  if (ui_requested > ui_cap) {
+    g_r.ui_region_want = std::max(g_r.ui_region_want, ui_requested);
+  }
 
   g_pw_2d.Add(perf_ns_since(twod_t0));
   g_pw_tail.Add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -15440,11 +16166,59 @@ void Install() {
               SceneEnabled() ? "on" : "off");
 }
 
+bool RestoreNativeGrab(uint8_t* base) {
+  const bool restored = RestoreNativeGrabImpl(base);
+  static std::atomic<uint32_t> logged{0};
+  if (restored && logged.fetch_add(1) < 8)
+    REXLOG_INFO("native-scene: photo grab - native image restored over the emulated resolve (New San Van)");
+  return restored;
+}
+
+void NsvGrabDone(uint8_t* base) {
+  const bool done = NsvGrabDoneImpl(base);
+  static std::atomic<uint32_t> logged{0};
+  if (done && logged.fetch_add(1) < 8)
+    REXLOG_INFO("native-scene: photo grab done - native shot back in the screenshot target for the cover compose "
+                "(New San Van)");
+}
+
+// Diagnostics (native_render_readback_dump_address = 0x04911000): the screenshot target as GrabScreenshot
+// finds it (pre) and leaves it (post), raw tiled, next to the SDK's per-resolve dumps in logs/readback_dumps.
+void DumpGrabTarget(uint8_t* base, const char* tag) {
+  if (base == nullptr || REXCVAR_GET(native_render_readback_dump_address) != int32_t(kGrabGuestAddr)) {
+    return;
+  }
+  static std::atomic<uint32_t> dumped{0};
+  const uint32_t index = dumped.fetch_add(1);
+  if (index >= 24) {
+    return;
+  }
+  std::vector<uint8_t> bytes(size_t(RendererState::kBlurWidth) * RendererState::kBlurHeight * 4);
+  if (!GuestTryCopy(bytes.data(), base + kGrabGuestView, bytes.size())) {
+    return;
+  }
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::path("logs") / "readback_dumps";
+  std::filesystem::create_directories(dir, ec);
+  const uint64_t ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+  const std::string name = std::to_string(ms) + "_grab_" + std::to_string(index) + "_" + tag + ".bin";
+  if (std::FILE* out = std::fopen((dir / name).string().c_str(), "wb")) {
+    std::fwrite(bytes.data(), 1, bytes.size(), out);
+    std::fclose(out);
+    REXLOG_INFO("native-scene: photo grab target dumped ({}) -> {}", tag, name);
+  }
+}
+
 }  // namespace skate3::native_scene
 
 #else  // !(REX_HAS_D3D12 || REX_HAS_VULKAN)
 
 namespace skate3::native_scene {
+bool RestoreNativeGrab(uint8_t*) { return false; }
+void NsvGrabDone(uint8_t*) {}
+void DumpGrabTarget(uint8_t*, const char*) {}
 void Install() {}
 bool SceneFailed() { return false; }
 void ResetSceneFailure() {}

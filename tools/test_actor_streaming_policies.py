@@ -64,8 +64,13 @@ bool skate3_native_render_scene_dyn_gap_fill=true;
 #define REXCVAR_GET(n) (n)
 #define REXLOG_INFO(...) ((void)0)
 std::atomic<uint64_t> g_dyn_gap{0};
-struct DrawItem {uint32_t mesh=5,ctx=0;bool ropa=false,skinned=true,caster_bank=false;uint32_t char_family=2;uint8_t dbg_src=0;std::vector<float> bones=std::vector<float>(12);};
+struct DrawItem {uint32_t mesh=5,ctx=0;bool ropa=false,skinned=true,caster_bank=false,gap_filled=false;uint32_t char_family=2;uint8_t dbg_src=0;std::vector<float> bones=std::vector<float>(12);};
 struct FrameScene {uint64_t world_identity=2;std::vector<DrawItem> items;};
+uint8_t* base=nullptr;
+void ServeCharacterFill(uint8_t*,FrameScene& scene){scene.items.back().gap_filled=true;}
+#include <unordered_set>
+std::unordered_set<uint32_t> switching;
+bool FillOwnerSwitching(uint32_t owner){return switching.count(owner)!=0;}
 namespace skate3::native_entity {
 struct CtxInfo {uint32_t entity=0;bool view_live=false;};
 std::unordered_map<uint32_t,CtxInfo> live;
@@ -89,13 +94,64 @@ int main(){
   assert(f.items[1].ctx==20&&f.items[1].bones[3]==float(20+step));
  }
  f.items={item(10,10),item(20,30)};build(f);
- for(int step=1;step<=3;++step){f.items={item(20,float(30+step))};build(f);assert(f.items.size()==(step<=2?2:1));for(const auto&i:f.items)assert(i.dbg_src==11);}
+ for(int step=1;step<=3;++step){f.items={item(20,float(30+step))};build(f);assert(f.items.size()==(step<=2?2:1));for(const auto&i:f.items)assert(i.dbg_src==11);if(step<=2)assert(f.items[1].ctx==10&&f.items[1].gap_filled&&!f.items[0].gap_filled);}
+ // An owner that switched part sets this frame takes no fill (its old parts stay hidden).
+ switching.insert(1);f.items={item(10,80),item(20,80)};build(f);f.items={item(20,81)};build(f);
+ assert(f.items.size()==1&&f.items[0].ctx==20);switching.clear();
  f.items={item(10,40),item(20,40)};build(f);
  live[10]={3,true};f.items={item(10,50,true),item(20,41)};build(f);assert(f.items[0].bones[3]==50);
  f.world_identity=4;f.items={item(10,60,true)};build(f);assert(f.items.size()==1&&f.items[0].bones[3]==60);
  f.items={item(10,70)};build(f);live[10].view_live=false;f.items.clear();build(f);assert(f.items.empty());
  for(int i=0;i<10;++i)build(f);assert(tracked==0);
- puts("PASS actual publish fallback: shared mesh clones,2-real-frame cap, no duplicate, missing observations, owner recycle/despawn, world epoch and bounded retirement");
+ puts("PASS actual publish fallback: shared mesh clones,2-real-frame cap, no duplicate, missing observations, owner recycle/despawn, world epoch and bounded retirement, part-set switch");
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            self.compile(Path(temp), code)
+
+    def test_part_set_switch_tracker(self):
+        text = (ROOT / 'src/skate3_native_scene.cpp').read_text(encoding='utf8')
+        start = text.index('namespace {\nstruct FillSwitchTracker {')
+        end = text.index('\n}\n', text.index('static bool FillOwnerSwitching(')) + 3
+        code = r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <unordered_map>
+#include <vector>
+bool skate3_native_render_scene_fill_skip_switch=true;
+#define REXCVAR_GET(n) (n)
+std::atomic<uint64_t> g_char_fills_switched{0};
+struct DrawItem {uint32_t ctx=0,char_family=3;bool ropa=false,skinned=true,gap_filled=false;uint8_t dbg_src=1;std::vector<float> bones=std::vector<float>(12);};
+struct FrameScene {std::vector<DrawItem> items;};
+namespace skate3::native_entity {
+struct CtxInfo {uint32_t entity=0;bool view_live=true;};
+std::unordered_map<uint32_t,uint32_t> owner;
+bool LookupCtx(uint32_t ctx,CtxInfo* out){auto i=owner.find(ctx);if(i==owner.end())return false;out->entity=i->second;return true;}
+}
+'''+text[start:end]+r'''
+DrawItem part(uint32_t ctx){DrawItem i;i.ctx=ctx;return i;}
+int main(){
+ using skate3::native_entity::owner;
+ owner[100]=1;owner[101]=1;owner[200]=2;owner[201]=2;
+ FrameScene s;
+ // Frames 1-20: owner 1 draws its low set (100), owner 2 its body (200).
+ for(int f=1;f<=20;++f){s.items={part(100),part(200)};TrackPartSetSwitches(s);}
+ assert(!FillOwnerSwitching(1)&&!FillOwnerSwitching(2));
+ // Frame 21: owner 1 shows its high set (101), 100 vanished: switching for 4 frames.
+ s.items={part(101),part(200)};TrackPartSetSwitches(s);assert(FillOwnerSwitching(1));
+ for(int f=22;f<=25;++f){s.items={part(101),part(200)};TrackPartSetSwitches(s);assert(FillOwnerSwitching(1));}
+ s.items={part(101),part(200)};TrackPartSetSwitches(s);assert(!FillOwnerSwitching(1));
+ // Owner 2 missed 2 frames and came back: a capture miss, not a switch.
+ s.items={part(101)};TrackPartSetSwitches(s);TrackPartSetSwitches(s);
+ s.items={part(101),part(200)};TrackPartSetSwitches(s);assert(!FillOwnerSwitching(2));
+ // Fills and fill-tagged items never count as new parts.
+ DrawItem fill=part(201);fill.gap_filled=true;s.items={part(101),part(200),fill};TrackPartSetSwitches(s);
+ assert(!FillOwnerSwitching(2));
+ skate3_native_render_scene_fill_skip_switch=false;s.items={part(101),part(201)};TrackPartSetSwitches(s);
+ assert(!FillOwnerSwitching(2));
+ puts("PASS part-set switch: a new part set stops the owner's fills for 4 frames; capture misses and fills do not");
 }
 '''
         with tempfile.TemporaryDirectory() as temp:
@@ -129,7 +185,7 @@ inline uint32_t ServeInstancePalette(uint8_t*,uint32_t,float*,uint32_t){return 0
 #include <cstdint>
 #include <vector>
 namespace skate3::native_scene {
-struct DrawItem {uint32_t mesh=5,ctx=10,vb_obj=11,ib_obj=12,char_family=2;bool ropa=false,skinned=true,caster_bank=false,pending=false,retained=false;uint8_t dbg_src=1,rows_src=0;float world[16]{},char_rows[72]{};std::vector<float> bones=std::vector<float>(24);};
+struct DrawItem {uint32_t mesh=5,ctx=10,vb_obj=11,ib_obj=12,char_family=2;bool ropa=false,skinned=true,caster_bank=false,pending=false,retained=false,gap_filled=false;uint8_t dbg_src=1,rows_src=0;float world[16]{},char_rows[72]{};std::vector<float> bones=std::vector<float>(24);};
 struct FrameScene {uint64_t generation=0,world_identity=2;float cam_pos[3]{},view_proj[16]{};std::vector<DrawItem> items;};
 }
 ''')

@@ -43,6 +43,7 @@ REXCVAR_DECLARE(bool, skate3_native_render_scene_shadows);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_backface_cull);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_2d);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_splines);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_particles);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_quadlists);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_world_items);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_dynamic_items);
@@ -969,6 +970,9 @@ void DrawSceneContentSection() {
   REXCVAR_SET(skate3_native_render_scene_splines,
               CvarCheckbox("Neon splines", REXCVAR_GET(skate3_native_render_scene_splines),
                            "Waypoint arrows / marker beams"));
+  REXCVAR_SET(skate3_native_render_scene_particles,
+              CvarCheckbox("Particles", REXCVAR_GET(skate3_native_render_scene_particles),
+                           "Dirt, grass, leaves, pebbles, dust, manhole steam, camera flashes"));
 }
 
 void DrawPacingSection() {

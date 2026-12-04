@@ -14,6 +14,22 @@ DLC-style content package, laid out exactly like the retail map DLCs
   aud_wp_ambiences/nsv_*,      New San Van's painted ambience bed areas and
   aud_wp_emitters/nsv_*        sound zones, when tools/build_skate2_audio.py
                                has run (its vault_records.json; run it first)
+  characters_marquee/<model>   Skate 3's marquee characters with no playable
+                               record (Marc Johnson, Jake Brown, ...), under
+                               the character select's Other group ('ip')
+  livingworld_entities/<name>, the goal givers Skate 3 has no living-world
+  livingworld_models/<name>    character for (Jake Brown, Marc Johnson, Alex
+                               Chalmers; Slappy when the creator DLC is installed)
+  recipe/marquee/ped_<name>,   Skate 3's people peds as playable skaters (their
+  marquee/model/ped_<name>/,   livingworld.big recipes, models and textures as
+  marquee/texture/...          marquee characters, group 'nsv_peds': the character
+                               select's Pedestrians section, src/skate3_select_peds.cpp;
+                               bones renamed to the skater rig's, an ambient
+                               skater's board); mods/skate2/extra_skaters.txt
+                               lists every playable character the package adds
+  recipe/marquee/mike.recipe,  Mike without his held prop, built from
+  marquee/model/mike/...       marquee.big's mike_prop (as the creator DLC
+                               ships Slappy: recipe + model folder)
 
 Each fe_locations entry borrows a distinct retail locator; the game resolves it
 normally and then calls the teleport routine sub_828646E0 with the entry's
@@ -75,6 +91,11 @@ PLACEHOLDERS = [
     'Z_Ind_Spillway_Bottom', 'Z_Ind_TankerShip', 'Z_UN_CampusEntrance', 'Z_UN_CampusStart',
     'Z_UN_ClockTower', 'Z_UN_CommunitySkatePark', 'Z_UN_TrainingExterior', 'Z_UN_ResRoads',
     'Z_UN_observatory', 'Z_UN_LowerCampus', 'Z_UniversityMegaPark', 'Z_UN_StadiumCampus',
+    # Round 391: Skate 2's teleport locations (Danny Way drops, landmarks, pools) took the list past 36.
+    # Three of the four retail fe_locations locators left (Z_Waterfront kept spare).
+    'Z_SP_DT_Start', 'Z_SP_Ind_SP_Start', 'Z_SP_SkateParkStart2',
+    # Round 393: the Training Facility (location 40) takes the spare.
+    'Z_Waterfront',
 ]
 
 # Keys not derivable from known names (hashes observed in retail records).
@@ -95,6 +116,486 @@ A_ORDER_LISTING = 0x982BD1EAE2334504
 A_ZONE = 0x50D9293B818507EC
 PARENT_PORTCARVERTON = 0x1563E80F38121D85   # map_category of the retail districts
 PARENT_LOCATIONS_GROUP = 0xC1A9DBAA19B10CA7  # map_listing: the Locations list
+# Challenge Map S.K.A.T.E. (single player): filter under map_filter 'challengetypes', one listing per tab.
+SKATE_FILTER = 'nsv_skate'
+NSV_SKATE_PREFIX = 'nsv_skt_'                  # tools/skate2_skate_goals.PREFIX
+PARENT_CHALLENGE_TYPES = 0x389282220060CEC4    # map_filter challengetypes (parent of 'skate', 'ots')
+A_FILTER_GROUP = 0x1926B6BCBBB2221A            # map_filter: the challenge group its challenges descend from
+SKATE_LISTING_PARENTS = {'progression_active': 0xBD223BC46EF762C9, 'progression_all': 0xB4BE8E0E5B3EDED8,
+                         'progression_completed': 0x7DCC8D11D52D566F}
+SKATE_LISTING_ORDER = 2350                     # skateschool 2300 < S.K.A.T.E. < street 2400
+
+# Playable extras (user, round 374: "add all of the extra characters as playable skaters in the 'other'
+# section ... along with Cuz, Reda and the other extras"). The character select lists characters_marquee
+# records (skatercollections; layout: Text model recipe, Text name label, Bool, Bool, eSk8Characters, Bool);
+# the 'ip' group holds Cuz, Reda, Shingo, Seb, Steak, Isaac, Dem Bones and Dr Pepper. These are the marquee
+# characters with a full skater recipe (marquee.big data/content/recipe/marquee/<model>.recipe, "Skate
+# Character Recipe v6.0", board included) and a name label in LANGUAGE_*_Global but no characters_marquee
+# record. Each gets Cuz's shape: first Bool set, the CABC... Bool set (Cuz, Seb), no speech character (0, as
+# Isaac/Shingo/Dem Bones). src/skate3_nsv_menu.cpp (kExtraSkaters) keeps the same keys for the unlock filter.
+# Columns: collection (the key), model recipe, name label.
+T_SK8CHARACTER = 0x171FD6E20ABC7F33            # Sk8::Audio::eSk8Characters
+A_CHARACTER_LISTED = 0xCABC362B1B05CA19        # characters_marquee Bool: Cuz, Seb, the pro_skaters group
+PARENT_OTHER_SKATERS = 0xFD7539B2CF7C536A      # characters_marquee 'ip'
+PARENT_PRO_SKATERS = 0x36B84B9FDF61DE42        # characters_marquee 'pro_skaters'
+# User (round 376): Jake Brown, Alex Chalmers and Marc Johnson under Pro Skaters, the rest stay in Other. A pro's
+# layout copies Deerman's (the pro with no speech character): second Bool set too.
+EXTRA_PROS = ('marc_johnson', 'jake_brown', 'alex_chalmers')
+
+
+def skater_parent(collection):
+    if collection.startswith(PED_PREFIX):
+        return h64(PED_GROUP)
+    return PARENT_PRO_SKATERS if collection in EXTRA_PROS else PARENT_OTHER_SKATERS
+
+
+EXTRA_SKATERS = [('marc_johnson', 'nsv_marc_johnson', 'ID_COMMON_MARC_JOHNSON'),
+                 ('jake_brown', 'nsv_jake_brown', 'ID_COMMON_JAKE_BROWN'),
+                 ('alex_chalmers', 'alex_chalmers', 'ID_COMMON_ALEX_CHALMERS'),
+                 ('big_black', 'nsv_big_black', 'ID_COMMON_BIG_BLACK'),
+                 ('sammy', 'nsv_sammy', 'ID_COMMON_SAMMI'),
+                 # Key kept from round 374 (a save may hold it); the recipe is the derived 'mike' below.
+                 ('mike_prop', 'mike', 'ID_COMMON_MIKE')]
+# Recipes the package derives from marquee.big: name -> (source recipe, comps left out). User (round 375): Mike
+# had "some type of object floating between his legs". Skate 3 has Mike only as mike_prop, whose extra comp
+# over the plain variants (sammy vs sammy_prop) is Equipment: the held prop, on a bone skating leaves alone.
+# Like the creator DLC's Slappy, the package carries the recipe and its model folder (marquee/model/<name>/
+# <comp>/0x<arena id>.rx2); textures stay in marquee.big (Slappy uses base textures the same way).
+# Round 384 (user: Jake Brown's "strange shiny looking arms"): his and Marc Johnson's Arm normal maps are plain
+# RGB tangent maps (DXT5, alpha ~255) where character.default_skin reads X from alpha (tools/rx2_texture.py), so
+# the package carries copies of both recipes whose Arm normal map is re-encoded the way the skin shader reads it
+# (SKIN_NORMAL_FIX). Every derived recipe's model files and the re-encoded texture get fresh ids (PED_IDS: copies
+# must not share ids with their source; 'mike' shared mike_prop's before 384), and a derived name with no face
+# files in miscload.big gets its source's pair renamed (rename_abin).
+# Round 384b (user: "fix the other three"): Sammy, Big Black and Mike have the same fault in DXT1 maps (no alpha:
+# tools/rx2_texture.dxt1_rgb_to_skin_normal routes alpha to red in the fetch swizzle instead); Mike's held-prop
+# Accessory comp shares his arm map, so the fix covers every comp drawn with the skin material. Ray Barbee is left
+# as retail (user: he looks normal; his Arm also lists the shared skin map).
+DERIVED_MARQUEE = {'mike': ('mike_prop', ('Equipment',)),
+                   'nsv_jake_brown': ('jake_brown', ()),
+                   'nsv_marc_johnson': ('marc_johnson', ()),
+                   'nsv_sammy': ('sammy', ()),
+                   'nsv_big_black': ('big_black', ())}
+SKIN_NORMAL_FIX = ('nsv_jake_brown', 'nsv_marc_johnson', 'nsv_sammy', 'nsv_big_black', 'mike')
+SKIN_MATERIAL = 'character.default_skin'
+
+# Goal givers (user, round 379; HANDOFF 'givers'). Four Skate 2 goals name sign-up characters Skate 3 has no
+# living-world record for (livingworld_entities keys = h64 of the name): Jake Brown (film 4f01), Marc Johnson
+# (film 4g01), Alex Chalmers (film 4n01, Lucas Puig's second giver) and Slappy (FTL 1a07); the goals builder
+# dropped those spawn lists (spawn_known), Lucas Puig's with them. Each gets Busenitz's pair: livingworld_entities
+# (32-byte layout: RefSpec livingworld_models/<name>, display name at +24; Text model name, RefSpec A to
+# 53E332F67B8124B2/1639CBC9A68E92FE as every pro, RefSpec group: 'pro' 77B72D6A2E04105E, or Cuz's 13C62AAEF214349D
+# for Slappy) and livingworld_models (8-byte layout: Text marquee recipe, speech character 0 as Isaac). A giver is
+# added only when its marquee recipe exists: marquee.big for the three pros, a retail DLC package for Slappy (the
+# creator DLC's 'slappy'); build_skate2_goals keeps exactly these spawns (giver_character_keys).
+LW_ENTITIES = 0x60D703C77CAB1631             # h64('livingworld_entities')
+LW_MODELS = 0x4E740A6670F241A7               # h64('livingworld_models')
+LW_PARENT = 0x66F08967879F825C               # both classes' parent of Busenitz, Dyrdek, Cuz, Freeway
+A_LW_MODEL_NAME = 0x942AB8AEE4B414ED
+A_LW_REF = 0x00367B8F33E79C43
+A_LW_GROUP = 0xE356ED00ABF1D7F0
+LW_REF_TARGET = (0x53E332F67B8124B2, 0x1639CBC9A68E92FE)
+LW_GROUP_CLASS = 0xF4C9F7FF78B8F653
+LW_GROUP_PRO, LW_GROUP_CUZ = 0x77B72D6A2E04105E, 0x13C62AAEF214349D
+GIVER_CHARACTERS = [('jake_brown', 'Jake Brown', 'nsv_jake_brown', LW_GROUP_PRO),
+                    ('marc_johnson', 'Marc Johnson', 'nsv_marc_johnson', LW_GROUP_PRO),
+                    ('alex_chalmers', 'Alex Chalmers', 'alex_chalmers', LW_GROUP_PRO),
+                    ('slappy', 'Slappy', 'slappy', LW_GROUP_CUZ)]
+CONTENT_DIR = Path('0000000000000000') / f'{TITLE_ID:08X}' / '00000002'
+
+# Peds as playable skaters (user, round 380: "add the peds as skaters too"; later in a section of their own).
+# livingworld.big's people recipes (data/content/recipe/livingworld/male_*/female_*: a whole-body Rostral comp and
+# Hair, the same recipe format as marquee.big) become marquee characters 'ped_<name>': the recipe under the new
+# name, the model files at marquee/model/ped_<name>/<comp>/, and every texture they name that marquee.big lacks at
+# marquee/texture/ (the marquee loader reads textures only there). Pilot (round 380) under Other Skaters; since
+# round 383 a section of their own (PED_GROUP below).
+PED_PREFIX = 'ped_'
+# Ped models name their bones after the pedestrian rig; drawn with the marquee skater rig, bones it lacks get no
+# pose and stretch (round 382: faces and hands in ribbons). Every ped model's own bone table names exactly these
+# six extra bones (all shared bones carry the same inverse bind matrices in both rigs), remapped by
+# tools/rx2_bones.remap: the face bones fold into Head; Jaw too, because the marquee jaw sits 4.4 cm in front of
+# the ped jaw (the face rig would push the ped's chin out), so ped mouths stay shut; the thumbs (oriented like the
+# hand in the ped rig) become the marquee thumbs with the marquee rig's inverse binds (joints 2.4 cm apart), so
+# they bend with the skater's grabs.
+PED_BONE_TARGETS = {'eyelids': 'Head', 'headend': 'Head', 'eyebrow': 'Head', 'mouth': 'Head', 'jaw': 'Head',
+                    'lefthandthumb': 'LeftHandThumb1', 'righthandthumb': 'RightHandThumb1'}
+# A model whose name table has no room for the longer thumb names (male_securityguard_3's second Rostral: one
+# spare byte, and no face bones to fold) folds its thumbs into the hands instead.
+PED_THUMBS_TO_HANDS = {'lefthandthumb': 'LeftHand', 'righthandthumb': 'RightHand'}
+RIG_SOURCE = 'cuz'  # marquee character whose model files give the marquee rig's inverse bind matrices
+# Shoe soles (round 385; user: peds "look like their shoes are not quite touching the board"). The foot bones bind
+# exactly like the pros', but the ped shoe meshes sit at their own heights: bind-pose sole level
+# (rx2_bones.sole_level) -13.3 to +9.4 mm over the 98 Skate 3 and Skate 2 ped bodies (Skater Dude 2/3 +7.5/+8.7,
+# Businessman 1 +7.0; Businessman 3, Worker 6 -13.3 into the deck), the pros' Feet files median +1.1 mm (most
+# 0-3). Each ped body file whose soles are off by more than PED_SOLE_TOLERANCE gets its foot and toe bones' inverse
+# binds moved (rx2_bones.lower_bones) so its soles sit at the pros' median; the mesh is untouched, the ankle
+# blend takes the few millimetres. tools/test_extra_skaters.py re-measures the pros' median and every packaged body.
+PED_SOLE_TARGET = 0.0011
+PED_SOLE_TOLERANCE = 0.0015
+PED_FOOT_BONES = frozenset({'leftfoot', 'lefttoebase', 'rightfoot', 'righttoebase'})
+# Peds carry no board: each gets an ambient skater's SkateBoard comp (recipe bytes + model files), in turn.
+PED_BOARDS = tuple(f'ai_skater_{i:02d}' for i in range(1, 10))
+# PED_IDS (round 383c): every packaged ped model file is a copy (of a living-world ped's or a donor board's), and
+# two loaded files exporting the same ids share the game's records (the select screen crashed on Teen 1 straight
+# after Skater Girl 3: same donor board). Like retail's *_prop copies, each copy gets fresh ids: file name (arena
+# id), the file's arena/export/name ids (tools/rx2_ids.py) and the recipe's model and LOD ids, all from fresh_id.
+
+
+def fresh_id(salt, kind, old, bits):
+    """A stable new id for old under salt (h64 of the three), never 0 and never all ones."""
+    value = h64(f'{salt}:{kind}:{old:016x}') & ((1 << bits) - 1)
+    return value if value not in (0, (1 << bits) - 1) else value ^ 1
+# Their own section (user, round 382: "give them their own section"; round 383): the peds' records sit under a
+# characters_marquee group of their own, a sibling of 'pro_skaters' and 'ip' under the root 'default' with the
+# groups' shape (no attributes, zero layout); src/skate3_select_peds.cpp lists that group as the character
+# select's last section, headed by PED_SECTION_LABEL.
+PED_GROUP = 'nsv_peds'
+# Skate 2's peds (user, round 384: "add the Skate 2 peds now too, of all types"): its own people models (other
+# ids and meshes than Skate 3's same-named peds), as tools/build_skate2_livingworld.py prepared them for New San
+# Van (mods/skate2/livingworld-v1/loose: recipe/nsv_s2_livingworld/nsv_s2_<name>.recipe, models and textures
+# under nsv_s2_livingworld/), packaged like Skate 3's as 'ped_s2_<name>' ('<display> (Skate 2)').
+PED_S2 = 's2_'
+PED_SECTION_LABEL = 'ID_NSV_PEDS'
+PED_SECTION_TEXT = 'Pedestrians:'       # as the retail headers: 'Pro Skaters:', 'Other Skaters:'
+SKATER_ROOT = 0xD7EDBD362D7D2152        # characters_marquee 'default', the groups' parent
+PED_KINDS = {'adult': ('Man', 'Woman'), 'business': ('Businessman', 'Businesswoman'), 'granny': ('Granny', 'Granny'),
+             'bum': ('Bum', 'Bum'), 'jock': ('Jock', 'Jock'), 'securityguard': ('Security Guard', 'Security Guard'),
+             'skater': ('Skater Dude', 'Skater Girl'), 'teenager': ('Teen', 'Teen Girl'),
+             'tourist': ('Tourist', 'Tourist Lady'), 'worker': ('Worker', 'Worker'),
+             'ambassadors': ('Ambassador', 'Ambassador')}
+
+
+def ped_display(name):
+    """'male_business_2' -> 'Businessman 2'; 'male_ambassadors_big' -> 'Ambassador (Big)'; Skate 2's peds
+    ('s2_male_skater_1') -> 'Skater Dude 1 (Skate 2)'."""
+    if name.startswith(PED_S2):
+        return ped_display(name[len(PED_S2):]) + ' (Skate 2)'
+    gender, kind, *rest = name.split('_')
+    base = PED_KINDS.get(kind, (kind.title(), kind.title()))[gender == 'female']
+    tail = ' '.join(rest)
+    return f'{base} {tail}' if tail.isdigit() else f'{base} ({tail.title()})' if tail else base
+
+
+def ped_label(name):
+    return 'ID_NSV_PED_' + name.upper()
+
+
+def ped_marquee_files(game_data):
+    """{ped name: [(path, bytes)]} for livingworld.big's people peds as marquee characters, and the shared textures
+    as ('textures', [(path, bytes)]). Empty without the archives."""
+    import marquee_recipe
+    import world_archive
+    lw_path = Path(game_data) / 'content' / 'livingworld.big'
+    mq_path = Path(game_data) / 'content' / 'marquee.big'
+    if not lw_path.is_file() or not mq_path.is_file():
+        return {}
+    lw = lw_path.read_bytes()
+    stored = {e.name: e for e in world_archive.entries(lw)}
+    marquee_textures = {e.name.rsplit('/', 1)[1] for e in world_archive.entries(mq_path.read_bytes())
+                        if e.name.startswith('data/content/marquee/texture/')}
+
+    def payload(entry):
+        # Either chunkref layout (livingworld.big has stored-block chunks the world_archive reader rejects).
+        import skate2_goal_intros
+        return skate2_goal_intros.decode_payload(lw[entry.offset:entry.offset + entry.size])
+
+    # Face rig files: a marquee character needs data/anim/facebinds/<name>.abin and data/anim/faces/<name>.abin
+    # (miscload.big has them for every marquee character, the retail DLCs ship their own; round 380's peds had
+    # none and the select screen fell back to a default skater). Peds have no face rig, so each gets the
+    # create-a-character pair of its gender (CAC_male / CAC_female).
+    misc_path = Path(game_data) / 'big' / 'miscload.big'
+    if not misc_path.is_file():
+        return {}
+    misc = misc_path.read_bytes()
+    misc_stored = {e.name: e for e in world_archive.entries(misc)}
+
+    def misc_payload(name):
+        import skate2_goal_intros
+        e = misc_stored[name]
+        return skate2_goal_intros.decode_payload(misc[e.offset:e.offset + e.size])
+
+    face_files = {g: {kind: misc_payload(f'data/anim/{kind}/CAC_{g}.abin') for kind in ('facebinds', 'faces')}
+                  for g in ('male', 'female')}
+
+    import rx2_bones
+    import rx2_ids
+    import skate2_scene_anims as anims
+    skeleton = anims.Skeleton(anims.Abin(misc_payload('data/anim/MarqueeSkeletonPres.abin')).chunk(anims.SKELETON))
+    rig_bones = {n.lower() for n in skeleton.names}
+    mq = mq_path.read_bytes()
+    mq_stored = {e.name: e for e in world_archive.entries(mq)}
+
+    def mq_payload(name):
+        e = mq_stored[name]
+        return world_archive.decode_archive_payload(mq[e.offset:e.offset + e.size])
+
+    rig = {}
+    wanted = {t.lower() for t in PED_BONE_TARGETS.values()}
+    for path in sorted(mq_stored):
+        if path.startswith(f'data/content/marquee/model/{RIG_SOURCE}/'):
+            for bone, matrix in rx2_bones.bones(mq_payload(path)):
+                first = rig.setdefault(bone.lower(), matrix)
+                if bone.lower() in wanted and max(abs(a - b) for a, b in zip(
+                        struct.unpack('>16f', first), struct.unpack('>16f', matrix))) > 1e-4:
+                    raise ValueError(f'{RIG_SOURCE}: {bone} has two inverse bind matrices')
+    if not wanted <= set(rig):
+        raise ValueError(f'{RIG_SOURCE}: no inverse bind matrix for {sorted(wanted - set(rig))}')
+
+    def ped_model(name, data):
+        try:
+            data = rx2_bones.remap(data, PED_BONE_TARGETS, rig)
+        except rx2_bones.NoRoom:
+            data = rx2_bones.remap(data, PED_BONE_TARGETS | PED_THUMBS_TO_HANDS, rig)
+        stray = [b for b, _ in rx2_bones.bones(data) if b.lower() not in rig_bones]
+        if stray:
+            raise ValueError(f'{name}: bones {stray} not in the marquee rig')
+        if PED_FOOT_BONES <= {b.lower() for b, _ in rx2_bones.bones(data)}:
+            sole = rx2_bones.sole_level(data)
+            if sole is not None and abs(sole - PED_SOLE_TARGET) > PED_SOLE_TOLERANCE:
+                data = rx2_bones.lower_bones(data, PED_FOOT_BONES, sole - PED_SOLE_TARGET)
+        return data
+
+    boards = []
+    for donor in PED_BOARDS:
+        comp = [c for c in marquee_recipe.parse(mq_payload(f'data/content/recipe/marquee/{donor}.recipe')).comps
+                if c.name == 'SkateBoard']
+        if len(comp) != 1:
+            raise ValueError(f'{donor}: {len(comp)} SkateBoard comps')
+        boards.append((comp[0], [(a, mq_payload(f'data/content/marquee/model/{donor}/SkateBoard/0x{a:016x}.rx2'))
+                                 for a in comp[0].arenas]))
+
+    # Sources: (key prefix, {name: recipe bytes}, model file lookup, texture file lookup).
+    sources = []
+    prefix = 'data/content/recipe/livingworld/'
+    s3_recipes = {path[len(prefix):-7]: path for path in stored
+                  if path.startswith(prefix) and path.endswith('.recipe')}
+    sources.append(('', {n: (lambda p=p: payload(stored[p])) for n, p in s3_recipes.items()},
+                    lambda n, comp, a: (lambda e: payload(e) if e else None)(
+                        stored.get(f'data/content/livingworld/model/{n}/{comp}/0x{a:016x}.rx2')),
+                    lambda f: (lambda e: payload(e) if e else None)(stored.get(f'data/content/livingworld/texture/{f}'))))
+    loose = Path(game_data).parent.parent / 'mods' / 'skate2' / 'livingworld-v1'
+    if (loose / 'LIVINGWORLD_COMPLETE_V1').is_file():
+        base = loose / 'loose' / 'data' / 'content'
+        s2_recipes = {p.name[len('nsv_s2_'):-7]: p for p in (base / 'recipe' / 'nsv_s2_livingworld').glob('nsv_s2_*.recipe')}
+
+        def s2_file(path):
+            return path.read_bytes() if path.is_file() else None
+        sources.append((PED_S2, {n: (lambda p=p: p.read_bytes()) for n, p in s2_recipes.items()},
+                        lambda n, comp, a: s2_file(base / 'nsv_s2_livingworld' / 'model' / f'nsv_s2_{n}' / comp /
+                                                   f'0x{a:016x}.rx2'),
+                        lambda f: s2_file(base / 'nsv_s2_livingworld' / 'texture' / f)))
+
+    out, textures = {}, {}
+    for key_prefix, recipes, model_file, texture_file in sources:
+      for source_name in sorted(recipes):
+        if not source_name.startswith(('male_', 'female_')):
+            continue
+        name = key_prefix + source_name
+        recipe = marquee_recipe.derive(recipes[source_name](), PED_PREFIX + name, (), strict=not key_prefix)
+        if any(c.name == 'SkateBoard' for c in recipe.comps):
+            raise ValueError(f'{name}: the ped recipe has a SkateBoard comp already')
+        board, board_files = boards[len(out) % len(boards)]
+        recipe.comps.append(board)
+        models = []
+        for i, comp in enumerate(recipe.comps):
+            if comp is board:
+                sources = dict(board_files)
+            else:
+                sources = {}
+                for arena in comp.arenas:
+                    part = model_file(source_name, comp.name, arena)
+                    if part is None:
+                        raise ValueError(f'{name}: no model file for {comp.name} 0x{arena:016x}')
+                    sources[arena] = ped_model(f'{name}/{comp.name}/0x{arena:016x}', part)
+            # Fresh ids for every model file and the comp naming them (PED_IDS).
+            salt = f'{PED_PREFIX}{name}/{comp.name}'
+            arena_ids = {a: fresh_id(salt, 'arena', a, 64) for a in sources}
+            lod_map = {}
+            for arena, data in sources.items():
+                data, ids = rx2_ids.reid(data, arena, arena_ids[arena], lambda old, bits: fresh_id(salt, 'id', old, bits))
+                lod_map.update({old: new for old, new in ids.items()})
+                models.append((f'data/content/marquee/model/{PED_PREFIX}{name}/{comp.name}/0x{arena_ids[arena]:016x}.rx2',
+                               data))
+            recipe.comps[i] = marquee_recipe.reid_comp(comp, lambda old: fresh_id(salt, 'model', old, 64), lod_map,
+                                                       arena_ids)
+            for lod, arena in marquee_recipe.lod_ids(recipe.comps[i]):
+                lods = [i2 for i2, t in rx2_ids.exports(dict(models)[
+                    f'data/content/marquee/model/{PED_PREFIX}{name}/{comp.name}/0x{arena:016x}.rx2']) if t == rx2_ids.LOD]
+                if lods != [lod]:
+                    raise ValueError(f'{salt}: recipe LOD id {lod:016x} does not match its file ({lods})')
+        files = [(f'data/content/recipe/marquee/{PED_PREFIX}{name}.recipe', marquee_recipe.build(recipe))] + models
+        for comp in recipe.comps:
+            if comp.name == 'SkateBoard':
+                continue
+            for texture in comp.textures:
+                file = f'0x{texture:016x}.rx2'
+                if file in marquee_textures or file in textures:
+                    continue
+                source = texture_file(file)
+                if source is not None:
+                    textures[file] = source
+        # The create-a-character pair under the ped's own name (round 384: as retail names every character's face
+        # files and chunks after it; 30 copies all named cac_male shared the player's face assets).
+        gender = 'female' if source_name.startswith('female_') else 'male'
+        files += [(f'data/anim/{kind}/{PED_PREFIX}{name}.abin', rename_abin(data, f'cac_{gender}', PED_PREFIX + name))
+                  for kind, data in face_files[gender].items()]
+        out[name] = files
+    if out:
+        out['textures'] = [(f'data/content/marquee/texture/{f}', d) for f, d in sorted(textures.items())]
+    return out
+
+
+# Clothing tints (round 383c; user: "the pedestrians have all-black clothing"). Ped bodies use
+# character.livingworld_pedestrians_stamp: the diffuse texture's red and blue channels mask two tints
+# (i_colorize_red / i_colorize_blue; alpha keeps the texture's own colour). The living-world spawner
+# (sub_827B4170) picks one random index into the ped's livingworld_models palettes Colors1 (red mask) and Colors2
+# (blue mask), 10 Vector4 each; a marquee character gets no tint, so the masks render black. The package lists
+# each ped's diffuse texture with one palette index (fixed per ped, h64 of its key; the spawner too uses one index
+# for both palettes) in mods/skate2/ped_tints.txt; the native renderer uses them when a stamp draw arrives with
+# both tints zero (src/skate3_native_scene.cpp). Peds without palettes (the security guards, Tourist Lady 3) get
+# the spawner's zero vector in the world as well, so they are left out.
+A_COLORS1 = 0xDF76D7D773857EDB  # h64('Colors1'), Attrib::Types::Vector4 array
+A_COLORS2 = 0x12026E2EED18CC8D  # h64('Colors2')
+
+
+def ped_palettes(game_data):
+    """{living-world recipe name: (Colors1, Colors2)} from db.big's livingworld_models records (empty without)."""
+    import build_skate2_goals as goals
+    db_big = Path(game_data) / 'big' / 'db.big'
+    if not db_big.is_file():
+        return {}
+    db = goals.read_archive(db_big, lambda n: n.startswith('data/db/skatercollections.'))
+    src = goals.vault_pair(db, 'data/db/skatercollections', 's3:skatercollections')
+    ptrs = dict(src.bin_ptrs)
+    out = {}
+    for (cls, _), r in src.records.items():
+        if cls != h64('livingworld_models') or r.layout is None or r.layout not in ptrs:
+            continue
+        lists = {}
+        for e in r.entries:
+            if e.key in (A_COLORS1, A_COLORS2) and e.target is not None and e.flags & 0x0200:
+                n, _, size = struct.unpack_from('>HHH', src.bin, e.target)
+                if size != 16:
+                    raise ValueError(f'{src.string(ptrs[r.layout])}: palette element size {size}')
+                lists[e.key] = [struct.unpack_from('>4f', src.bin, e.target + 16 + 16 * i) for i in range(n)]
+        if A_COLORS1 in lists and A_COLORS2 in lists:
+            out[src.string(ptrs[r.layout])] = (lists[A_COLORS1], lists[A_COLORS2])
+    # Skate 2's peds: the prepared livingworld_models records (layout recipe 'nsv_s2_<name>').
+    for r in livingworld_records(Path(game_data).parent.parent):
+        if r['class'] != 'livingworld_models' or not r['layout'] or not r['layout']['pointers']:
+            continue
+        recipe = r['layout']['pointers'][0]['string']
+        lists = {}
+        for e in r['entries']:
+            key = int(e['key'], 16)
+            if key in (A_COLORS1, A_COLORS2) and e['flags'] & 0x0200:
+                raw = bytes.fromhex(e['data'])
+                n, _, size = struct.unpack_from('>HHH', raw, 0)
+                if size != 16:
+                    raise ValueError(f'{recipe}: palette element size {size}')
+                lists[key] = [struct.unpack_from('>4f', raw, 16 + 16 * i) for i in range(n)]
+        if recipe.startswith('nsv_s2_') and A_COLORS1 in lists and A_COLORS2 in lists:
+            out[PED_S2 + recipe[len('nsv_s2_'):]] = (lists[A_COLORS1], lists[A_COLORS2])
+    return out
+
+
+def ped_tint_lines(peds, palettes):
+    """mods/skate2/ped_tints.txt: '<diffuse texture id> r g b a r g b a  # ped' per ped body/hair diffuse."""
+    import marquee_recipe
+    lines, seen = [], set()
+    for name in sorted(peds):
+        if name == 'textures' or name not in palettes:
+            continue
+        red, blue = (p[h64(PED_PREFIX + name) % len(p)] for p in palettes[name])
+        files = dict(peds[name])
+        recipe = marquee_recipe.parse(files[f'data/content/recipe/marquee/{PED_PREFIX}{name}.recipe'])
+        for comp in recipe.comps:
+            if comp.name == 'SkateBoard':
+                continue
+            for channel, texture in marquee_recipe.channels(comp):
+                if channel == 'diffuse' and texture not in seen:
+                    seen.add(texture)
+                    lines.append(f'{texture:016X} ' + ' '.join(f'{v:.6f}' for v in (*red, *blue)) + f'  # {name}')
+    return lines
+
+
+def rename_abin(data, old, new):
+    """An abin with its header name (+0x10) and every chunk named old renamed to new (names are packed: see
+    skate2_scene_anims.pack_name; up to 30 characters)."""
+    import skate2_scene_anims as anims
+    a = anims.Abin(data)
+    if anims.unpack_name(struct.unpack_from('>5I', a.header, 0x10)) != old:
+        raise ValueError(f'abin header is not named {old}')
+    header = bytearray(a.header)
+    struct.pack_into('>5I', header, 0x10, *anims.pack_name(new))
+    a.header = bytes(header)
+    for c in a.chunks:
+        if anims.chunk_name(c[1]) == old:
+            c[1] = anims.renamed(c[1], new)
+    return a.build()
+
+
+def ped_skaters(peds):
+    """(collection, recipe, label) rows for the peds ped_marquee_files built."""
+    return [(PED_PREFIX + n, PED_PREFIX + n, ped_label(n)) for n in sorted(peds) if n != 'textures']
+
+
+def extra_skater_lines(skaters):
+    """mods/skate2/extra_skaters.txt: the characters_marquee keys the unlock filter passes (src/skate3_nsv_menu.cpp)."""
+    return [f'{h64(c):016X} {c}' for c, _, _ in skaters]
+
+
+def dlc_archive_names(path):
+    """Entry names of a DLC-family EB3 archive (0x00500600), from its header and name tables only."""
+    with Path(path).open('rb') as f:
+        head = f.read(48)
+        if len(head) < 48 or head[:4] != b'EB\0\3':
+            return []
+        _, count, family, names_at, names_size, meta = struct.unpack_from('>4s5I', head, 0)
+        if family != 0x00500600:
+            return []
+        f.seek(0)
+        data = f.read(names_at + names_size)
+    width, dwidth, ndirs = meta >> 24, (meta >> 16) & 255, meta & 0xFFFF
+    dirs_at = align(names_at + count * width, 16)
+    dirs = [data[dirs_at + i * dwidth:dirs_at + (i + 1) * dwidth].split(b'\0', 1)[0].decode('ascii')
+            for i in range(ndirs)]
+    out = []
+    for i in range(count):
+        slot = data[names_at + i * width:names_at + (i + 1) * width]
+        out.append(dirs[struct.unpack_from('>H', slot)[0]] + '/' + slot[2:].split(b'\0', 1)[0].decode('ascii'))
+    return out
+
+
+def marquee_recipe_names(root):
+    """Marquee recipe names available to the game: marquee.big plus installed DLC packages (not ours)."""
+    import world_archive
+    names = set()
+    marquee = Path(root) / 'game' / 'data' / 'content' / 'marquee.big'
+    prefix = 'data/content/recipe/marquee/'
+    if marquee.is_file():
+        names |= {e.name[len(prefix):-7] for e in world_archive.entries(marquee.read_bytes())
+                  if e.name.startswith(prefix) and e.name.endswith('.recipe')}
+    content = Path(root) / CONTENT_DIR
+    for archive in sorted(content.glob('*/*.big')) if content.is_dir() else []:
+        if archive.parent.name == PACKAGE_DIR:
+            continue
+        names |= {n[len(prefix):-7] for n in dlc_archive_names(archive)
+                  if n.startswith(prefix) and n.endswith('.recipe')}
+    return names
+
+
+def giver_characters(root):
+    """GIVER_CHARACTERS whose marquee recipe this install has."""
+    if root is None:
+        return []
+    names = marquee_recipe_names(root)
+    return [g for g in GIVER_CHARACTERS if DERIVED_MARQUEE.get(g[2], (g[2],))[0] in names]
+
+
+def giver_character_keys(root):
+    """(class, collection) of the living-world characters the package adds, for the goals builder's spawn check."""
+    return {(LW_ENTITIES, h64(g[0])) for g in giver_characters(root)}
 
 
 def align(n, a):
@@ -239,7 +740,99 @@ class Vault:
         return bytes(vlt), bytes(binf)
 
 
-def build_vault(spawns, extra=()):
+def cloth_path(lod_id):
+    """A LOD's cloth simulation file as the game asks for it ('0x%llx', no zero padding)."""
+    return f'data/ropa2/0x{lod_id:x}.r2b'
+
+
+def derived_marquee_files(game_data):
+    """{recipe name: [(path, bytes)]} for DERIVED_MARQUEE, from <game data>/content/marquee.big (decoded)."""
+    import marquee_recipe
+    import world_archive
+    archive = Path(game_data) / 'content' / 'marquee.big'
+    if not archive.is_file():
+        return {}
+    data = archive.read_bytes()
+    stored = {e.name: e for e in world_archive.entries(data)}
+    import rx2_ids
+    import rx2_texture
+    import skate2_goal_intros
+
+    def payload(path):
+        # Either chunkref layout (texture entries have stored-block chunks the world_archive reader rejects).
+        e = stored[path]
+        return skate2_goal_intros.decode_payload(data[e.offset:e.offset + e.size])
+
+    misc_path = Path(game_data) / 'big' / 'miscload.big'
+    misc = misc_path.read_bytes() if misc_path.is_file() else b''
+    misc_stored = {e.name: e for e in world_archive.entries(misc)} if misc else {}
+    out = {}
+    for name, (source, drop) in DERIVED_MARQUEE.items():
+        if f'data/content/recipe/marquee/{source}.recipe' not in stored:
+            continue
+        recipe = marquee_recipe.derive(payload(f'data/content/recipe/marquee/{source}.recipe'), name, drop)
+        files, models, fixed = [], [], {}
+        for i, comp in enumerate(recipe.comps):
+            salt = f'{name}/{comp.name}'
+            sources = {}
+            for arena in comp.arenas:
+                path = f'data/content/marquee/model/{source}/{comp.name}/0x{arena:016x}.rx2'
+                if path not in stored:
+                    raise ValueError(f'{source}: no model file for {comp.name} 0x{arena:016x}')
+                sources[arena] = payload(path)
+            arena_ids = {a: fresh_id(salt, 'arena', a, 64) for a in sources}
+            lod_map = {}
+            for arena, model in sources.items():
+                model, ids = rx2_ids.reid(model, arena, arena_ids[arena], lambda old, bits: fresh_id(salt, 'id', old, bits))
+                lod_map.update(ids)
+                models.append((f'data/content/marquee/model/{name}/{comp.name}/0x{arena_ids[arena]:016x}.rx2', model))
+            source_comp = comp
+            comp = marquee_recipe.reid_comp(comp, lambda old: fresh_id(salt, 'model', old, 64), lod_map, arena_ids)
+            # Cloth: Skate 3 reads a garment's cloth simulation from data/ropa2/0x<LOD id>.r2b (miscload.big; the
+            # file names no id inside), in play only - the select screen draws without it. A fresh LOD id needs its
+            # own copy, as retail's _prop copies and the creator DLC's skaters ship theirs (round 388, user: Marc
+            # Johnson showed on the select screen but played as the generic skater; Jake Brown's and Mike's Torso
+            # and Sammy's Hair the same). The game names the file '0x%llx' (log 478 asked for
+            # 'ropa2\0x3c4d92beddd7265.r2b'), unlike model files ('0x%016llx'): no zero padding.
+            for (old_lod, _), (new_lod, _) in zip(marquee_recipe.lod_ids(source_comp), marquee_recipe.lod_ids(comp)):
+                cloth = cloth_path(old_lod)
+                if cloth in misc_stored:
+                    e = misc_stored[cloth]
+                    files.append((cloth_path(new_lod),
+                                  skate2_goal_intros.decode_payload(misc[e.offset:e.offset + e.size])))
+            if name in SKIN_NORMAL_FIX and SKIN_MATERIAL.encode() in next(iter(sources.values()), b''):
+                for old in sorted({t for ch, t in marquee_recipe.channels(comp) if ch == 'normal'}):
+                    if old not in fixed:
+                        texture = payload(f'data/content/marquee/texture/0x{old:016x}.rx2')
+                        if not rx2_texture.rgb_skin_normal(texture):
+                            continue  # already X-in-alpha (the shared skin maps)
+                        if rx2_texture.texture_format(texture)[0] == rx2_texture.DXT5:
+                            texture = rx2_texture.dxt5_rgb_to_skin_normal(texture)
+                        else:
+                            texture = rx2_texture.dxt1_rgb_to_skin_normal(texture)
+                        new = (fresh_id(name, 'texture', old, 32) << 32) | (old & 0xFFFFFFFF)
+                        files.append((f'data/content/marquee/texture/0x{new:016x}.rx2', rx2_ids.reid_texture(
+                            texture, new, lambda o, bits: fresh_id(name, 'texture-arena', o, bits))))
+                        fixed[old] = new
+                    comp = marquee_recipe.retexture_comp(comp, {old: fixed[old]})
+            recipe.comps[i] = comp
+        files.insert(0, (f'data/content/recipe/marquee/{name}.recipe', marquee_recipe.build(recipe)))
+        files += models
+        for kind in ('facebinds', 'faces'):
+            if misc_stored and f'data/anim/{kind}/{name}.abin' not in misc_stored:
+                e = misc_stored[f'data/anim/{kind}/{source}.abin']
+                face = skate2_goal_intros.decode_payload(misc[e.offset:e.offset + e.size])
+                files.append((f'data/anim/{kind}/{name}.abin', rename_abin(face, source, name)))
+        out[name] = files
+    return out
+
+
+def playable_skaters(derived):
+    """EXTRA_SKATERS whose recipe is in marquee.big or derived here (a record naming a missing recipe is left out)."""
+    return [s for s in EXTRA_SKATERS if s[1] not in DERIVED_MARQUEE or s[1] in derived]
+
+
+def build_vault(spawns, extra=(), skaters=EXTRA_SKATERS, givers=()):
     v = Vault('dlc_' + PACK)
     world_key = h64(WORLD)
 
@@ -269,6 +862,48 @@ def build_vault(spawns, extra=()):
     v.record('map_listing', LISTING, PARENT_LOCATIONS_GROUP, [T_REFSPEC, T_INT16], [
         (h64('Listing'), 0, 0x0800, ref),
         (A_ORDER_LISTING, 1, 0x4000, (LISTING_ORDER & 0xFFFF) << 16)])
+
+    # S.K.A.T.E. in the Challenge Map (user, logs 385-387): Skate 3 lists S.K.A.T.E. only online
+    # (map_listing online_competitive_skate); its single-player tabs (progression_active/all/completed_<type>)
+    # have none, so New San Van's Skate 2 S.K.A.T.E. games never showed. A filter of our own (Skate 3's
+    # 'skate' one with a name check, so Skate 3's own S.K.A.T.E. games stay unlisted on Skate 3 maps as in
+    # retail) and the three listings, ordered between Skate School (2300) and Street (2400).
+    skate_lua = ('do\n\tif( item.ClassKey == Attrib.ClassName.challenges )then\n'
+                 '\t\tif( item.GlobalData.ChallengeType == Challenge.eChallengeTypes.SKATE and\n'
+                 f'\t\t\tstring.sub( item.Name, 1, {len(NSV_SKATE_PREFIX)} ) == "{NSV_SKATE_PREFIX}" )then\n'
+                 '\t\t\treturn true;\n\t\tend\n'
+                 '\telseif( item.ClassKey == Attrib.ClassName.map_commands ) then\n'
+                 '\t\treturn true;\n\tend\n\t\n\treturn false;\nend;')
+    v.record('map_filter', SKATE_FILTER, PARENT_CHALLENGE_TYPES, [T_TEXT, T_REFSPEC, T_LUAFILTER], [
+        (h64('Name'), 0, 0x4000, v.string(SKATE_FILTER)),
+        (A_FILTER_GROUP, 1, 0x0800, v.blob(struct.pack('>QQQ', h64('challenge_global_data'), h64('s_k_a_t_e'), 0))),
+        (A_HELPER, 0, 0x4000, v.string('ID_MAP_HELPER_OL_COMP_SKATE')),
+        (h64('Filter'), 2, 0x0000, v.blob(bytes(12), [(0, v.string(skate_lua)), (8, v.string(''))])),
+        (h64('HalID'), 0, 0x4000, v.string('ID_MAP_FILTER_CHALLENGETYPES_SKATE'))])
+    skate_ref = v.blob(struct.pack('>QQQ', h64('map_filter'), h64(SKATE_FILTER), 0))
+    for tab, parent in SKATE_LISTING_PARENTS.items():
+        v.record('map_listing', f'{tab}_{SKATE_FILTER}', parent, [T_REFSPEC, T_INT16], [
+            (h64('Listing'), 0, 0x0800, skate_ref),
+            (A_ORDER_LISTING, 1, 0x4000, SKATE_LISTING_ORDER << 16)])
+
+    for name, display, recipe, group in givers:
+        layout =v.blob(struct.pack('>QQQII', LW_MODELS, h64(name), 0, 0, 0), [(24, v.string(display))])
+        v.record('livingworld_entities', name, LW_PARENT, [T_REFSPEC, T_TEXT, T_BOOL], [
+            (A_LW_MODEL_NAME, 1, 0x4000, v.string(name)),
+            (A_LW_REF, 0, 0x0800, v.blob(struct.pack('>QQQ', *LW_REF_TARGET, 0))),
+            (A_LW_GROUP, 0, 0x0800, v.blob(struct.pack('>QQQ', LW_GROUP_CLASS, group, 0)))], layout=layout)
+        v.record('livingworld_models', name, LW_PARENT, [T_TEXT, T_SK8CHARACTER], [],
+                 layout=v.blob(struct.pack('>II', 0, 0), [(0, v.string(recipe))]))
+
+    if any(c.startswith(PED_PREFIX) for c, _, _ in skaters):
+        v.record('characters_marquee', PED_GROUP, SKATER_ROOT, [T_TEXT, T_BOOL, T_SK8CHARACTER], [],
+                 layout=v.blob(bytes(20)))
+    for collection, model, label in skaters:
+        second = 1 if collection in EXTRA_PROS else 0
+        layout = v.blob(struct.pack('>IIBBHII', 0, 0, 1, second, 0, 0, 0),
+                        [(0, v.string(model)), (4, v.string(label))])
+        v.record('characters_marquee', collection, skater_parent(collection), [T_TEXT, T_BOOL, T_SK8CHARACTER],
+                 [(A_CHARACTER_LISTED, 1, 0x4000, 0x01000000)], layout=layout)
 
     image = v.string(IMAGE)
     for s in spawns:
@@ -488,7 +1123,7 @@ def main():
     table = root / 'mods' / 'skate2' / 'nsv_spawns.txt'
     if args.uninstall:
         shutil.rmtree(package, ignore_errors=True)
-        for path in (header, table):
+        for path in (header, table, table.parent / 'extra_skaters.txt', table.parent / 'ped_tints.txt'):
             path.unlink(missing_ok=True)
         print(f'removed {package}, {header.name}, {table}')
         return
@@ -496,11 +1131,26 @@ def main():
     spawns = load_spawns()
     extra = (audio_records(Path(args.audio_root or root)) +
              livingworld_records(Path(args.livingworld_root or root)))
-    vlt, binf = build_vault(spawns, extra)
+    derived = derived_marquee_files(root / 'game' / 'data')
+    for name in DERIVED_MARQUEE:
+        if name not in derived:
+            print(f'warning: no marquee.big under {root / "game" / "data"}; {name} left out')
+    givers = giver_characters(root)
+    missing = [g[0] for g in GIVER_CHARACTERS if g not in givers]
+    if missing:
+        print(f'note: no marquee recipe for goal givers {missing} (Slappy needs the creator DLC); left out')
+    peds = ped_marquee_files(root / 'game' / 'data')
+    if not peds:
+        print(f'warning: no livingworld.big/marquee.big under {root / "game" / "data"}; peds left out')
+    skaters = playable_skaters(derived) + ped_skaters(peds)
+    vlt, binf = build_vault(spawns, extra, skaters, givers)
     texts = {'ID_NSV_MAP_HELPER': 'The city that made you famous and put you in a cast. Twice.',
              'ID_NSV_LOC_DESC': 'Same city, same security guards, same stairs you slammed on.'}
     texts.update({s['label']: s['title'] for s in spawns})
     texts.update({s['desc_label']: s['description'] for s in spawns if s['description']})
+    texts.update({ped_label(n): ped_display(n) for n in peds if n != 'textures'})
+    if peds:
+        texts[PED_SECTION_LABEL] = PED_SECTION_TEXT
     files = [('./newsanvn.ver', b'692631:sk8build'),
              (f'data/db/dlc_{PACK}.bin', binf),
              (f'data/db/dlc_{PACK}.opt', b'EndC' + struct.pack('>I', 16) + bytes(8)),
@@ -508,6 +1158,10 @@ def main():
               ('<?xml version="1.0" encoding="utf-8"?>\r\n<VaultList>\r\n'
                f'  <VaultFile>dlc_{PACK}.vlt</VaultFile>\r\n</VaultList>').encode()),
              (f'data/db/dlc_{PACK}.vlt', vlt)]
+    for name in sorted(derived):
+        files += derived[name]
+    for name in sorted(peds):
+        files += peds[name]
     for lang in LANGUAGES:
         folder = f'data/fe/languages/{lang.lower()}'
         pairs = {k: (k if lang == 'Labels' else v).encode('latin1') for k, v in texts.items()}
@@ -539,6 +1193,12 @@ def main():
         lines.append(f"{s['placeholder']} {values}{stream} # {s['title']} ({s['source']})")
     table.parent.mkdir(parents=True, exist_ok=True)
     table.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    (table.parent / 'extra_skaters.txt').write_text(
+        '# Playable characters tools/build_nsv_dlc.py adds (characters_marquee key, collection)\n'
+        + '\n'.join(extra_skater_lines(skaters)) + '\n', encoding='utf-8')
+    (table.parent / 'ped_tints.txt').write_text(
+        '# Ped clothing tints tools/build_nsv_dlc.py lists (diffuse texture id, red-mask rgba, blue-mask rgba)\n'
+        + '\n'.join(ped_tint_lines(peds, ped_palettes(root / 'game' / 'data'))) + '\n', encoding='utf-8')
     print(f'installed {package.name}/{PACK}_00000000.big ({len(archive)} bytes, {len(files)} files, '
           f'{len(spawns)} spawns, {len(extra)} extra records); header {header.name}; '
           f'spawn table {table}')

@@ -366,7 +366,8 @@ struct DrawItem {
   // Diagnosis: where this item's character-lighting/paint rows came from
   // this frame (recorded by the actor-history capture, flags bits 16-23):
   // 0 = none, 1 = this frame's capture, 2 = per-instance cache, 3 = entity
-  // bridge (ropa), 4 = mesh cache, 5 = per-ctx LW cache. Copies keep it.
+  // bridge (ropa), 4 = mesh cache, 5 = per-ctx LW cache, 6 = same ped's other part of the same
+  // family (New San Van). Copies keep it.
   uint8_t rows_src = 0;
   // The palette was captured from an ORTHOGRAPHIC (CSM caster-cascade)
   // bank. The game does not reliably re-evaluate fine bone animation for
@@ -394,6 +395,10 @@ struct DrawItem {
   // only their exact cached decodes: no guest-memory reads, no heals, no
   // miss enqueues.
   bool retained = false;
+  // An earlier publish drawn again because this frame captured none for the
+  // ctx (LW gap fill, dyn gap fill). Never refreshes the fill sources, and
+  // the actor history records it (pose flag 32).
+  bool gap_filled = false;
   // Captured through the dynamic-entity paths (characters, props, cloth,
   // quad-list garments) rather than the world sort lists. Set at capture so
   // every later copy (merges, rescues, retention re-publishes) inherits it;
@@ -591,6 +596,12 @@ struct FrameScene {
   // not by a separate draw.
   bool sky_sun_valid = false;
   float sky_sun[6] = {};
+  // Skate 2's per-area looks this frame (world_loading::UpdateAreaLooks; skate3_skate2_area_looks): the
+  // area's sky material (tint rgb, saturation, pre-tone multiplier, sun glow scale) and bloom record (the
+  // five post_fx floats). Fog rides fog_ramp/fog_color, exposure the pinned auto-exposure.
+  bool area_look_active = false;
+  float area_sky[7] = {1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+  float area_bloom[5] = {0.5f, 1.0f, 0.5f, 0.6f, 1.0f};
   // Fullscreen UI background blur: 0 = off; otherwise the kernel scale of
   // the game's blur_hBlur/vBlur + basictex pass chain (PS c0.x, 8 in every
   // capture), detected per frame from the blur_hBlurPS draw. The native
@@ -700,6 +711,10 @@ void GetCapturedSunDir(float out[3]);
 // SetViewMatrix override in skate3_native_scene.cpp.
 bool FreecamGuestPose(float out_pos[3]);
 
+// Logs the camera for the next 1.5 s of frames (cutscene starts, with the goals log): the guest's
+// camera and the one drawn.
+void TraceCutsceneCamera(uint32_t scene_id);
+
 // True while the guest sits on a loading screen or in the frontend: the
 // presence context is out of gameplay AND the world has stopped publishing
 // perspective scenes. The in-game pause menu keeps publishing behind the
@@ -783,9 +798,18 @@ void OnPhotoGrabRequest();
 // GrabScreenshot COMPLETED (post-call): every card-build read from here on
 // is CPU-side of already-copied memory, closes the shutter burst.
 void OnPhotoGrabDone();
+// GrabScreenshot is about to read the screenshot target: in New San Van, put the last native grab image
+// back over the shutter burst's emulated resolve (false colours there). True when restored.
+bool RestoreNativeGrab(uint8_t* base);
+// New San Van, GrabScreenshot post-call: native shot back in the target for the cover compose (photo_nsv_native_shot).
+void NsvGrabDone(uint8_t* base);
+// Diagnostics: dump the screenshot target raw (native_render_readback_dump_address = 0x04911000).
+void DumpGrabTarget(uint8_t* base, const char* tag);
 // True while the photo display-card quad is in the live 2D stream during an
 // armed photo flow; the compose auto-trace trigger keys on it.
 bool PhotoCardVisible();
+// PerfClock ns of the latest photo grab request, -1 = none (compose trace trigger).
+int64_t PhotoGrabRequestNs();
 void OnMovieDecode();
 void OnMovieFrame(uint8_t* base, uint32_t renderer);
 

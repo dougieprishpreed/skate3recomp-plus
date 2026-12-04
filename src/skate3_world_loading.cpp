@@ -4,6 +4,7 @@
 #include "native/skate3_native_world_policy.h"
 #include "skate3_cheats.h"
 #include "skate3_pedestrian_speech.h"
+#include "skate3_native_scene.h"
 #include "skate3_menu_probe.h"
 #include "skate3_perf_recorder.h"
 #include "skate3_freeze_capture.h"
@@ -17,11 +18,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -68,6 +73,12 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_stream_heap_test, true, "Skate 3",
                     "64 MiB streaming heap for New San Van residency; restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_audio_heap, true, "Skate 3",
                     "34 MiB audio heap for New San Van's added sound banks and voices; restart required");
+REXCVAR_DEFINE_BOOL(skate3_skate2_system_heap, true, "Skate 3",
+                    "16 MiB system heap for New San Van's goal data (Skate 2's larger AI routes); restart "
+                    "required");
+REXCVAR_DEFINE_BOOL(skate3_skate2_giver_presentations, true, "Skate 3",
+                    "Room for 8 face-animated characters at once (Skate 3 presents 3), so every goal giver "
+                    "standing together in New San Van shows; restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_texture_identity, true, "Skate 3",
                     "Translate New San Van low-detail texture binding identities; restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_world_support, true, "Skate 3",
@@ -76,6 +87,23 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_original_proxy, true, "Skate 3",
                     "Load prepared original Skate 2 distant proxies with guest visibility switching; restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_original_sky_water, true, "Skate 3",
                     "Load Skate 2's original skydome and bay/open ocean models in New San Van; restart required");
+REXCVAR_DEFINE_BOOL(skate3_skate2_ped_anims, false, "Skate 3",
+                    "Pedestrians use Skate 2's pedestrian animation bank (PedestrianSkeletonPres.abin: its "
+                    "bench sitting clips, which Skate 3's bank dropped). The game loads one bank at boot for "
+                    "every map; restart required. Needs mods/skate2/ped-anims-v1 "
+                    "(tools/build_skate2_ped_anims.py)");
+REXCVAR_DEFINE_BOOL(skate3_skate2_guard_patrols, false, "Skate 3",
+                    "New San Van's security guards patrol their no-skate zones as in Skate 2: the pedestrian AI "
+                    "graph gains Skate 2's Patrol, zone boundary and return-to-zone states (only patrolling "
+                    "guards enter them). Loaded at boot with Skate 2's pedestrian animation bank (needs "
+                    "skate3_skate2_ped_anims); restart required. Needs mods/skate2/guard-patrols-v1 "
+                    "(tools/build_skate2_guard_patrols.py)");
+REXCVAR_DEFINE_BOOL(skate3_skate2_no_skate_areas, false, "Skate 3",
+                    "New San Van: Skate 2's painted no-skate and high-alert areas count as such (WorldPainter "
+                    "layer 6, Skate 3's livingworld_security_guard_areas), so security guards react to the "
+                    "player skating inside them as in Skate 2. OFF by default (logs 391-392: with it on, City "
+                    "Hall had no peds and no guards at all; the layer also steers ped spawning). Restart "
+                    "required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_sky, true, "Skate 3",
                     "New San Vanelona sky: true uses Skate 2's original skybox and clouds, false draws "
                     "Skate 3's default skybox and clouds on the same dome (native renderer). Skate 2's "
@@ -117,21 +145,44 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_goal_intros, true, "Skate 3",
                     "cutscenes, in one newer cutscene file that holds every Skate 3 cutscene "
                     "unchanged; false = the game loads its own newest cutscene file. Restart "
                     "required");
+REXCVAR_DEFINE_BOOL(skate3_skate2_intro_hold_for_line, true, "Skate 3",
+                    "Skate 2 goal intros: when the camera fly-by ends before the intro's voice line, "
+                    "stay on its last frame until the line has finished (the line was cut off when "
+                    "the goal began; Skate 2 let it finish). At most 30 s after the intro starts")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_nsv_career_saves, true, "Skate 3",
+                    "New San Van: the career saves there as anywhere else (goal progress, found spots), "
+                    "and a career last saved in New San Van or a Skate 2 DLC map starts there again on "
+                    "the next launch. False = the old hold (skate3_nsv_autosave_hold)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_nsv_autosave_hold, true, "Skate 3",
                     "New San Van: hold career autosave off while New San Van is loaded, so a save "
                     "never stores New San Van coordinates (the next start would load into a void "
                     "in Skate 3's Downtown). False = autosave as usual (test only: return to a "
                     "Skate 3 map and let it autosave before quitting)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(skate3_skate2_goal_arrows, true, "Skate 3",
-                    "New San Van: show the Skate 2 goals' arrows (and the teleport on the map) as soon as "
-                    "the city loads. Skate 3 shows a goal only once your career has it unlocked; New San "
-                    "Van's goals are not in the career (its saves are held), so each session showed no "
-                    "arrow until the first 'spot found'. Off = Skate 3's discovery rule")
+REXCVAR_DEFINE_BOOL(skate3_skate2_goal_arrows, false, "Skate 3",
+                    "New San Van: count the Skate 2 goals as unlocked for Skate 3's career prerequisite "
+                    "check. Log 357: with this on every goal passed the goal-arrow query on arrival, yet "
+                    "arrows still appeared only on 'spot found' (Skate 3's per-spot discovery, kept as "
+                    "the user wants). Off by default; found spots need New San Van saves to persist")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_skate2_goals_challenge_map, true, "Skate 3",
+                    "New San Van: the pause menu's Challenge Map lists the Skate 2 goals (Own the "
+                    "Spots, photos, films, S.K.A.T.E.) in its Active tab instead of Skate 3's "
+                    "challenges, so Start Challenge takes you to the goal and starts it. Each goal is "
+                    "listed only in the Skate 2 map it belongs to; Skate 3's challenges are listed "
+                    "on Skate 3's maps as usual. False = the Challenge Map lists Skate 3's "
+                    "challenges everywhere and none of the Skate 2 goals")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_skate2_goals_log, false, "Skate 3",
                     "Diagnostics: log each mission hull (goal, props, teleport) the game asks to "
                     "load in New San Van, once per name. Off by default.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_skate2_goal_start_black, true, "Skate 3",
+                    "New San Van goals: show black instead of the skater while a goal starts: from the goal "
+                    "start until its sign-up screen is up, and from signing up until the intro's first frame "
+                    "(menus and other 2D still draw). Off = the world shows through, as before round 371.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_skate2_original_horns, true, "Skate 3",
                     "New San Van car horns: Skate 2's original horn sounds; false = Skate 3's own "
@@ -194,21 +245,87 @@ std::atomic<int> loaded_stream{-1};
 std::unordered_set<uint64_t> nsv_challenge_keys;
 // Same keys -> "<kind> <name>" from goals.txt, for the goals log.
 std::unordered_map<uint64_t, std::string> nsv_challenge_names;
+// goals.txt stream=: the Skate 2 world stream a challenge runs in (absent = BAM).
+std::unordered_map<uint64_t, std::string> nsv_challenge_streams;
 // The package teleports' destination locators ("exit=" in goals.txt). Their
 // World is Downtown's, NSV's template district, so a teleport to one of these
 // is an in-city hop and must not take the leave-New San Van reload (log 352:
 // the reload showed a loading screen and dropped the skater into the void).
 std::unordered_set<std::string> nsv_teleport_exits;
-// Reda's line per Skate 2 intro scene ("intro <scene id> <goal> speaker= line="
-// in goals.txt): scene id -> (speaker, line). See sub_82826C98.
-std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> nsv_intro_lines;
+// Where each package teleport exit puts the skater ("place=<locator>@<16 floats>" in goals.txt, the exit
+// locator's own matrix from the package's arenas), and the stream a teleport leads to when it is not its own
+// ("to=<stream>": the Training Facility pair, round 393). A teleport to another stream is a world change (the
+// Locations menu's stream reload, ArmMenuSpawn) placed at its exit's matrix; within a stream the game's own
+// locator lookup places the skater and the package matrix only stands in when that lookup lands elsewhere.
+struct TeleportPlacement {
+  std::string teleport;  // nsv_<name>
+  std::string stream;    // the stream the exit is on
+  std::array<float, 16> matrix{};
+};
+std::unordered_map<std::string, TeleportPlacement> nsv_teleport_places;
+// The playable goals' locators the same way (round 396, user: list every Skate 2 map's goals in the Challenge Map
+// and start them on their own map): a Challenge Map start of a goal on another Skate 2 stream reloads into that
+// stream at the locator (ArmMenuSpawn), as a teleport to another stream does.
+std::unordered_map<std::string, TeleportPlacement> nsv_goal_places;
+std::unordered_set<uint64_t> nsv_goals_placed;  // goals with at least one placed locator
+std::unordered_map<uint64_t, std::string> nsv_challenge_destinations;  // teleport key -> to= stream
+// The playable goals (goals.txt goal/photo/film/skate lines; not the root,
+// groups or teleports) and their own locators ("locators=": Location,
+// StartLocation, MapStartLocation). The Challenge Map lists the goals as active
+// in New San Van, and its Start Challenge teleports to one of these locators,
+// whose World is Downtown's: an in-city hop like nsv_teleport_exits.
+std::unordered_set<uint64_t> nsv_listed_goals;
+std::unordered_set<std::string> nsv_goal_locators;
+std::unordered_map<std::string, uint64_t> nsv_goal_locator_keys;  // challenge locator -> goal key
+// The goal a Challenge Map start is taking the skater to, and until when (steady ms).
+std::atomic<uint64_t> map_start_goal{0};
+std::atomic<int64_t> map_start_until{0};
+// The lines of each Skate 2 intro scene ("intro <scene id> <goal> [speaker=
+// line=] [effect=]" in goals.txt): its speech and its post-produced effect
+// (speaker 99; the pro films' conversations). See sub_82826C98.
+struct IntroLines {
+  uint32_t speaker = 0, line = 0, effect = 0;
+};
+std::unordered_map<uint32_t, IntroLines> nsv_intro_lines;
+// Every scene the goals package appends from Skate 2 ("s2scene <id> <name>" in goals.txt): Skate 3's ICE
+// code plays them, and where the two games' data differ in units src/ bridges them (sub_827A0E90).
+std::unordered_set<uint32_t> nsv_skate2_scenes;
+// Every trigger volume of the package's goal hulls (goals-v1/volumes.txt:
+// "<id> <goal> <role> minx miny minz maxx maxy maxz"), read only with
+// skate3_skate2_goals_log on: the 5 s objectives line says which of them hold
+// the camera (log 367: Rock the Gap never saw a trigger enter after its intro).
+struct PackageVolume {
+  std::string label;
+  float lo[3], hi[3];
+};
+std::vector<PackageVolume> package_volumes;
+// The Skate 2 intro scene playing now (sub_82826C98) and when it started, for
+// the last-frame hold (sub_82827248).
+std::atomic<uint32_t> intro_scene_playing{0};
+std::atomic<int64_t> intro_scene_started_ms{0};
 // Package challenges left out since the last world load (one log line per map).
 std::atomic<uint64_t> nsv_challenges_hidden{0};
-// The package's challenges belong to New San Van (BAM, stream 0) only. They
-// borrow Downtown's world record, so without this Skate 3's Downtown and the
-// Skate 2 DLC maps would stream and run them too (log 348).
+// The package's challenges belong to Skate 2 maps only. They borrow
+// Downtown's world record, so without this Skate 3's Downtown would stream and
+// run them too (log 348). True off every Skate 2 stream.
 bool NsvChallengesHidden() {
-  return !nsv_challenge_keys.empty() && !(skate2_loading.load() && loaded_stream.load() == 0);
+  return !nsv_challenge_keys.empty() && !(skate2_loading.load() && loaded_stream.load() >= 0);
+}
+// One package challenge: hidden off its own stream (goals.txt stream=, BAM by
+// default), so BAM's goals stay off the DLC maps and each DLC map's goals off
+// BAM and the other DLC maps (Parkade and School coordinates overlap BAM's).
+int StreamIndex(const std::string& name);
+bool NsvChallengeHidden(uint64_t key) {
+  if (!nsv_challenge_keys.contains(key)) return false;
+  if (NsvChallengesHidden()) return true;
+  const int stream = loaded_stream.load();
+  if (stream < 0 || stream >= int(skate2_streams.size())) return true;
+  // A teleport to a stream that is not installed would lead nowhere.
+  if (const auto to = nsv_challenge_destinations.find(key);
+      to != nsv_challenge_destinations.end() && StreamIndex(to->second) < 0)
+    return true;
+  const auto it = nsv_challenge_streams.find(key);
+  return skate2_streams[stream] != (it == nsv_challenge_streams.end() ? std::string("BAM") : it->second);
 }
 bool LivingWorldStream(int stream) {
   return stream >= 0 && stream < int(skate2_actor_streams.size()) && skate2_actor_streams[stream];
@@ -223,6 +340,35 @@ bool LivingWorldProbe() {
 }
 std::array<std::atomic<uint64_t>, 2> lw_samples{}, lw_selections{}, lw_selected{};
 std::array<std::atomic<uint64_t>, 2> lw_factories{}, lw_created{};
+// Ped spawning per window (PedSpawnWindowForLog: the 15 s 'ped rays' line; user, 26 Nov: no ped anywhere after
+// quitting a contest while the population gates read FF): census samples and their ped target, weighted entity
+// selections, ped factory calls. Always counted (relaxed increments); reset when read.
+std::atomic<uint32_t> ped_window_samples{0}, ped_window_target_sum{0}, ped_window_zero_targets{0},
+    ped_window_selections{0}, ped_window_accepted{0}, ped_window_factory{0}, ped_window_created{0};
+// The ped spawner's own gates (sub_826B9940: it spawns only when the population's [+0x4C]+0x79 byte is set, the
+// global byte 0x83082929 is clear and the world's vt+0 check answers true; log 421: after a quit the census wants
+// 20 peds and 400+ selections are accepted per 15 s, yet the factory creates 0-2).
+std::atomic<uint32_t> ped_window_spawner{0}, ped_window_spawner_gated{0}, ped_window_gate_79{0},
+    ped_window_gate_global{0};
+// The spawn request the spawner makes through population vt+4 (sub_826B8038, r3 population, r4 request: entity
+// key +0, position +64; returns the ped + 176 or 0). Log 426: on the mountain road after Mountain Mayhem the
+// spawner ran 225 times per 15 s with selections accepted but the ped factory saw 0 calls. Its refusals, in
+// order: population +0xA8 bit 0x80 clear; (zone guard keys only) no layer-6 area; no living-world record for the
+// key (sub_8254ED30); no census slot (sub_8269A6E8); the type check (population +0x10000-2832 vt+8); the count
+// (population +156 against +152, 12 or 30, then the world's reserve [[world+32]+16]); the pool create (world+40
+// vt+20). Reasons: [population off, guard area/early, no record, no census slot, type/count, create refused].
+enum PedRefusal { kPedOff, kPedEarly, kPedNoRecord, kPedNoCensus, kPedTypeOrCount, kPedCreate, kPedRefusals };
+std::atomic<uint32_t> ped_request_calls{0}, ped_request_spawned{0};
+std::array<std::atomic<uint32_t>, kPedRefusals> ped_request_refused{};
+std::atomic<uint32_t> ped_refused_count{0}, ped_refused_limit{0}, ped_refused_reserve{0}, ped_refused_flags{0};
+std::atomic<uint64_t> ped_refused_key{0};
+std::atomic<uint32_t> ped_refused_x{0}, ped_refused_z{0};
+struct PedRequestTrace {
+  bool active = false;
+  int8_t record = -1, census = -1;  // -1 not asked, 0 none, 1 found (first lookup of each)
+  bool factory = false;
+};
+thread_local PedRequestTrace t_ped_request;
 bool lw_assets_ready = false;  // Immutable after Install.
 std::atomic<bool> lw_load_group_pending{false}, lw_load_group_loaded{false};
 std::atomic<uint64_t> lw_template_group_key{0};
@@ -389,7 +535,9 @@ bool CareerAutosaveHeld() {
 }
 
 void HoldCareerAutosave(uint8_t* base, bool may_release) {
-  const bool hold = REXCVAR_GET(skate3_nsv_autosave_hold) &&
+  // With New San Van career saves on (the default) nothing is held: a career
+  // saved there resumes there (see ResumeCareerWhereSaved).
+  const bool hold = !REXCVAR_GET(skate3_nsv_career_saves) && REXCVAR_GET(skate3_nsv_autosave_hold) &&
                     (skate2_loading.load() || template_world.load() != 0);
   std::lock_guard lock(autosave_mutex);
   if (!hold && !autosave_hold.active) return;
@@ -627,6 +775,29 @@ void InstallOriginalLivingWorld(rex::filesystem::VirtualFileSystem* vfs,
   paint_names[0x4CAF11B5298E3919] = "livingworld_npc_census";
   paint_layers[5] = 0x7FC53B5B51129A55;  // livingworld_vehicle_census
   paint_names[0x7FC53B5B51129A55] = "livingworld_vehicle_census";
+  // Skate 2's no-skate areas (eLayerID 6; Skate 3's livingworld_security_guard_areas, same index). Log 389:
+  // zone guards patrolled but never reacted to the player skating among them (no 'alertto' want ever). The
+  // trespass check sub_8289B7E8 looks the player's position up in layer 6 (sub_82C0EAC0) and acts only on
+  // h64("NoSkateZone_Area") / h64("HighAlert_Area") (sub_82C0E890); untranslated, New San Van's painted
+  // areas never matched. Paint values from Skate 2's table (tools/skate2_worldpainter.py VALUES security).
+  if (REXCVAR_GET(skate3_skate2_no_skate_areas)) {
+    paint_layers[6] = 0xA27CC129860301DBull;  // h64("livingworld_security_guard_areas")
+    paint_names[0xA27CC129860301DBull] = "livingworld_security_guard_areas";
+    struct Area {
+      uint32_t id;
+      uint64_t key;  // h64(name)
+      const char* name;
+    };
+    constexpr Area areas[] = {{39, 0xFEF33234DF7839D7ull, "NoSkateZone_Area"},
+                              {48, 0x9013FF23169AAE5Full, "NoSkateZone_Buffer"},
+                              {147, 0x556A8EE146346927ull, "HighAlert_Area"},
+                              {148, 0x49F2C3B4871A25DDull, "HighAlert_Buffer"}};
+    for (const Area& area : areas) {
+      paint_values.emplace(area.id, area.key);
+      paint_names.emplace(area.key, area.name);
+    }
+    REXLOG_INFO("skate2-lw: Skate 2's no-skate and high-alert areas (layer 6) translated for the security guards");
+  }
   lw_assets_ready = true;
   if (speech_files == std::unordered_set<std::string>{"livingworld_Events.evt",
       "livingworldhdr.big", "livingworldsth.big", "samples.big"})
@@ -639,9 +810,404 @@ void InstallOriginalLivingWorld(rex::filesystem::VirtualFileSystem* vfs,
 
 }  // namespace
 
+void ResumeCareerWhereSaved();
+namespace {
+// New San Van career resume (see ResumeCareerWhereSaved).
+std::filesystem::path nsv_resume_note;   // <app root>/mods/skate2/nsv_resume.txt
+std::filesystem::path career_save_root;  // user data root: <XUID>/454108E6/00000001/ALIAS_SKATER/SKATER.P
+}  // namespace
+
+void skate3::world_loading::SetCareerSaveRoot(const std::filesystem::path& user_data_root) {
+  career_save_root = user_data_root;
+}
+
+namespace {
+// Skate 2's PedestrianSkeletonPres.abin inside a copy of the native
+// miscload.big (every other entry unchanged): the game reads that bank once at
+// boot through its own archive reader, so the whole archive is routed. The
+// copy must have been made from this exact native archive (marker sizes).
+void RouteSkate2PedAnimations(rex::filesystem::VirtualFileSystem* vfs,
+                              const std::filesystem::path& app_root) {
+  if (!REXCVAR_GET(skate3_skate2_ped_anims)) return;
+  constexpr auto guest = "\\Device\\Harddisk0\\Partition1\\data\\big\\miscload.big";
+  auto read_marker = [](const std::filesystem::path& file, const char* expected, uint64_t& size,
+                        uint64_t& native) {
+    std::ifstream marker(file);
+    std::string magic, key_size, key_native;
+    return (marker >> magic >> key_size >> size >> key_native >> native) && magic == expected &&
+        key_size == "size" && key_native == "native";
+  };
+  // Guard patrols: the same copy with Skate 2's patrol states added to Pedestrian.stategraph.
+  std::filesystem::path folder = app_root / "mods" / "skate2" / "ped-anims-v1";
+  std::string device_name = "skate2pedanims:";
+  uint64_t size = 0, native = 0;
+  bool ok = false;
+  if (REXCVAR_GET(skate3_skate2_guard_patrols)) {
+    const auto patrols = app_root / "mods" / "skate2" / "guard-patrols-v1";
+    std::error_code size_ec;
+    ok = read_marker(patrols / "GUARD_PATROLS_COMPLETE_V1", "GUARD_PATROLS_COMPLETE_V1", size, native) &&
+        std::filesystem::file_size(patrols / "miscload.big", size_ec) == size && !size_ec;
+    if (ok) {
+      folder = patrols;
+      device_name = "skate2guards:";
+    } else {
+      REXLOG_WARN("skate2: guard patrols absent/stale at {}; run tools/build_skate2_guard_patrols.py; "
+                  "guards keep Skate 3's pedestrian AI graph", patrols.string());
+    }
+  }
+  if (!ok) ok = read_marker(folder / "PED_ANIMS_COMPLETE_V1", "PED_ANIMS_COMPLETE_V1", size, native);
+  std::error_code ec;
+  ok = ok && std::filesystem::file_size(folder / "miscload.big", ec) == size && !ec;
+  auto* original = ok ? vfs->ResolvePath(guest) : nullptr;
+  ok = ok && original && original->size() == native;
+  if (!ok) {
+    REXLOG_WARN("skate2: Skate 2 pedestrian animations absent/stale at {}; run tools/build_skate2_ped_anims.py; "
+                "Skate 3's bank kept (no bench sitting)", folder.string());
+    return;
+  }
+  auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_name, folder, true);
+  const std::string routed = device_name + "\\miscload.big";
+  const bool device_ok = device->Initialize() && vfs->RegisterDevice(std::move(device));
+  const bool link_ok = device_ok && vfs->RegisterSymbolicLink(guest, routed);
+  rex::filesystem::File* file = nullptr;
+  rex::filesystem::FileAction action{};
+  const auto open_status = link_ok ? vfs->OpenFile(nullptr, guest, rex::filesystem::FileDisposition::kOpen,
+                                                   rex::filesystem::FileAccess::kGenericRead, false, true, &file,
+                                                   &action)
+                                   : ~0u;
+  const std::string opened = file ? file->entry()->absolute_path() : std::string();
+  const uint64_t opened_size = file ? file->entry()->size() : 0;
+  auto normal = [](std::string text) {
+    std::replace(text.begin(), text.end(), '/', '\\');
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return text;
+  };
+  ok = link_ok && open_status == 0 && file && normal(opened) == normal(routed) && opened_size == size;
+  if (file) file->Destroy();
+  if (!ok) {
+    if (link_ok) vfs->UnregisterSymbolicLink(guest);
+    REXLOG_ERROR("skate2: Skate 2 pedestrian animation route failed (device {}, link {}, open {:#x}, opened '{}' "
+                 "{} bytes, expected '{}' {} bytes); Skate 3's bank kept",
+                 device_ok, link_ok, uint32_t(open_status), opened, opened_size, routed, size);
+    return;
+  }
+  REXLOG_INFO("skate2: pedestrians use Skate 2's animation bank{} (miscload.big from {})",
+              device_name == "skate2guards:" ? " and the guards Skate 2's patrols" : "", folder.string());
+}
+
+// Skate 2 goal intro animations (goals package loose/data/scene/anim/nsv_*.abin).
+// Log 367: the cutscene loader opens d:\data\scene\anim\<file>; Skate 3's BIG
+// layer serves its own scene.big and the rest falls through to the disk, where
+// the BIG-directory overlay (skate3bigdirs:) is empty: the film intro's cast
+// stood in bind pose and its cars never loaded. Retail DLC never ship cutscene
+// animations in their archives. One link per file (the most specific link wins),
+// so Skate 3's own animations keep resolving exactly as before.
+void RouteSkate2GoalAnimations(rex::filesystem::VirtualFileSystem* vfs, const std::filesystem::path& app_root) {
+  if (!REXCVAR_GET(skate3_skate2_goal_intros)) return;
+  const auto loose = app_root / "mods" / "skate2" / "goals-v1" / "loose";
+  // Cutscene animations (nsv_*.abin, log 367) and the goals' AI skater routes
+  // (AIPATH_Challenge_ch_<type>_dwtn_<NN>.rx2, log 380: Hit And Bounce's pros stood still; the route loader
+  // opens d:\data\content\aipaths\<file> and finds nothing in a DLC archive).
+  struct Folder {
+    const char* guest;
+    std::filesystem::path host;
+    const char* prefix;
+    const char* extension;
+  };
+  const Folder folders[] = {
+      {"data\\scene\\anim\\", loose / "data" / "scene" / "anim", "nsv_", ".abin"},
+      {"data\\content\\aipaths\\", loose / "data" / "content" / "aipaths", "AIPATH_Challenge_ch_", ".rx2"},
+  };
+  std::error_code ec;
+  std::vector<std::pair<const Folder*, std::string>> files;
+  for (const auto& folder : folders)
+    for (const auto& entry : std::filesystem::directory_iterator(folder.host, ec)) {
+      const std::string name = entry.path().filename().string();
+      if (entry.is_regular_file(ec) && name.rfind(folder.prefix, 0) == 0 &&
+          entry.path().extension() == folder.extension)
+        files.emplace_back(&folder, name);
+    }
+  if (files.empty()) return;
+  auto device = std::make_unique<rex::filesystem::HostPathDevice>("skate2goals:", loose, true);
+  if (!device->Initialize() || !vfs->RegisterDevice(std::move(device))) {
+    REXLOG_ERROR("skate2-goals: goal intro animations and AI routes not routed (device)");
+    return;
+  }
+  size_t anims = 0, routes = 0;
+  for (const auto& [folder, name] : files) {
+    const std::string guest = std::string("\\Device\\Harddisk0\\Partition1\\") + folder->guest + name;
+    if (vfs->RegisterSymbolicLink(guest, std::string("skate2goals:\\") + folder->guest + name) && vfs->ResolvePath(guest))
+      ++(folder == &folders[0] ? anims : routes);
+    else
+      REXLOG_ERROR("skate2-goals: goal file {}{} did not resolve", folder->guest, name);
+  }
+  // Log 384: d:\data\content\aipaths does not exist on disk (Skate 3's own routes are in miscload.big),
+  // so the route open failed at its parent folder before any file link was consulted. The folder itself
+  // is linked to the package's (the game's archive routes never come from this folder).
+  if (routes) {
+    const std::string folder_guest = "\\Device\\Harddisk0\\Partition1\\data\\content\\aipaths";
+    if (!vfs->RegisterSymbolicLink(folder_guest, "skate2goals:\\data\\content\\aipaths") ||
+        !vfs->ResolvePath(folder_guest))
+      REXLOG_ERROR("skate2-goals: AI route folder did not resolve");
+  }
+  REXLOG_INFO("skate2-goals: {} goal intro animations and {} AI skater routes routed from {}", anims, routes,
+              loose.string());
+}
+}  // namespace
+
+namespace {
+// no_skate_areas.bin (tools/skate2_security_zones.py no_skate_raster): magic, u32 tiles, per tile f32 centre
+// x, centre z, half size, then 128 x 128 area codes (row = z, column = x). Immutable after Install.
+struct NoSkateTile {
+  float cx, cz, half;
+  std::vector<uint8_t> codes;
+};
+std::vector<NoSkateTile> no_skate_tiles;
+
+void LoadNoSkateAreas(const std::filesystem::path& app_root) {
+  no_skate_tiles.clear();
+  std::ifstream file(app_root / "mods" / "skate2" / "goals-v1" / "no_skate_areas.bin", std::ios::binary);
+  if (!file) return;
+  char magic[12] = {};
+  uint32_t count = 0;
+  if (!file.read(magic, 12) || std::memcmp(magic, "NSVNOSKATE1", 11) != 0 ||
+      !file.read(reinterpret_cast<char*>(&count), 4) || count > 4096) {
+    REXLOG_WARN("skate2-zones: no_skate_areas.bin unreadable; zone guards get no area");
+    return;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    NoSkateTile t;
+    t.codes.resize(128 * 128);
+    if (!file.read(reinterpret_cast<char*>(&t.cx), 4) || !file.read(reinterpret_cast<char*>(&t.cz), 4) ||
+        !file.read(reinterpret_cast<char*>(&t.half), 4) ||
+        !file.read(reinterpret_cast<char*>(t.codes.data()), t.codes.size()) || !(t.half > 0.0f)) {
+      no_skate_tiles.clear();
+      REXLOG_WARN("skate2-zones: no_skate_areas.bin truncated; zone guards get no area");
+      return;
+    }
+    no_skate_tiles.push_back(std::move(t));
+  }
+  REXLOG_INFO("skate2-zones: {} tiles of Skate 2 no-skate paint loaded for the zone guards", no_skate_tiles.size());
+}
+}  // namespace
+
+namespace {
+// area_looks.bin v2 (tools/build_skate2_area_looks.py): magic, u32 cubes, u32 tile resolution, u32 layers;
+// cubes x (32-byte name, 32^3 RGBA8); u32 tiles + tiles x (f32 centre x, centre z, half size, res x res cube
+// index + 1); then fog, sky, exposure, bloom x (u32 eLayerID, u32 records, u32 floats per record, u32 tiles;
+// records x (32-byte name, floats); tiles, codes = record index + 1).
+struct AreaLookTile {
+  float cx, cz, half;
+  std::vector<uint8_t> codes;
+};
+struct AreaLookLayer {
+  uint32_t floats = 0;
+  std::vector<std::string> names;
+  std::vector<float> values;  // records x floats
+  std::vector<AreaLookTile> tiles;
+};
+std::vector<std::string> area_cube_names;
+std::vector<std::vector<uint8_t>> area_cubes;
+std::vector<AreaLookTile> area_look_tiles;
+std::array<AreaLookLayer, 4> area_layers;   // fog, sky, exposure, bloom
+uint32_t area_look_res = 0;
+constexpr uint32_t kAreaLayerIds[4] = {0x19, 0x1A, 0x1B, 0x1C};
+constexpr uint32_t kAreaLayerFloats[4] = {8, 7, 4, 5};
+
+bool ReadAreaTiles(std::ifstream& file, uint32_t count, std::vector<AreaLookTile>& out) {
+  for (uint32_t i = 0; i < count; ++i) {
+    AreaLookTile t;
+    t.codes.resize(size_t(area_look_res) * area_look_res);
+    if (!file.read(reinterpret_cast<char*>(&t.cx), 4) || !file.read(reinterpret_cast<char*>(&t.cz), 4) ||
+        !file.read(reinterpret_cast<char*>(&t.half), 4) ||
+        !file.read(reinterpret_cast<char*>(t.codes.data()), t.codes.size()) || !(t.half > 0.0f)) {
+      return false;
+    }
+    out.push_back(std::move(t));
+  }
+  return true;
+}
+
+int AreaCodeAt(const std::vector<AreaLookTile>& tiles, size_t limit, float x, float z) {
+  for (const AreaLookTile& t : tiles) {
+    const float u = (x - (t.cx - t.half)) / (2.0f * t.half);
+    const float v = (z - (t.cz - t.half)) / (2.0f * t.half);
+    if (u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f) {
+      const uint8_t code =
+          t.codes[size_t(v * float(area_look_res)) * area_look_res + size_t(u * float(area_look_res))];
+      return code >= 1 && code <= limit ? int(code) - 1 : -1;
+    }
+  }
+  return -1;
+}
+
+void LoadAreaLooks(const std::filesystem::path& app_root) {
+  area_cube_names.clear();
+  area_cubes.clear();
+  area_look_tiles.clear();
+  for (AreaLookLayer& l : area_layers) l = AreaLookLayer{};
+  std::ifstream file(app_root / "mods" / "skate2" / "area-looks-v1" / "area_looks.bin", std::ios::binary);
+  if (!file) return;
+  const auto fail = [&](const char* what) {
+    area_cube_names.clear();
+    area_cubes.clear();
+    area_look_tiles.clear();
+    for (AreaLookLayer& l : area_layers) l = AreaLookLayer{};
+    REXLOG_WARN("skate2-looks: area_looks.bin {}; no Skate 2 area looks", what);
+  };
+  char magic[12] = {};
+  uint32_t head[3] = {};
+  if (!file.read(magic, 12) || std::memcmp(magic, "NSVLOOKS2", 9) != 0 ||
+      !file.read(reinterpret_cast<char*>(head), sizeof(head)) || head[0] == 0 || head[0] > 64 ||
+      head[1] == 0 || head[1] > 256 || head[2] != 5) {
+    fail("unreadable (rebuild with tools/build_skate2_area_looks.py)");
+    return;
+  }
+  area_look_res = head[1];
+  constexpr size_t kCube = 32 * 32 * 32 * 4;
+  for (uint32_t i = 0; i < head[0]; ++i) {
+    char name[33] = {};
+    std::vector<uint8_t> cube(kCube);
+    if (!file.read(name, 32) || !file.read(reinterpret_cast<char*>(cube.data()), cube.size())) {
+      fail("truncated (cubes)");
+      return;
+    }
+    area_cube_names.emplace_back(name);
+    area_cubes.push_back(std::move(cube));
+  }
+  uint32_t tiles = 0;
+  if (!file.read(reinterpret_cast<char*>(&tiles), 4) || tiles > 8192 ||
+      !ReadAreaTiles(file, tiles, area_look_tiles)) {
+    fail("truncated (cube tiles)");
+    return;
+  }
+  for (size_t li = 0; li < area_layers.size(); ++li) {
+    uint32_t lh[4] = {};
+    if (!file.read(reinterpret_cast<char*>(lh), sizeof(lh)) || lh[0] != kAreaLayerIds[li] || lh[1] == 0 ||
+        lh[1] > 255 || lh[2] != kAreaLayerFloats[li] || lh[3] > 8192) {
+      fail("has an unexpected layer");
+      return;
+    }
+    AreaLookLayer& l = area_layers[li];
+    l.floats = lh[2];
+    l.values.resize(size_t(lh[1]) * lh[2]);
+    for (uint32_t r = 0; r < lh[1]; ++r) {
+      char name[33] = {};
+      if (!file.read(name, 32) ||
+          !file.read(reinterpret_cast<char*>(l.values.data() + size_t(r) * l.floats), 4 * l.floats)) {
+        fail("truncated (records)");
+        return;
+      }
+      l.names.emplace_back(name);
+    }
+    if (!ReadAreaTiles(file, lh[3], l.tiles)) {
+      fail("truncated (layer tiles)");
+      return;
+    }
+  }
+  REXLOG_INFO("skate2-looks: {} colour cubes, {} fog / {} sky / {} exposure / {} bloom records loaded",
+              area_cubes.size(), area_layers[0].names.size(), area_layers[1].names.size(),
+              area_layers[2].names.size(), area_layers[3].names.size());
+}
+
+// Per-layer crossfade state (UpdateAreaLooks, render thread) and the exposure it publishes to the
+// auto-exposure pin (game thread).
+struct AreaLayerFade {
+  int target = -1;
+  double start = 0.0;
+  std::array<float, 8> from{}, shown{};
+  bool have = false, fading = false;
+};
+std::array<AreaLayerFade, 4> area_fades;
+std::atomic<float> area_exposure{0.0f};
+}  // namespace
+
+int skate3::world_loading::AreaColourCubeAt(float x, float z) {
+  return AreaCodeAt(area_look_tiles, area_cubes.size(), x, z);
+}
+
+int skate3::world_loading::AreaColourCubeCount() { return int(area_cubes.size()); }
+
+const uint8_t* skate3::world_loading::AreaColourCube(int index) {
+  return index >= 0 && index < int(area_cubes.size()) ? area_cubes[size_t(index)].data() : nullptr;
+}
+
+const char* skate3::world_loading::AreaColourCubeName(int index) {
+  return index >= 0 && index < int(area_cube_names.size()) ? area_cube_names[size_t(index)].c_str() : "";
+}
+
+bool skate3::world_loading::UpdateAreaLooks(float x, float z, bool enabled, double fade_seconds, bool log,
+                                            AreaLookValues* out) {
+  if (!enabled || !IsSkate2Gameplay() || area_layers[0].names.empty()) {
+    area_exposure.store(0.0f, std::memory_order_relaxed);
+    for (AreaLayerFade& f : area_fades) f = AreaLayerFade{};
+    return false;
+  }
+  const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  static constexpr const char* kLayerNames[4] = {"fog", "sky", "exposure", "bloom"};
+  bool all = true;
+  for (size_t li = 0; li < area_layers.size(); ++li) {
+    const AreaLookLayer& l = area_layers[li];
+    AreaLayerFade& f = area_fades[li];
+    const int rec = AreaCodeAt(l.tiles, l.names.size(), x, z);
+    if (rec >= 0 && rec != f.target) {
+      const float* v = l.values.data() + size_t(rec) * l.floats;
+      if (!f.have) {
+        std::copy(v, v + l.floats, f.shown.begin());
+        f.have = true;
+      } else {
+        f.from = f.shown;
+        f.start = now;
+        f.fading = true;
+      }
+      if (log) {
+        REXLOG_INFO("skate2-looks: {} {} -> {} at ({:.0f}, {:.0f})", kLayerNames[li],
+                    f.target >= 0 ? l.names[size_t(f.target)] : std::string("none"), l.names[size_t(rec)], x, z);
+      }
+      f.target = rec;
+    }
+    if (f.fading) {
+      const float t = fade_seconds <= 0.0 ? 1.0f : float(std::clamp((now - f.start) / fade_seconds, 0.0, 1.0));
+      const float* v = l.values.data() + size_t(f.target) * l.floats;
+      for (uint32_t i = 0; i < l.floats; ++i) f.shown[i] = f.from[i] + (v[i] - f.from[i]) * t;
+      f.fading = t < 1.0f;
+    }
+    all = all && f.have;
+  }
+  if (!all) {
+    area_exposure.store(0.0f, std::memory_order_relaxed);
+    return false;
+  }
+  std::copy_n(area_fades[0].shown.begin(), 8, out->fog);
+  std::copy_n(area_fades[1].shown.begin(), 7, out->sky);
+  std::copy_n(area_fades[2].shown.begin(), 4, out->exposure);
+  std::copy_n(area_fades[3].shown.begin(), 5, out->bloom);
+  area_exposure.store(out->exposure[2], std::memory_order_relaxed);
+  return true;
+}
+
+float skate3::world_loading::AreaLookExposure() { return area_exposure.load(std::memory_order_relaxed); }
+
+int skate3::world_loading::NoSkateAreaAt(float x, float z) {
+  for (const NoSkateTile& t : no_skate_tiles) {
+    const float u = (x - (t.cx - t.half)) / (2.0f * t.half);
+    const float v = (z - (t.cz - t.half)) / (2.0f * t.half);
+    if (u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f) {
+      return t.codes[size_t(v * 128.0f) * 128 + size_t(u * 128.0f)];
+    }
+  }
+  return 0;
+}
+
 void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
                                     const std::filesystem::path& app_root) {
   skate2_ready.store(false);
+  RouteSkate2PedAnimations(vfs, app_root);
+  RouteSkate2GoalAnimations(vfs, app_root);
+  LoadNoSkateAreas(app_root);
+  LoadAreaLooks(app_root);
+  nsv_resume_note = app_root / "mods" / "skate2" / "nsv_resume.txt";
+  if (career_save_root.empty()) career_save_root = app_root;
   skate2_streams = {"BAM"};
   // Gate the Skate 2 goals' start markers before any early return: the
   // package's files load on every map whether or not New San Van is enabled.
@@ -667,8 +1233,17 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
   // header lines carry no key.
   nsv_challenge_keys.clear();
   nsv_challenge_names.clear();
+  nsv_challenge_streams.clear();
   nsv_teleport_exits.clear();
+  nsv_teleport_places.clear();
+  nsv_goal_places.clear();
+  nsv_goals_placed.clear();
+  nsv_challenge_destinations.clear();
+  nsv_listed_goals.clear();
+  nsv_goal_locators.clear();
+  nsv_goal_locator_keys.clear();
   nsv_intro_lines.clear();
+  nsv_skate2_scenes.clear();
   {
     std::ifstream list(app_root / "mods" / "skate2" / "goals-v1" / "goals.txt");
     std::string line;
@@ -676,12 +1251,18 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
       std::istringstream fields(line);
       std::string kind, key, name;
       if (kind.empty() && (fields >> kind >> key >> name) && kind == "intro" && key.size() == 8) {
-        uint32_t speaker = 0, number = 0;
+        IntroLines lines;
         for (std::string option; fields >> option;) {
-          if (option.rfind("speaker=", 0) == 0) speaker = uint32_t(std::strtoul(option.c_str() + 8, nullptr, 10));
-          if (option.rfind("line=", 0) == 0) number = uint32_t(std::strtoul(option.c_str() + 5, nullptr, 10));
+          if (option.rfind("speaker=", 0) == 0) lines.speaker = uint32_t(std::strtoul(option.c_str() + 8, nullptr, 10));
+          if (option.rfind("line=", 0) == 0) lines.line = uint32_t(std::strtoul(option.c_str() + 5, nullptr, 10));
+          if (option.rfind("effect=", 0) == 0) lines.effect = uint32_t(std::strtoul(option.c_str() + 7, nullptr, 10));
         }
-        if (speaker && number) nsv_intro_lines[uint32_t(std::strtoul(key.c_str(), nullptr, 16))] = {speaker, number};
+        if (!lines.speaker || !lines.line) lines.speaker = lines.line = 0;
+        if (lines.line || lines.effect) nsv_intro_lines[uint32_t(std::strtoul(key.c_str(), nullptr, 16))] = lines;
+        continue;
+      }
+      if (kind == "s2scene" && key.size() == 8) {
+        nsv_skate2_scenes.insert(uint32_t(std::strtoul(key.c_str(), nullptr, 16)));
         continue;
       }
       fields.clear();
@@ -694,15 +1275,84 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
       const uint64_t value = std::strtoull(key.c_str(), nullptr, 16);
       nsv_challenge_keys.insert(value);
       nsv_challenge_names[value] = kind + " " + name;
+      if (kind == "goal" || kind == "photo" || kind == "film" || kind == "skate" || kind == "hom" ||
+          kind == "race" || kind == "ftl" || kind == "contest" || kind == "1up")
+        nsv_listed_goals.insert(value);
+      std::vector<std::pair<std::string, std::array<float, 16>>> places;
       for (std::string option; fields >> option;) {
         if (kind == "teleport" && option.rfind("exit=", 0) == 0 && option.size() > 5)
           nsv_teleport_exits.insert(option.substr(5));
+        if (kind == "teleport" && option.rfind("to=", 0) == 0 && option.size() > 3)
+          nsv_challenge_destinations[value] = option.substr(3);
+        if (option.rfind("place=", 0) == 0) {
+          // place=<locator>@<16 comma-separated floats>
+          const auto at = option.find('@');
+          std::array<float, 16> m{};
+          size_t n = 0;
+          if (at != std::string::npos && at > 6) {
+            std::istringstream values(option.substr(at + 1));
+            for (std::string v; n < m.size() && std::getline(values, v, ',');) {
+              char* end = nullptr;
+              m[n] = std::strtof(v.c_str(), &end);
+              if (end == v.c_str() || *end) break;
+              ++n;
+            }
+          }
+          if (n == m.size() && std::isfinite(m[12]) && std::isfinite(m[13]) && std::isfinite(m[14]))
+            places.emplace_back(option.substr(6, at - 6), m);
+          else
+            REXLOG_WARN("skate2-goals: goals.txt {}: unreadable '{}'", name, option);
+        }
+        if (option.rfind("stream=", 0) == 0 && option.size() > 7) nsv_challenge_streams[value] = option.substr(7);
+        if (option.rfind("locators=", 0) == 0) {
+          std::istringstream names(option.substr(9));
+          for (std::string locator; std::getline(names, locator, ',');)
+            if (!locator.empty()) {
+              nsv_goal_locators.insert(locator);
+              if (kind == "goal") nsv_goal_locator_keys.emplace(locator, value);
+            }
+        }
+      }
+      if (kind == "teleport") {
+        // The exits are on the teleport's to= stream, else on its own stream= (BAM by default).
+        const auto to = nsv_challenge_destinations.find(value);
+        const auto own = nsv_challenge_streams.find(value);
+        const std::string exit_stream = to != nsv_challenge_destinations.end() ? to->second
+                                        : own != nsv_challenge_streams.end() ? own->second
+                                                                             : std::string("BAM");
+        for (const auto& [locator, m] : places) {
+          if (nsv_teleport_exits.contains(locator))
+            nsv_teleport_places[locator] = TeleportPlacement{name, exit_stream, m};
+        }
+        if (to != nsv_challenge_destinations.end() && places.empty())
+          REXLOG_WARN("skate2-goals: goals.txt teleport {} leads to stream {} but places no exit", name, to->second);
+      } else if (nsv_listed_goals.contains(value)) {
+        const auto own = nsv_challenge_streams.find(value);
+        const std::string goal_stream = own != nsv_challenge_streams.end() ? own->second : std::string("BAM");
+        for (const auto& [locator, m] : places) {
+          if (nsv_goal_locators.contains(locator)) {
+            nsv_goal_places[locator] = TeleportPlacement{name, goal_stream, m};
+            nsv_goals_placed.insert(value);
+          }
+        }
       }
     }
     if (!nsv_challenge_keys.empty()) {
       REXLOG_INFO("skate2-goals: {} New San Van challenges (goals.txt); left out of every other map",
                   nsv_challenge_keys.size());
     }
+  }
+  package_volumes.clear();
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    std::ifstream list(app_root / "mods" / "skate2" / "goals-v1" / "volumes.txt");
+    std::string id, goal, role;
+    PackageVolume v;
+    while (list >> id >> goal >> role >> v.lo[0] >> v.lo[1] >> v.lo[2] >> v.hi[0] >> v.hi[1] >> v.hi[2]) {
+      v.label = id + "(" + goal + " " + role + ")";
+      package_volumes.push_back(v);
+    }
+    if (!package_volumes.empty())
+      REXLOG_INFO("skate2-goals: {} goal trigger volumes traced (volumes.txt)", package_volumes.size());
   }
   if (!vfs || !REXCVAR_GET(skate3_skate2_enabled)) return;
   // The prepared map is the release artifact. Its catalogs, global cells,
@@ -737,11 +1387,11 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
   // Census needs the authored water/road/crosswalk policy. Older terrain
   // classification bakes must be regenerated by the installer.
   {
-    std::ifstream navigation(bam / "NAVIGATION_COMPLETE_V4");
+    std::ifstream navigation(bam / "NAVIGATION_COMPLETE_V5");
     std::string magic, extra;
     uint32_t cells = 0, polygons = 0;
     bam_navigation_ready = bool(navigation >> magic >> cells >> polygons) &&
-        magic == "NSV_NAVIGATION_V4" && cells > 0 && cells <= 4096 &&
+        magic == "NSV_NAVIGATION_V5" && cells > 0 && cells <= 4096 &&
         polygons > 0 && polygons <= 1000000 && !(navigation >> extra);
     if (bam_navigation_ready)
       REXLOG_INFO("skate2-lw: prepared navigation cells={} polygons={} policy=water-pavement-crosswalks-v4", cells, polygons);
@@ -849,14 +1499,17 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
                   models.string());
     }
   }
-  // Skate 2's DLC maps (tools/build_skate2_dlc_maps.py): each world stream is
-  // mounted at data/content/world/stream/<Stream>, the same layout as BAM,
-  // and runs in BAM's place for the New San Vanelona entries that name it.
-  const auto dlc = app_root / "mods" / "skate2" / "dlc-maps-v1";
-  if (std::filesystem::is_regular_file(dlc / "DLC_MAPS_COMPLETE_V1")) {
+  // Skate 2's DLC maps (tools/build_skate2_dlc_maps.py) and the Training
+  // Facility interior (tools/build_skate2_training_facility.py, round 393):
+  // each world stream is mounted at data/content/world/stream/<Stream>, the
+  // same layout as BAM, and runs in BAM's place for the New San Vanelona
+  // entries (and the goals package's teleports) that name it.
+  const auto mount_streams = [&](const std::filesystem::path& dlc, const char* marker, const char* device_name,
+                                 const char* what, const char* tool) {
+    if (!std::filesystem::is_regular_file(dlc / marker)) return;
     std::unordered_set<uint64_t> dlc_lighting;
     std::ifstream dlc_ids(dlc / "lighting_texture_ids.txt");
-    auto device = std::make_unique<rex::filesystem::HostPathDevice>("skate2dlc:", dlc, true);
+    auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_name, dlc, true);
     if (skate3::world_loading::ReadBamLightingIds(dlc_ids, dlc_lighting) &&
         device->Initialize() && vfs->RegisterDevice(std::move(device))) {
       std::string mounted;
@@ -867,18 +1520,18 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
             "\\Device\\Harddisk0\\Partition1\\data\\content\\world\\stream\\" + stream;
         std::ifstream catalog(entry.path() / (stream + "_Pres.xsm"), std::ios::binary);
         std::array<char, 8> h{};
-        if (stream.size() < 64 && catalog.read(h.data(), h.size()) &&
+        if (stream.size() < 64 && StreamIndex(stream) < 0 && catalog.read(h.data(), h.size()) &&
             std::memcmp(h.data(), "CMAP\0\0\0\3", 8) == 0 &&
-            vfs->RegisterSymbolicLink(guest, "skate2dlc:\\" + stream) &&
+            vfs->RegisterSymbolicLink(guest, std::string(device_name) + "\\" + stream) &&
             vfs->ResolvePath(guest + "\\" + stream + "_Pres.xsm")) {
           skate2_streams.push_back(stream);
           const bool classic = stream == "DLC_School" || stream == "DLC_Community_Center" || stream == "DLC_Parkade";
           uint32_t cells = 0, polygons = 0, census = 0, roads = 0;
           std::string nav_magic, actor_magic, extra;
-          std::ifstream nav(entry.path() / "NAVIGATION_COMPLETE_V4");
+          std::ifstream nav(entry.path() / "NAVIGATION_COMPLETE_V5");
           std::ifstream actors(entry.path() / "LIVINGWORLD_COMPLETE_V9");
           const bool ready = classic && bool(nav >> nav_magic >> cells >> polygons) &&
-              nav_magic == "NSV_NAVIGATION_V4" && cells > 0 && cells <= 4096 &&
+              nav_magic == "NSV_NAVIGATION_V5" && cells > 0 && cells <= 4096 &&
               polygons > 0 && polygons <= 1000000 && !(nav >> extra) &&
               bool(actors >> actor_magic >> census >> roads) && actor_magic == "NSV_DLC_LIVINGWORLD_V9" &&
               census > 0 && census <= 4096 && roads > 0 && roads <= 4096 && !(actors >> extra);
@@ -889,18 +1542,21 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
                         stream, ready, census, roads, cells, polygons);
           mounted += (mounted.empty() ? "" : ", ") + stream;
         } else {
-          REXLOG_WARN("skate2: DLC map stream {} not mounted", stream);
+          REXLOG_WARN("skate2: {} stream {} not mounted", what, stream);
         }
       }
       // Their hashed lighting pages need the same exact-ID binding bridge.
       if (REXCVAR_GET(skate3_skate2_texture_identity))
         bam_lighting_ids.insert(dlc_lighting.begin(), dlc_lighting.end());
-      REXLOG_INFO("skate2: DLC map streams ready: {}", mounted);
+      REXLOG_INFO("skate2: {} streams ready: {}", what, mounted);
     } else {
-      REXLOG_WARN("skate2: DLC maps at {} invalid; run tools/build_skate2_dlc_maps.py",
-                  dlc.string());
+      REXLOG_WARN("skate2: {} streams at {} invalid; run {}", what, dlc.string(), tool);
     }
-  }
+  };
+  mount_streams(app_root / "mods" / "skate2" / "dlc-maps-v1", "DLC_MAPS_COMPLETE_V1", "skate2dlc:", "DLC map",
+                "tools/build_skate2_dlc_maps.py");
+  mount_streams(app_root / "mods" / "skate2" / "training-facility-v1", "TRAINING_FACILITY_COMPLETE_V1",
+                "skate2tf:", "Training Facility", "tools/build_skate2_training_facility.py");
   // Skate 2's world audio maps (tools/build_skate2_audio.py), mounted at
   // data\audio\skate2. While New San Van or a DLC map loads, the audio world
   // takes them in place of the template district's maps (sub_828DCCF8).
@@ -954,6 +1610,7 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
   }
   InstallOriginalLivingWorld(vfs, app_root / "mods" / "skate2" / "livingworld-v1");
   skate2_ready.store(true);
+  ResumeCareerWhereSaved();
   REXLOG_INFO("skate2: prepared BAM files ready; press Ctrl+F7 during unpaused gameplay; files={}",
               bam.string());
 }
@@ -1452,7 +2109,157 @@ void ArmTemplate(uint64_t world) {
   template_deadline.store(world ? (std::chrono::steady_clock::now() + std::chrono::seconds(60))
                                       .time_since_epoch().count() : 0);
 }
+
+// New San Van career saves (skate3_nsv_career_saves). A career saved in New
+// San Van keeps New San Van's coordinates under the template district's world
+// key (the void of 22 Oct when it loaded into Skate 3's Downtown). The game
+// boots straight into the career's world (log 361: the first world load is
+// the saved district), so when the latest career save was made in New San Van
+// or a Skate 2 DLC map, that district is armed as the template at startup and
+// its first load becomes the saved stream again: the skater starts where the
+// save left them. Every career save request (sub_82522BB8 kind 0: the six
+// autosave triggers) records where it was made; once SKATER.P is rewritten the
+// resume note mods/skate2/nsv_resume.txt is written (New San Van) or removed
+// (Skate 3). The note names the save file, its size and write time, so a save
+// replaced outside the game (another profile, an older backup) never resumes.
+struct PendingCareerSave {
+  bool active = false, nsv = false;
+  uint64_t world = 0;
+  std::string stream;
+  std::filesystem::file_time_type requested{};
+  std::chrono::steady_clock::time_point deadline{}, next_check{};
+  std::filesystem::path seen;               // rewritten save, waiting for it to stop changing
+  std::filesystem::file_time_type seen_written{};
+  uintmax_t seen_size = 0;
+};
+std::mutex career_save_mutex;
+PendingCareerSave pending_career_save;  // guarded by career_save_mutex
+std::atomic<bool> resume_armed{false};
+
+std::vector<std::filesystem::path> CareerSaveFiles() {
+  std::vector<std::filesystem::path> out;
+  std::error_code ec;
+  for (const auto& profile : std::filesystem::directory_iterator(career_save_root, ec)) {
+    const auto file = profile.path() / "454108E6" / "00000001" / "ALIAS_SKATER" / "SKATER.P";
+    if (std::filesystem::is_regular_file(file, ec)) out.push_back(file);
+  }
+  return out;
+}
+
+int64_t FileTicks(const std::filesystem::file_time_type& t) {
+  return int64_t(t.time_since_epoch().count());
+}
+
+void NoteCareerSaveRequest(uint8_t* base) {
+  if (!REXCVAR_GET(skate3_nsv_career_saves) || nsv_resume_note.empty()) return;
+  std::lock_guard lock(career_save_mutex);
+  PendingCareerSave& p = pending_career_save;
+  p.active = true;
+  p.nsv = skate2_loading.load();
+  p.world = WorldField(base, 48);
+  const int stream = loaded_stream.load();
+  p.stream = p.nsv && stream >= 0 && stream < int(skate2_streams.size()) ? skate2_streams[stream] : std::string();
+  p.requested = std::filesystem::file_time_type::clock::now();
+  p.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  p.next_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  p.seen.clear();
+  REXLOG_INFO("nsv-autosave: career save requested in {} (world {:016X}{})",
+              p.nsv ? "New San Van" : "a Skate 3 map", p.world, p.nsv ? ", stream " + p.stream : std::string());
+}
+
+// Gameplay frames: once the requested save has rewritten SKATER.P, write or
+// remove the resume note.
+void PollCareerSave() {
+  std::lock_guard lock(career_save_mutex);
+  PendingCareerSave& p = pending_career_save;
+  if (!p.active) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < p.next_check) return;
+  p.next_check = now + std::chrono::milliseconds(500);
+  std::error_code ec;
+  for (const auto& file : CareerSaveFiles()) {
+    const auto written = std::filesystem::last_write_time(file, ec);
+    if (ec || written < p.requested) continue;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec) continue;
+    // Settled: the same write time and size on two checks 500 ms apart.
+    if (file != p.seen || written != p.seen_written || size != p.seen_size) {
+      p.seen = file;
+      p.seen_written = written;
+      p.seen_size = size;
+      return;
+    }
+    p.active = false;
+    p.seen.clear();
+    if (p.nsv && IsCityDistrict(p.world) && !p.stream.empty()) {
+      std::ofstream note(nsv_resume_note, std::ios::binary | std::ios::trunc);
+      note << "NSV_RESUME_V1\n"
+           << "save " << rex::path_to_utf8(file) << "\n"
+           << "size " << size << "\n"
+           << "written " << FileTicks(written) << "\n"
+           << fmt::format("world {:016X}\n", p.world) << "stream " << p.stream << "\n";
+      REXLOG_INFO("nsv-autosave: career saved in New San Van ({}); the next launch starts there", p.stream);
+    } else {
+      std::filesystem::remove(nsv_resume_note, ec);
+      REXLOG_INFO("nsv-autosave: career saved{}", p.nsv ? " (New San Van, no resume: unexpected world)" : "");
+    }
+    return;
+  }
+  if (now > p.deadline) {
+    p.active = false;
+    REXLOG_INFO("nsv-autosave: no career save file changed within 60 s of the request");
+  }
+}
 }  // namespace
+
+// Startup, after the Skate 2 streams are ready: a valid resume note arms its
+// district for the career's first world load.
+void ResumeCareerWhereSaved() {
+  if (!REXCVAR_GET(skate3_nsv_career_saves) || nsv_resume_note.empty()) return;
+  std::ifstream in(nsv_resume_note, std::ios::binary);
+  if (!in) return;
+  std::string line, save, stream;
+  uint64_t size = 0, world = 0;
+  int64_t written = 0;
+  bool version = false;
+  while (std::getline(in, line)) {
+    std::istringstream fields(line);
+    std::string key;
+    fields >> key;
+    if (key == "NSV_RESUME_V1") version = true;
+    else if (key == "save") save = line.substr(5);
+    else if (key == "size") fields >> size;
+    else if (key == "written") fields >> written;
+    else if (key == "world") fields >> std::hex >> world;
+    else if (key == "stream") fields >> stream;
+  }
+  std::error_code ec;
+  const std::filesystem::path file = rex::to_path(save);
+  // Write times compare within 2 s (the note is written once the file stopped
+  // changing; filesystems round times).
+  const int64_t two_seconds = int64_t(std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
+                                          std::chrono::seconds(2)).count());
+  const bool same = version && !save.empty() && std::filesystem::is_regular_file(file, ec) &&
+                    std::filesystem::file_size(file, ec) == size &&
+                    std::llabs(FileTicks(std::filesystem::last_write_time(file, ec)) - written) <= two_seconds;
+  const int stream_index = StreamIndex(stream);
+  if (!same || stream_index < 0 || !IsCityDistrict(world)) {
+    REXLOG_INFO("nsv-autosave: resume note ignored ({})",
+                !same ? "the career save changed since" : "unknown stream or world");
+    return;
+  }
+  requested_stream.store(stream_index);
+  ArmTemplate(world);
+  resume_armed.store(true);
+  REXLOG_INFO("nsv-autosave: the career was last saved in New San Van ({}); its first load (world {:016X}) "
+              "starts there", stream, world);
+}
+
+// Career save requests: r4 = kind (0 = the career profile).
+extern "C" REX_FUNC(sub_82522BB8) {
+  if (ctx.r4.u32 == 0) NoteCareerSaveRequest(base);
+  __imp__sub_82522BB8(ctx, base);
+}
 
 // Locations-menu pick of a New San Van spot (skate3_nsv_menu.cpp). Chooses the
 // world key the retail teleport step runs with: inside New San Van (+40 ==
@@ -1468,7 +2275,8 @@ bool skate3::world_loading::ArmMenuSpawn(uint8_t* base, const std::string& label
   }
   const int stream_index = StreamIndex(stream);
   if (stream_index < 0) {
-    REXLOG_WARN("skate2: '{}' needs world stream {}; run tools/build_skate2_dlc_maps.py",
+    REXLOG_WARN("skate2: '{}' needs world stream {}; run the New San Van setup (tools/build_skate2_dlc_maps.py, "
+                "tools/build_skate2_training_facility.py)",
                 label, stream);
     return false;
   }
@@ -1484,8 +2292,13 @@ bool skate3::world_loading::ArmMenuSpawn(uint8_t* base, const std::string& label
     return true;
   }
   requested_stream.store(stream_index);
-  world_key = IsCityDistrict(current) ? current
-            : IsCityDistrict(loaded) ? loaded : kDowntownWorld;
+  // Always Downtown's template (user, log 424: the career save loaded Skate 3's Downtown, a void). New San
+  // Van used to inherit the district it was entered from; entered from University it ran under
+  // University's world key while every package goal, teleport and the game's own career save name
+  // Downtown's (the goals' WORLD_KEY): log 422's void at Monster Open, log 423's University goal hulls
+  // falling over New San Van, and log 424's resume refused (note University, save Downtown). One template
+  // on every entry path keeps those keys in agreement; the load is a full reload either way (+40 invalid).
+  world_key = kDowntownWorld;
   uint64_t raw_loaded, raw_world;
   std::memcpy(&raw_loaded, base + kWorldState + 40, 8);
   std::memcpy(&raw_world, base + kWorldState + 48, 8);
@@ -1500,28 +2313,362 @@ bool skate3::world_loading::ArmMenuSpawn(uint8_t* base, const std::string& label
   return true;
 }
 
+// ---- Game memory pools (round 369) ----
+// Slappy's Deathrace crash (log 452, dump skate3.exe.9420.dmp): the 7th deathrace started in a row came
+// back from a pool allocation with nothing and the game's arena load (sub_82CFF000) copied the mission
+// file into guest address 0 on the rwfilesys thread. The dump holds no guest memory, so the log has to
+// name the pool. The game's tables: pools at 0x82FDF420 (20-byte rows {name, id, kind, ?, size}, 25 of
+// them; ChallengeHeap is only 3 MiB), memory categories at 0x82FDF618 (28-byte rows {name, budget, ?,
+// main pool id, physical pool id, ...}, 77 of them: 'Challenge' -> ChallengeHeap). At runtime the
+// categories route through manager+49588 + category*108: +0 the primary route, +4 the fallback, each
+// route's first word the allocator; general heaps (vtable 0x823177E4, log049) keep capacity +12, used +16
+// and peak +20.
+namespace {
+constexpr uint32_t kPoolTable = 0x82FDF420, kPoolRows = 25;
+constexpr uint32_t kCategoryTable = 0x82FDF618, kCategoryRows = 77;
+constexpr uint32_t kGeneralHeapVtable = 0x823177E4;
+
+uint32_t PoolWord(uint8_t* base, uint32_t object, uint32_t offset) {
+  uint32_t value = 0;
+  if (object >= 0x10000 && object <= 0xfffe0000) GuestU32(base, object + offset, value);
+  return value;
+}
+
+struct PoolMargin {
+  uint32_t allocator = 0, capacity = 0, used = 0, peak = 0;
+  std::string name;
+};
+
+// Every general heap the categories route to, named from the pool table (by the category's main pool id
+// for primary routes, else by a unique capacity match).
+std::vector<PoolMargin> ReadPoolMargins(uint8_t* base) {
+  std::vector<PoolMargin> out;
+  const uint32_t manager = PoolWord(base, PoolWord(base, 0x830CFEEC, 0), 4);
+  const uint32_t entries = PoolWord(base, manager, 49588);
+  if (entries < 0x10000 || entries > 0xfffd0000) return out;
+  const auto pool_name = [&](uint32_t id) {
+    return id < kPoolRows ? GuestString(base, PoolWord(base, kPoolTable + id * 20, 0)) : std::string();
+  };
+  for (uint32_t c = 0; c < kCategoryRows; ++c) {
+    for (const uint32_t route_offset : {0u, 4u}) {
+      const uint32_t allocator = PoolWord(base, PoolWord(base, entries + c * 108, route_offset), 0);
+      if (allocator < 0x10000 || PoolWord(base, allocator, 0) != kGeneralHeapVtable) continue;
+      if (std::any_of(out.begin(), out.end(), [&](const PoolMargin& m) { return m.allocator == allocator; })) {
+        continue;
+      }
+      PoolMargin m;
+      m.allocator = allocator;
+      m.capacity = PoolWord(base, allocator, 12);
+      m.used = PoolWord(base, allocator, 16);
+      m.peak = PoolWord(base, allocator, 20);
+      if (route_offset == 0) m.name = pool_name(PoolWord(base, kCategoryTable + c * 28, 12));
+      if (m.name.empty()) {
+        uint32_t matches = 0;
+        for (uint32_t id = 0; id < kPoolRows; ++id) {
+          if (PoolWord(base, kPoolTable + id * 20, 16) == m.capacity) {
+            ++matches;
+            m.name = pool_name(id);
+          }
+        }
+        if (matches != 1) m.name = fmt::format("pool {:08X}", allocator);
+      }
+      out.push_back(std::move(m));
+    }
+  }
+  // Fullest first.
+  std::sort(out.begin(), out.end(), [](const PoolMargin& a, const PoolMargin& b) {
+    return uint64_t(a.used) * std::max(b.capacity, 1u) > uint64_t(b.used) * std::max(a.capacity, 1u);
+  });
+  return out;
+}
+
+std::string DescribePoolMargins(const std::vector<PoolMargin>& pools) {
+  std::string s;
+  for (const PoolMargin& m : pools) {
+    if (!s.empty()) s += ", ";
+    s += fmt::format("{} {:.2f}/{:.2f} MiB (peak {:.2f})", m.name, m.used / 1048576.0, m.capacity / 1048576.0,
+                     m.peak / 1048576.0);
+  }
+  return s.empty() ? std::string("not readable yet") : s;
+}
+
+std::string DescribeAllocator(uint8_t* base, uint32_t allocator) {
+  for (const PoolMargin& m : ReadPoolMargins(base)) {
+    if (m.allocator == allocator) {
+      return fmt::format("{} ({:.2f} of {:.2f} MiB used, peak {:.2f})", m.name, m.used / 1048576.0,
+                         m.capacity / 1048576.0, m.peak / 1048576.0);
+    }
+  }
+  return fmt::format("allocator {:08X}", allocator);
+}
+
+std::string CategoryName(uint8_t* base, uint32_t category) {
+  return category < kCategoryRows ? GuestString(base, PoolWord(base, kCategoryTable + category * 28, 0))
+                                  : fmt::format("category {}", category);
+}
+}  // namespace
+
+// ---- New San Van goal starts: the game state and the black screen (round 371) ----
+// User (round 371): starting a New San Van goal (walking up to it or from the map), the sign-up screen showed
+// Skate 3's Downtown behind it, and the skater showed for a moment before the sign-up screen and before the
+// intro. Log 452: the goal start teleports within the city (BeforeRetailTeleport, 'stays in the city') and the
+// game then leaves its gameplay state (sub_8270C890 event 4) for the sign-up screen; that cleared bam_gameplay
+// until gameplay resumed (event 0), so for those 4-7 s New San Van's own handling was off (Skate 3's
+// inherited Downtown backdrop unhidden, the area look back at Skate 3's; the goal script trace tagged the
+// sign-up's Challenge.GetHighScore '[s3]'). After the sign-up, gameplay ran: StartPresentation +85 ms, the
+// intro scene start +1.1 s, the intro's first published frame +1 s more: 2.2 s of the skater.
+// Round 372 (log 453): (1) a contest calls StartPresentation again at every round start (no scene follows):
+// each blacked out the running goal for the 4 s fallback (HUD over black). Only a goal's START blacks out now:
+// its first presentation since the goal start (goal_start_presented; cleared at the goal's end
+// (Progression.CompleteChallenge / ChallengeCompleted), a Challenge Map start, or leaving gameplay). (2) A
+// walk-up start neither teleports nor leaves the gameplay state: the sign-up shows over the goal's fixed camera
+// and accepting runs PinAI (goals with AI competitors) ~150 ms before StartPresentation: black from there.
+namespace {
+std::atomic<int64_t> in_city_transition_ms{0};  // the next gameplay-state exit keeps New San Van on
+std::atomic<int64_t> goal_sign_up_ms{0};        // an in-city goal start whose sign-up is pending
+std::atomic<bool> goal_start_presented{false};  // the current goal's start presentation ran (goal under way)
+std::atomic<bool> goal_black_accepted{false};   // the presentation phase followed an accepted sign-up
+enum GoalBlackPhase : int {
+  kBlackOff,
+  kBlackBeforeSignUp,     // Challenge Map goal start -> its sign-up / loading screen
+  kBlackAccepted,         // sign-up accepted (PinAI) or gameplay resumed after it -> StartPresentation
+  kBlackPresentation,     // the goal's first StartPresentation -> the intro scene starts (else: no intro)
+  kBlackIntroLoading,     // intro scene start -> its first published scene
+  kBlackIntroPublished,   // -> the renderer draws that scene
+};
+std::atomic<int> goal_black_phase{kBlackOff};
+std::atomic<int64_t> goal_black_phase_ms{0};
+std::atomic<uint64_t> goal_black_end_generation{0};
+
+int64_t SteadyNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void SetGoalBlack(int phase, const char* why) {
+  static constexpr const char* kNames[] = {"off", "on until the sign-up screen shows",
+                                           "on, the sign-up was accepted",
+                                           "on, waiting for the intro scene", "on, the intro is loading",
+                                           "on until the intro's first frame is drawn"};
+  const int old = goal_black_phase.exchange(phase);
+  goal_black_phase_ms.store(SteadyNowMs());
+  if (old != phase && REXCVAR_GET(skate3_skate2_goals_log)) {
+    REXLOG_INFO("skate2-goals: goal start black screen {} ({})", kNames[phase], why);
+  }
+}
+
+// Goal script steps (main thread).
+void GoalBlackOnScript(const char* name) {
+  const bool ended = std::strcmp(name, "Progression.CompleteChallenge") == 0 ||
+                     std::strcmp(name, "ChallengeCompleted") == 0;
+  if (ended) {
+    // The goal is over (finished or quit): the next presentation belongs to the next goal's start.
+    goal_start_presented.store(false);
+    if (goal_black_phase.load() != kBlackOff) SetGoalBlack(kBlackOff, name);
+    return;
+  }
+  if (!skate3::world_loading::IsSkate2Gameplay() || !REXCVAR_GET(skate3_skate2_goal_start_black)) return;
+  const int phase = goal_black_phase.load();
+  const bool presented = goal_start_presented.load();
+  if (std::strcmp(name, "ChallengePresentation.StartPresentation") == 0) {
+    // The goal's start presentation (after an accepted sign-up, a Challenge Map start, or the first one of a
+    // goal started without either signal); later ones (contest rounds) leave the screen alone.
+    if (phase == kBlackAccepted || phase == kBlackBeforeSignUp || (phase == kBlackOff && !presented)) {
+      goal_black_accepted.store(phase != kBlackOff);
+      goal_start_presented.store(true);
+      SetGoalBlack(kBlackPresentation, "the goal's start presentation");
+    } else if (phase == kBlackOff) {
+      goal_start_presented.store(true);
+    }
+  } else if (std::strcmp(name, "PinAI") == 0) {
+    // Accepting a walk-up sign-up: the AI competitors are pinned to their start spots first.
+    if (phase == kBlackOff && !presented) SetGoalBlack(kBlackAccepted, "PinAI, the sign-up was accepted");
+  } else if (std::strcmp(name, "NotifyChallengeRunning") == 0 || std::strcmp(name, "HUD.RegisterHUD") == 0 ||
+             std::strcmp(name, "SetupObjectiveHUDData") == 0) {
+    goal_start_presented.store(true);
+    if (phase == kBlackAccepted || phase == kBlackPresentation) {
+      SetGoalBlack(kBlackOff, name);  // the goal runs without an intro
+    }
+  }
+}
+}  // namespace
+
+bool skate3::world_loading::GoalStartBlack(uint64_t scene_generation, bool ui_up) {
+  const int phase = goal_black_phase.load(std::memory_order_relaxed);
+  if (phase == kBlackOff) return false;
+  if (!REXCVAR_GET(skate3_skate2_goal_start_black)) {
+    SetGoalBlack(kBlackOff, "switched off");
+    return false;
+  }
+  const int64_t age = SteadyNowMs() - goal_black_phase_ms.load(std::memory_order_relaxed);
+  switch (phase) {
+    case kBlackBeforeSignUp:
+      if (ui_up && age >= 50) {
+        SetGoalBlack(kBlackOff, "the sign-up screen is up");
+        return false;
+      }
+      if (age > 1500) {
+        SetGoalBlack(kBlackOff, "1.5 s without the sign-up screen");
+        return false;
+      }
+      return true;
+    case kBlackAccepted:
+      if (age > 400) {
+        SetGoalBlack(kBlackOff, "no presentation 400 ms after the sign-up (cancelled)");
+        return false;
+      }
+      return true;
+    case kBlackPresentation:
+      // After an accepted sign-up the intro can take ~1.1 s to start (log 453 deathraces); a start
+      // presentation seen without an accepted sign-up gives up sooner.
+      if (age > (goal_black_accepted.load(std::memory_order_relaxed) ? 4000 : 2000)) {
+        SetGoalBlack(kBlackOff, "no intro scene after the start presentation");
+        return false;
+      }
+      return true;
+    case kBlackIntroLoading:
+      if (age > 10000) {
+        SetGoalBlack(kBlackOff, "the intro published nothing for 10 s");
+        return false;
+      }
+      return true;
+    case kBlackIntroPublished:
+      if (scene_generation >= goal_black_end_generation.load(std::memory_order_relaxed) || age > 2000) {
+        SetGoalBlack(kBlackOff, "the intro's first frame");
+        return false;
+      }
+      return true;
+  }
+  return false;
+}
+
+void skate3::world_loading::GoalStartScenePublished(uint64_t generation) {
+  int expected = kBlackIntroLoading;
+  if (goal_black_phase.load(std::memory_order_relaxed) == kBlackIntroLoading) {
+    goal_black_end_generation.store(generation, std::memory_order_relaxed);
+    if (goal_black_phase.compare_exchange_strong(expected, kBlackIntroPublished)) {
+      goal_black_phase_ms.store(SteadyNowMs());
+    }
+  }
+}
+
 // Inside BAM the loaded world (+40) is the template district, so a retail
 // destination in that district would compare equal and teleport to Skate 3
 // coordinates inside New San Van. An invalid +40 forces the full reload.
-void skate3::world_loading::BeforeRetailTeleport(uint8_t* base, uint64_t world,
-                                                  const std::string& locator) {
-  if (!skate2_loading.load() || world == kNewSanVanWorld) return;
-  if (world == WorldField(base, 40) && nsv_teleport_exits.contains(locator)) {
-    REXLOG_INFO("skate2: New San Van teleport to '{}' stays in the city (no reload)", locator);
-    return;
+// User, log 422: New San Van entered from the University map loads with University's world as its template
+// (+40 CB473E68A2EAFABA), while every package goal and teleport names Downtown's (4773016A41B2E05E, the
+// template New San Van normally loads under). Starting Monster Open from the Challenge Map then compared unequal,
+// forced a full reload into Skate 3's retail Downtown and placed the skater at the goal's coordinates in the void.
+// A package locator naming the goals' world while New San Van is loaded under another template is the same city:
+// the teleport names the loaded template instead, exactly the Downtown-template case.
+constexpr uint64_t kNewSanVanGoalsWorld = 0x4773016A41B2E05Eull;  // tools/build_skate2_goals.py WORLD_KEY
+
+int skate3::world_loading::PackageTeleportExit(const std::string& locator, std::string& teleport,
+                                               std::string& stream, std::array<float, 16>& matrix) {
+  if (!skate2_loading.load()) return 0;
+  const auto it = nsv_teleport_places.find(locator);
+  if (it == nsv_teleport_places.end()) return 0;
+  teleport = it->second.teleport;
+  stream = it->second.stream;
+  matrix = it->second.matrix;
+  const int current = loaded_stream.load();
+  const bool here = current >= 0 && current < int(skate2_streams.size()) && skate2_streams[current] == stream;
+  return here ? 1 : 2;
+}
+
+bool skate3::world_loading::PackageGoalStartElsewhere(const std::string& locator, std::string& goal,
+                                                     std::string& stream, std::array<float, 16>& matrix) {
+  if (!skate2_loading.load()) return false;
+  const auto it = nsv_goal_places.find(locator);
+  if (it == nsv_goal_places.end() || StreamIndex(it->second.stream) < 0) return false;
+  const int current = loaded_stream.load();
+  if (current >= 0 && current < int(skate2_streams.size()) && skate2_streams[current] == it->second.stream)
+    return false;
+  goal = it->second.teleport;
+  stream = it->second.stream;
+  matrix = it->second.matrix;
+  return true;
+}
+
+uint64_t skate3::world_loading::BeforeRetailTeleport(uint8_t* base, uint64_t world,
+                                                      const std::string& locator) {
+  if (!skate2_loading.load() || world == kNewSanVanWorld) return world;
+  const bool package = nsv_teleport_exits.contains(locator) || nsv_goal_locators.contains(locator);
+  const uint64_t loaded = WorldField(base, 40);
+  if (package && world == kNewSanVanGoalsWorld && loaded != world && loaded != ~uint64_t(0) && loaded != 0) {
+    REXLOG_INFO("skate2: New San Van {} to '{}' names world {:016X}; New San Van is loaded under template {:016X}, "
+                "the same city",
+                nsv_teleport_exits.contains(locator) ? "teleport" : "goal start", locator, world, loaded);
+    world = loaded;
+  }
+  if (world == loaded && package) {
+    REXLOG_INFO("skate2: New San Van {} to '{}' stays in the city (no reload)",
+                nsv_teleport_exits.contains(locator) ? "teleport" : "goal start", locator);
+    // The world stays New San Van: the gameplay-state exit that follows (sign-up screen, teleport) keeps
+    // New San Van's handling on (see sub_8270C890), also if that exit came first.
+    in_city_transition_ms.store(SteadyNowMs());
+    if (skate2_loading.load()) bam_gameplay.store(true);
+    if (!nsv_teleport_exits.contains(locator)) {
+      goal_start_presented.store(false);  // a new goal starts
+      if (REXCVAR_GET(skate3_skate2_goal_start_black)) {
+        goal_sign_up_ms.store(SteadyNowMs());
+        SetGoalBlack(kBlackBeforeSignUp, "goal start");
+      }
+    }
+    // Goals log: every pool's margin as the previous goal hands over (round 369: a pool ran out on the
+    // 7th deathrace in a row; a pool whose 'used' climbs goal after goal keeps something per goal).
+    if (REXCVAR_GET(skate3_skate2_goals_log)) {
+      REXLOG_INFO("skate2-goals: memory pools at {} '{}' (fullest first): {}",
+                  nsv_teleport_exits.contains(locator) ? "teleport" : "goal start", locator,
+                  DescribePoolMargins(ReadPoolMargins(base)));
+    }
+    if (const auto it = nsv_goal_locator_keys.find(locator); it != nsv_goal_locator_keys.end()) {
+      map_start_goal.store(it->second);
+      map_start_until.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count() + 60000);
+    }
+    return world;
   }
   lw_load_group_pending.store(false);
   lw_load_group_loaded.store(false);
   const uint64_t invalid = ~uint64_t(0);
   std::memcpy(base + kWorldState + 40, &invalid, 8);
   REXLOG_INFO("skate2: leaving New San Van for world {:016X}; forcing a full reload", world);
+  return world;
 }
 
 // Log012 establishes event3 -> 82706F50 -> 82720B50 as the normal menu
 // teleport. Run that same branch on the gameplay thread, without replay flags.
 extern "C" REX_FUNC(sub_8270C890) {
-  if (ctx.r4.u32 == 0 || ctx.r4.u32 == 1) bam_gameplay.store(skate2_loading.load());
-  else if (ctx.r4.u32 == 4) bam_gameplay.store(false);
+  // The gameplay state's events: 0 enter, 1 update, 4 exit. An exit for an in-city goal start or teleport
+  // (BeforeRetailTeleport just before) keeps New San Van's handling on: the world does not change (round 371:
+  // the sign-up screen showed Skate 3's Downtown backdrop). Any other exit (frontend, a full reload) clears it.
+  if (ctx.r4.u32 == 0 || ctx.r4.u32 == 1) {
+    bam_gameplay.store(skate2_loading.load());
+    if (ctx.r4.u32 == 0) {
+      const int64_t sign_up = goal_sign_up_ms.exchange(0);
+      if (sign_up && SteadyNowMs() - sign_up < 600000 && skate2_loading.load() &&
+          REXCVAR_GET(skate3_skate2_goal_start_black) && !goal_start_presented.load()) {
+        SetGoalBlack(kBlackAccepted, "gameplay resumed after the sign-up screen");
+      }
+    }
+  } else if (ctx.r4.u32 == 4) {
+    const int64_t mark = in_city_transition_ms.exchange(0);
+    if (mark && SteadyNowMs() - mark < 2000 && skate2_loading.load()) {
+      if (REXCVAR_GET(skate3_skate2_goals_log)) {
+        REXLOG_INFO("skate2: the gameplay state paused for an in-city goal start or teleport; New San Van stays on");
+      }
+    } else {
+      if (skate2_loading.load() && REXCVAR_GET(skate3_skate2_goals_log)) {
+        REXLOG_INFO("skate2: the gameplay state exited with no in-city goal start or teleport just before; New "
+                    "San Van's handling is off until gameplay resumes");
+      }
+      bam_gameplay.store(false);
+      goal_start_presented.store(false);
+      if (goal_black_phase.load() != kBlackOff) SetGoalBlack(kBlackOff, "left gameplay");
+    }
+  }
   skate3::freeze_capture::GameplayUpdate freeze_update(ctx.r4.u32 == 1);
   if (ctx.r4.u32 == 1 && skate3::freeze_capture::Enabled() &&
       skate3::world_loading::IsSkate2Gameplay()) {
@@ -1530,6 +2677,7 @@ extern "C" REX_FUNC(sub_8270C890) {
   }
   if (ctx.r4.u32 == 1) PollSkyWater(ctx, base);
   if (ctx.r4.u32 == 1) HoldCareerAutosave(base, true);
+  if (ctx.r4.u32 == 1) PollCareerSave();
   if (ctx.r4.u32 == 1 && template_world.load() && template_deadline.load() &&
       std::chrono::steady_clock::now().time_since_epoch().count() > template_deadline.load()) {
     REXLOG_WARN("skate2: template {:016X} expired without a world load; cleared",
@@ -1571,8 +2719,8 @@ extern "C" REX_FUNC(sub_8270C890) {
         (hi == 0xffffffff && lo == 0xffffffff) || (!hi && !lo)) {
       REXLOG_WARN("skate2: teleport rejected; gameplay loader is not ready");
     } else {
-      const uint64_t current = (uint64_t(hi) << 32) | lo;
-      const uint64_t world = IsCityDistrict(current) ? current : kDowntownWorld;
+      // Downtown's template on every entry path (see ArmMenuSpawn).
+      const uint64_t world = kDowntownWorld;
       // A_RobsPark from Skate 2 Location XML, reports/skate2_world_locations.json.
       // Candidate spawn: runtime validation of its support geometry is pending.
       constexpr std::array<float, 16> transform = {
@@ -1635,8 +2783,31 @@ extern "C" REX_FUNC(sub_825DE0B8) {
     const auto n = ++skipped;
     if (n <= 16 || (n & (n - 1)) == 0)
       REXLOG_INFO("nsv-autosave: autosave request {} skipped while New San Van is loaded", n);
+  } else if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    // Log 358: a Downtown Own the Spot personal best (not owned) was gone after
+    // a relaunch; the dev career save is dated 22 Oct. Name every autosave.
+    static std::atomic<uint32_t> logged{0};
+    uint32_t game = 0;
+    GuestU32(base, kGameObject, game);
+    const uint8_t on = game >= 0x10000 && game <= 0xFFFFFF00 ? base[game + 35] : 0;
+    if (logged.fetch_add(1) < 32)
+      REXLOG_INFO("nsv-autosave: career autosave message (cMsgInitAutosave) from {:08X}, autosave {}",
+                  uint32_t(ctx.lr), on ? "on" : "off");
   }
   __imp__sub_825DE0B8(ctx, base);
+}
+
+// Career save requests (skate3_skate2_goals_log): sub_827CD298 marks the
+// career manager's save pending (+55); its update (sub_827CF570) turns that
+// into cMsgInitAutosave. Callers: a counter in sub_8264FCF8 and sub_827CD150.
+extern "C" REX_FUNC(sub_827CD298) {
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) < 32)
+      REXLOG_INFO("nsv-autosave: career save requested from {:08X} ({})", uint32_t(ctx.lr),
+                  skate3::world_loading::IsSkate2Gameplay() ? "New San Van" : "Skate 3 map");
+  }
+  __imp__sub_827CD298(ctx, base);
 }
 
 // Trace actual state-machine transitions before selecting a replacement for
@@ -2707,6 +3878,23 @@ extern "C" REX_FUNC(sub_827FB158) {
 extern "C" REX_FUNC(sub_82476608) {
   const uint32_t loader = ctx.r3.u32;
   const uint64_t world = ctx.r4.u64;
+  if (resume_armed.exchange(false)) {
+    // The world the career's first load names is the save's own: any city district can carry New San Van
+    // (log 424: note University CB473E68A2EAFABA from a session entered from University, save Downtown),
+    // so the note's district only has to be one; the save (size and write time matched at startup) decides.
+    if (world != template_world.load() && IsCityDistrict(world) && IsCityDistrict(template_world.load())) {
+      REXLOG_INFO("nsv-autosave: the career's first world {:016X} carries New San Van (note: {:016X})", world,
+                  template_world.load());
+      ArmTemplate(world);
+    }
+    if (world == template_world.load()) {
+      REXLOG_INFO("nsv-autosave: resuming the career in New San Van (world {:016X})", world);
+    } else {
+      REXLOG_INFO("nsv-autosave: the first world {:016X} is not the saved district {:016X}; not resumed", world,
+                  template_world.load());
+      ArmTemplate(0);
+    }
+  }
   __imp__sub_82476608(ctx, base);
   skate2_loading.store(false);
   bam_gameplay.store(false);
@@ -3007,7 +4195,7 @@ extern "C" REX_FUNC(sub_828DC380) {
   ctx.r6.u32 = index;
   ctx.r7.u32 = 1;  // Native ABK graph/data bank.
   ctx.r8.u32 = 0;
-  __imp__sub_828DC290(ctx, base);
+  sub_828DC290(ctx, base);  // the traced request (skate3_audio_module_trace)
   // The job copies its path into the native descriptor before returning.
   rex::system::kernel_memory()->SystemHeapFree(guest);
   if (REXCVAR_GET(skate3_skate2_livingworld_probe))
@@ -3164,12 +4352,48 @@ static void ApplyHornReplacements(uint8_t* base, uint32_t slot) {
 // are skipped when skate3_skate2_goals is off. (9 of the 22 start markers lie
 // inside Skate 3 Downtown's area; whether a goal can surface there is open,
 // see HANDOFF round 268.)
+//
+// Round 398 (user, log 490: on Rob's Fantasy Plaza, Around The Outside's giver and start marker were missing, and
+// the Challenge Map's teleport to it dropped the skater into the void at (744.5, -1.7, 1043.4)). Skate 3's disc has
+// its own copy of that map's arena, global_locators\DYRDEK_FANTASY_PLAZA_PACK\DLC_Rob_Fantasy_Plaza\
+// DLC_Rob_Fant_[0x2a2c7864e22311ee].rx2: the same 134 locators as Skate 2's DLC, all moved by (2443.2, -650,
+// 2704.7), under the package copy's asset id. Its folder is scanned first, so the package's copy (Skate 2's
+// positions, where the DLC map stream stands) never answered: the location teleport, the giver and the start
+// marker used Skate 3's positions. A file named like a package arena is now one copy or the other: in the
+// package's folder (global_locators\BAM\DIST_DownTown) while the goals are on, anywhere else (Skate 3's copy)
+// while they are off. The scan names its folder to find-first (r4).
+namespace {
+thread_local bool t_marker_folder_known = false;
+thread_local bool t_marker_folder_package = false;
+thread_local std::string t_marker_folder;
+bool IsPackageLocatorFolder(std::string folder) {
+  for (char& c : folder) c = c == '/' ? '\\' : char(std::tolower(static_cast<unsigned char>(c)));
+  constexpr std::string_view kDir = "global_locators\\bam\\dist_downtown";
+  const size_t at = folder.find(kDir);
+  if (at == std::string::npos) return false;
+  const size_t end = at + kDir.size();
+  return end == folder.size() || folder[end] == '\\';
+}
+}  // namespace
+
 static bool SkipNsvGoalMarkerFile(uint8_t* base, uint32_t state) {
   if (nsv_goal_locator_files.empty() || base[state + 8] == 0) return false;
   std::string name = GuestString(base, state + 0x140);
   std::transform(name.begin(), name.end(), name.begin(),
                  [](unsigned char c) { return char(std::tolower(c)); });
   if (!nsv_goal_locator_files.contains(name)) return false;
+  if (t_marker_folder_known && !t_marker_folder_package) {
+    // Skate 3's own copy of a package arena (same file name, same asset id).
+    if (!REXCVAR_GET(skate3_skate2_goals)) return false;
+    static std::mutex skipped_mutex;
+    static std::unordered_set<std::string> skipped;
+    std::lock_guard<std::mutex> lock(skipped_mutex);
+    if (skipped.insert(name).second && REXCVAR_GET(skate3_skate2_goals_log))
+      REXLOG_INFO("skate2-goals: Skate 3's copy of {} in '{}' left out: the goals package's copy (same asset id) "
+                  "has Skate 2's positions",
+                  name, t_marker_folder);
+    return true;
+  }
   // Log 344: the scan runs at startup and when DLC mounts (sub_826D9040 /
   // sub_826DAB98 -> sub_828A3D50 -> sub_82910388), never on a world load, so
   // skipping unless New San Van was loading kept every marker out. The files
@@ -3215,6 +4439,11 @@ static void SkipPackageFiles(PPCContext& ctx, uint8_t* base, uint32_t state, boo
 extern "C" REX_FUNC(sub_8298FE90) {
   const uint32_t state = ctx.r3.u32;
   const bool marker_scan = uint32_t(ctx.lr) == 0x82910454u;
+  if (marker_scan) {
+    t_marker_folder = GuestString(base, ctx.r4.u32);
+    t_marker_folder_known = !t_marker_folder.empty() && t_marker_folder != "<unreadable>";
+    t_marker_folder_package = t_marker_folder_known && IsPackageLocatorFolder(t_marker_folder);
+  }
   __imp__sub_8298FE90(ctx, base);
   SkipPackageFiles(ctx, base, state, marker_scan);
 }
@@ -3430,6 +4659,49 @@ static void LogNsvChallengeQuery(PPCContext& ctx, uint8_t* base, uint32_t sp, ui
   }
 }
 
+// User, log 423: rails fell out of the sky again and again over a New San Van road. New San Van had been
+// entered from Skate 3's University map, so it loaded under University's template; the hull streamer
+// (82DD39C0 -> 82BD2668 -> here) then matched University's own ots_univ_02 (its World is the template
+// district, the query's current world) and streamed that goal's props at University coordinates, in mid-air
+// over New San Van. Every Skate 2 map (New San Van, the DLC maps) loads under one of the three city districts
+// (ArmMenuSpawn, the career resume note and the BAM teleport all choose IsCityDistrict), whichever map it was
+// entered from, and that district's own challenges match on each of those load paths (Downtown's
+// teleport_dwtn_01 hull streamed in New San Van too). They are Skate 3's challenges, not the Skate 2 map's: on
+// a Skate 2 map every challenge outside the package whose World is a city district leaves the matches, the
+// mirror of the package's challenges leaving Skate 3's maps. Worlds are read once per challenge key.
+static bool TemplateChallengeHidden(PPCContext& ctx, uint8_t* base, uint32_t challenge, uint64_t key) {
+  if (key == 0 || nsv_challenge_keys.contains(key)) return false;
+  static std::mutex mutex;
+  static std::unordered_map<uint64_t, uint64_t> worlds;
+  uint64_t world = 0;
+  bool known = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = worlds.find(key); it != worlds.end()) {
+      world = it->second;
+      known = true;
+    }
+  }
+  if (!known) {
+    if (const uint32_t at = ChallengeAttribute(ctx, base, challenge, 0x7565CD2A80E93A5Eull)) GuestU64(base, at, world);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (worlds.size() < 8192) worlds.emplace(key, world);
+  }
+  if (!IsCityDistrict(world)) return false;
+  static std::atomic<int> lines{0};
+  static std::mutex logged_mutex;
+  static std::unordered_set<uint64_t> logged;
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    std::lock_guard<std::mutex> lock(logged_mutex);
+    if (logged.size() < 256 && logged.insert(key).second && lines.fetch_add(1) < 64) {
+      REXLOG_INFO("skate2-goals: Skate 3 challenge {:016X} (World {:016X}) left out of this Skate 2 map's "
+                  "challenge queries (loaded template {:016X})",
+                  key, world, WorldField(base, 40));
+    }
+  }
+  return true;
+}
+
 extern "C" REX_FUNC(sub_82BD2328) {
   const uint32_t matches = ctx.r4.u32, rejects = ctx.r5.u32, sp = ctx.r1.u32;
   ChallengeQueryArgs query;
@@ -3439,10 +4711,13 @@ extern "C" REX_FUNC(sub_82BD2328) {
   query.prereq = ctx.r9.u32;
   query.instance = ctx.r10.u32;
   uint32_t begin = 0, end = 0;
-  const bool hide = NsvChallengesHidden() && GuestU32(base, matches, begin) &&
+  // Every query is filtered per challenge (NsvChallengeHidden): off the
+  // Skate 2 maps all package challenges leave the matches, on them the ones
+  // of another stream.
+  const bool hide = !nsv_challenge_keys.empty() && GuestU32(base, matches, begin) &&
                     GuestU32(base, matches + 4, end) && end >= begin;
   const uint32_t first = hide ? (end - begin) / 4 : 0;
-  const bool trace = !hide && REXCVAR_GET(skate3_skate2_goals_log) && !nsv_challenge_keys.empty() &&
+  const bool trace = !NsvChallengesHidden() && REXCVAR_GET(skate3_skate2_goals_log) && !nsv_challenge_keys.empty() &&
                      skate3::world_loading::IsSkate2Gameplay();
   uint32_t trace_matches = 0, trace_rejects = 0;
   if (trace) {
@@ -3456,24 +4731,33 @@ extern "C" REX_FUNC(sub_82BD2328) {
     LogNsvChallengeQuery(ctx, base, sp, rejects, trace_rejects, false, query);
   }
   if (!hide || !GuestU32(base, matches, begin) || !GuestU32(base, matches + 4, end) || end < begin) return;
-  std::array<uint32_t, 32> moved{};
-  size_t count = 0;
+  // Every hidden challenge must reach the rejects (a dropped one is lost to
+  // the caller): 43 package challenges with the DLC map goals.
+  std::vector<uint32_t> moved;
+  const bool skate2_map = !NsvChallengesHidden();
+  size_t template_moved = 0;
   uint32_t write = begin + first * 4;
   for (uint32_t read = write; read < end; read += 4) {
     uint32_t challenge = 0;
     GuestU32(base, read, challenge);
-    if (challenge != 0 && nsv_challenge_keys.contains(ChallengeKey(base, challenge))) {
-      if (count < moved.size()) moved[count] = challenge;
-      ++count;
+    const uint64_t key = challenge != 0 ? ChallengeKey(base, challenge) : 0;
+    if (challenge != 0 && NsvChallengeHidden(key)) {
+      moved.push_back(challenge);
+      continue;
+    }
+    if (challenge != 0 && skate2_map && TemplateChallengeHidden(ctx, base, challenge, key)) {
+      moved.push_back(challenge);
+      ++template_moved;
       continue;
     }
     if (write != read) StoreGuestU32(base, write, challenge);
     write += 4;
   }
+  const size_t count = moved.size();
   if (count == 0) return;
   StoreGuestU32(base, matches + 4, write);
-  for (size_t i = 0; i < std::min(count, moved.size()); ++i) AppendGuestPointer(ctx, base, rejects, moved[i]);
-  if (nsv_challenges_hidden.fetch_add(count) == 0) {
+  for (const uint32_t challenge : moved) AppendGuestPointer(ctx, base, rejects, challenge);
+  if (count > template_moved && nsv_challenges_hidden.fetch_add(count - template_moved) == 0) {
     REXLOG_INFO("skate2-goals: New San Van challenges left out of this map's challenge queries (first: {})",
                 count);
   }
@@ -3504,6 +4788,116 @@ extern "C" REX_FUNC(sub_82562C78) {
   if (ours != 0 && lines.fetch_add(1) < 64) {
     REXLOG_INFO("skate2-goals: challenge list from {:08X} (type {}) on {}: {} entries, {} New San Van", caller, type,
                 NsvChallengesHidden() ? "another map" : "New San Van", (end - begin) / 8, ours);
+  }
+}
+
+// Pause menu Challenge Map (FEChallengeMap; user, 19 Nov: start the Skate 2
+// goals from there like Skate 3's). Its listing (cMapListingManager,
+// sub_82D0C1C0 RebuildListing) is data: skatercollections map_listing records
+// (tabs progression/location, active, completed, all; online ones) whose
+// Listing names a map_filter record, a Lua snippet run per item
+// (BuildNodeFromFilter sub_82D0C890 -> sub_82D0CD20(manager, filter r4, item
+// r5 = {u64 class, u64 collection, ...}, &pushed r6, Lua state r7) -> keep).
+// 'active' keeps challenges with ChallengeStatus.IsChallengeActive(item.Name)
+// (sub_827D0C40: key = h64(name) via sub_82B73AC0, true when the key is in the
+// career's active list); the type filters ('ots', 'photo', 'film', 'skate')
+// test GlobalData.ChallengeType. Skate 2's goals are not in Skate 3's
+// progression, so they were never active. Start Challenge
+// (TeleportAndStartChallenge sub_82839210) marks the start and teleports
+// through the location teleport sub_828646E0 (teleporter vtable 82315390
+// slot 9) with the goal's World and locator: BeforeRetailTeleport keeps that
+// hop in the city (nsv_goal_locators).
+// Here: the package's challenges never reach a filter where they are hidden
+// (other maps, other Skate 2 streams), and on their own stream the 'active'
+// test answers true for the playable goals.
+namespace {
+constexpr uint64_t kChallengesClass = 0x8876E0B556740E36ull;  // h64("challenges")
+thread_local uint64_t t_map_item = 0;       // package goal whose map filter runs now
+thread_local int t_active_query = 0;        // inside IsChallengeActive: 1 = want the key, 2 = got it
+thread_local uint64_t t_active_key = 0;
+std::mutex map_listing_mutex;
+std::unordered_set<uint64_t> map_listing_logged;
+std::atomic<uint64_t> map_listing_hidden{0};
+}  // namespace
+
+extern "C" REX_FUNC(sub_82D0CD20) {  // map listing: does item r5 pass filter r4?
+  uint64_t cls = 0, key = 0;
+  const bool challenge = !nsv_challenge_keys.empty() && GuestU64(base, ctx.r5.u32, cls) && cls == kChallengesClass &&
+                         GuestU64(base, ctx.r5.u32 + 8, key);
+  const bool ours = challenge && nsv_challenge_keys.contains(key);
+  // Round 396 (user: 'Yes, list them'): on a Skate 2 map the Challenge Map lists every Skate 2 map's playable goals
+  // (the DLC maps' goals in New San Van and the other way round); Start on one from another map reloads into its
+  // map (PackageGoalStartElsewhere). Its own hull, volumes and world queries stay on its own map
+  // (NsvChallengeHidden); teleports and groups, and every package goal on Skate 3's maps, stay out as before.
+  const bool listed_elsewhere = ours && !NsvChallengesHidden() && nsv_listed_goals.contains(key) &&
+                                nsv_goals_placed.contains(key) &&
+                                [&] {
+                                  const auto it = nsv_challenge_streams.find(key);
+                                  return StreamIndex(it == nsv_challenge_streams.end() ? std::string("BAM")
+                                                                                        : it->second) >= 0;
+                                }();
+  if (ours && NsvChallengeHidden(key) && !listed_elsewhere) {
+    ctx.r3.u64 = 0;  // never shown off its own map (the Lua filter does not run, nothing pushed)
+    if (map_listing_hidden.fetch_add(1) == 0 && REXCVAR_GET(skate3_skate2_goals_log))
+      REXLOG_INFO("skate2-goals: New San Van challenges left out of this map's Challenge Map");
+    return;
+  }
+  // User, log 366: in a Skate 2 map the Challenge Map lists only that map's Skate 2 goals. Skate
+  // 3's challenges (and the map's locations, which are not challenges) stay as they are elsewhere.
+  if (challenge && !ours && !NsvChallengesHidden() && REXCVAR_GET(skate3_skate2_goals_challenge_map)) {
+    ctx.r3.u64 = 0;
+    static std::atomic<bool> logged{false};
+    if (REXCVAR_GET(skate3_skate2_goals_log) && !logged.exchange(true))
+      REXLOG_INFO("skate2-goals: Skate 3's challenges left out of the Challenge Map in New San Van");
+    return;
+  }
+  const uint64_t saved = t_map_item;
+  t_map_item = ours && nsv_listed_goals.contains(key) ? key : 0;
+  const uint32_t filter = ctx.r4.u32;
+  __imp__sub_82D0CD20(ctx, base);
+  t_map_item = saved;
+  // User, log 382: the Challenge Map has no S.K.A.T.E. category for New San Van's S.K.A.T.E. games.
+  // Each filter's verdict on each package goal, once (goals log): which filter drops them.
+  if (ours && REXCVAR_GET(skate3_skate2_goals_log)) {
+    uint64_t filter_key = 0;
+    GuestU64(base, filter + 8, filter_key);
+    static std::unordered_set<uint64_t> verdicts;
+    std::lock_guard lock(map_listing_mutex);
+    if (verdicts.size() < 4096 && verdicts.insert(key * 31 + filter).second) {
+      const auto it = nsv_challenge_names.find(key);
+      REXLOG_INFO("skate2-goals: map filter {:08X} ({:016X}) {} {}", filter, filter_key,
+                  ctx.r3.u32 ? "passes" : "drops", it == nsv_challenge_names.end() ? "?" : it->second);
+    }
+  }
+}
+
+extern "C" REX_FUNC(sub_82B73AC0) {  // h64(string r3, length r4)
+  __imp__sub_82B73AC0(ctx, base);
+  if (t_active_query == 1) {
+    t_active_key = ctx.r3.u64;
+    t_active_query = 2;
+  }
+}
+
+extern "C" REX_FUNC(sub_827D0C40) {  // Lua ChallengeStatus.IsChallengeActive(name) -> bool
+  const uint32_t lua = ctx.r3.u32;
+  const bool asked = t_map_item != 0 && REXCVAR_GET(skate3_skate2_goals_challenge_map);
+  if (asked) {
+    t_active_query = 1;
+    t_active_key = 0;
+  }
+  __imp__sub_827D0C40(ctx, base);
+  if (!asked) return;
+  const bool same = t_active_query == 2 && t_active_key == t_map_item;
+  t_active_query = 0;
+  uint32_t top = 0, value = 0;
+  if (!same || !GuestU32(base, lua + 8, top) || !GuestU32(base, top - 8, value) || value != 0) return;
+  StoreGuestU32(base, top - 8, 1);  // the boolean IsChallengeActive pushed
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  std::lock_guard<std::mutex> lock(map_listing_mutex);
+  if (map_listing_logged.size() < 160 && map_listing_logged.insert(t_map_item).second) {
+    const auto it = nsv_challenge_names.find(t_map_item);
+    REXLOG_INFO("skate2-goals: Challenge Map lists {} as active", it == nsv_challenge_names.end() ? "?" : it->second);
   }
 }
 
@@ -3577,7 +4971,7 @@ extern "C" REX_FUNC(sub_82BD0E98) {  // challenge manager update (manager r3, dt
   const uint32_t manager = ctx.r3.u32;
   __imp__sub_82BD0E98(ctx, base);
   if (!REXCVAR_GET(skate3_skate2_goals) || nsv_challenge_keys.empty() ||
-      !skate3::world_loading::IsSkate2Gameplay() || loaded_stream.load() != 0) {
+      !skate3::world_loading::IsSkate2Gameplay() || loaded_stream.load() < 0) {
     return;
   }
   const uint64_t world = skate3::world_loading::RenderWorldIdentity();
@@ -3590,6 +4984,739 @@ extern "C" REX_FUNC(sub_82BD0E98) {  // challenge manager update (manager r3, dt
                 manager);
 }
 
+// Own the Spot script trace (skate3_skate2_goals_log). The goal logic is the
+// compiled Lua state graph challenge_stategraph/ownthespot_shared_mlui:
+// wait_for_trigger -> view_nis -> setup_hud -> challenge_setup ->
+// challenge_running -> complete; points count only while running. Lilypads
+// never scored (logs 345-357) although its scoring volume fires. Each native
+// function the script calls is logged (map, caller), at most 24 lines per
+// function, so a Skate 3 spot and Lilypads in one run show where ours stops.
+namespace {
+void TraceGoalScript(const char* name, uint32_t caller) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  static std::mutex mutex;
+  static std::unordered_map<std::string, int> counts;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (counts[name]++ >= 24) return;
+  REXLOG_INFO("skate2-goals: goal script [{}] {} (from {:08X})",
+              skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", name, caller);
+}
+}  // namespace
+// luaL_error(L, fmt, ...) (r4 format, varargs r5..r10): every argument/type
+// check of a native ends here. Outside a protected call the error reaches
+// luaD_throw's panic path and exit(): log 399's Cougar Mtn. Massacre ended
+// that way (Map.AddRaceCheckPoint got nil, "kUInt64MetaTable expected"; exit
+// ran the static destructors, the animation runtime was torn down and the
+// render thread crashed on it). The formatted message is logged (goals log,
+// capped) so a script error names itself instead of surfacing as a crash.
+// Log 400: the next race start ended the same way through the VM instead
+// (luaV_gettable -> luaG_typeerror -> luaG_runerror sub_82915DA0 ->
+// luaG_errormsg -> luaD_throw -> exit), with no luaL_error line. Both message
+// builders are logged (goals log, capped), and luaD_throw's fatal path (no
+// error handler: [L+96] == 0) always logs the error object before exit().
+namespace {
+std::string GuestCallerChain(uint8_t* base, uint32_t frame);  // defined with the AI slot traces below
+
+// printf-style text from a guest format string and its integer/pointer varargs (r5..r10).
+std::string FormatGuestVarargs(uint8_t* base, uint32_t format, const uint32_t (&args)[6]) {
+  const std::string fmt_text = GuestString(base, format);
+  std::string message;
+  size_t next = 0;
+  for (size_t i = 0; i < fmt_text.size(); ++i) {
+    if (fmt_text[i] != '%' || i + 1 >= fmt_text.size()) {
+      message.push_back(fmt_text[i]);
+      continue;
+    }
+    const char spec = fmt_text[++i];
+    if (spec == '%') {
+      message.push_back('%');
+    } else if (next >= std::size(args)) {
+      message += "?";
+    } else if (spec == 's') {
+      message += GuestString(base, args[next++]);
+    } else if (spec == 'd' || spec == 'i') {
+      message += std::to_string(int32_t(args[next++]));
+    } else if (spec == 'c') {
+      message.push_back(char(args[next++]));
+    } else {
+      message += fmt::format("<%{} {:08X}>", spec, args[next++]);
+    }
+  }
+  return message;
+}
+
+void LogLuaErrorFormat(const char* where, PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  static std::atomic<int> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+  const uint32_t args[6] = {ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32};
+  REXLOG_WARN("lua-error ({}): {} (from {:08X}; callers{})", where, FormatGuestVarargs(base, ctx.r4.u32, args),
+              uint32_t(ctx.lr), GuestCallerChain(base, ctx.r1.u32));
+}
+}  // namespace
+
+// luaL_error(L, fmt, ...): argument/type checks of natives.
+extern "C" REX_FUNC(sub_829135E8) {
+  LogLuaErrorFormat("native", ctx, base);
+  __imp__sub_829135E8(ctx, base);
+}
+
+// luaG_runerror(L, fmt, ...): VM errors ("attempt to index field 'X' (a nil value)", ...).
+extern "C" REX_FUNC(sub_82915DA0) {
+  LogLuaErrorFormat("script", ctx, base);
+  __imp__sub_82915DA0(ctx, base);
+}
+
+// luaD_throw(L, errcode): with no error handler ([L+96] == 0) Lua calls the
+// panic function and exit(). Lua 5.1 layout here: L->top at +8, 8-byte
+// TValues {value, tt}; a string (tt 4) points at a TString whose length is at
+// +12 and characters at +16.
+extern "C" REX_FUNC(sub_8291B6C8) {
+  uint32_t handler = 1;
+  if (GuestU32(base, ctx.r3.u32 + 96, handler) && handler == 0) {
+    uint32_t top = 0, value = 0, tag = 0, length = 0;
+    std::string text = "<not a string>";
+    if (GuestU32(base, ctx.r3.u32 + 8, top) && GuestU32(base, top - 8, value) && GuestU32(base, top - 4, tag) &&
+        tag == 4 && GuestU32(base, value + 12, length)) {
+      text.clear();
+      for (uint32_t i = 0; i < std::min<uint32_t>(length, 400); ++i) {
+        char c = 0;
+        if (!skate3::native_scene::GuestTryCopy(&c, base + value + 16 + i, 1)) break;
+        text.push_back(c >= 32 && c < 127 ? c : '?');
+      }
+    }
+    REXLOG_ERROR("lua-error: unprotected Lua error (status {}), the game exits now: {} (callers{})", ctx.r4.u32,
+                 text, GuestCallerChain(base, ctx.r1.u32));
+  }
+  __imp__sub_8291B6C8(ctx, base);
+}
+#define GOAL_SCRIPT_TRACE(address, name)   extern "C" REX_FUNC(sub_##address) {     TraceGoalScript(name, uint32_t(ctx.lr));     GoalBlackOnScript(name);     __imp__sub_##address(ctx, base);   }
+GOAL_SCRIPT_TRACE(827D0960, "Challenge.ActivateChallenge")
+GOAL_SCRIPT_TRACE(82856F30, "ChallengePresentation.StartPresentation")
+GOAL_SCRIPT_TRACE(82838CA0, "HUD.RegisterHUD")
+GOAL_SCRIPT_TRACE(82851C48, "SetupObjectiveHUDData")
+GOAL_SCRIPT_TRACE(82C60CC0, "Objectives.MakeObjectivesFromGroup")
+GOAL_SCRIPT_TRACE(82C61348, "Objectives.ResetObjectives")
+GOAL_SCRIPT_TRACE(82C61100, "Objectives.ChangeObjectivePointsRequirement")
+GOAL_SCRIPT_TRACE(82C61500, "Objectives.SetEvaluationStatus")
+GOAL_SCRIPT_TRACE(82840600, "NotifyChallengeRunning")
+// AI natives of objectives_shared (films/photos with competitors; name table at 0x82314xxx).
+GOAL_SCRIPT_TRACE(8284A248, "SpawnAIAtLocation")
+GOAL_SCRIPT_TRACE(8284A708, "StartPath")
+GOAL_SCRIPT_TRACE(8284ADC8, "PinAI")
+GOAL_SCRIPT_TRACE(8284A950, "RepositionAI")
+GOAL_SCRIPT_TRACE(8284A918, "UnspawnAI")
+GOAL_SCRIPT_TRACE(8283FEF0, "GetChallengeType")
+GOAL_SCRIPT_TRACE(8284BC50, "GetNumCompetitors")
+GOAL_SCRIPT_TRACE(8284B338, "SelectCharacters")
+GOAL_SCRIPT_TRACE(8284A3F0, "GetPathCount")
+GOAL_SCRIPT_TRACE(82844648, "ChallengeManager.SetResetScoring")
+GOAL_SCRIPT_TRACE(82C61448, "Objectives.GetAccumulatedPoints")
+GOAL_SCRIPT_TRACE(82C65108, "GetAccumulatedPoints (second table)")
+GOAL_SCRIPT_TRACE(827D0F98, "Challenge.GetHighScore")
+GOAL_SCRIPT_TRACE(827D1108, "Challenge.SetHighScore")
+GOAL_SCRIPT_TRACE(828389A0, "Discovery.SetDiscoveryStatus")
+GOAL_SCRIPT_TRACE(8283FD00, "Progression.CompleteChallenge")
+GOAL_SCRIPT_TRACE(8283D650, "ChallengeCompleted")
+// S.K.A.T.E. AI natives (round 393, log 482: Library S.K.A.T.E.'s pro stood idle). Skate 3's 'skate' state graph
+// has a leading AI pick a path: FilterReset, FilterPaths(SkateChallengePaths), GetCharacterPercentageWill-
+// DoABDTrick, Skate.StartSkatePath; a following AI copies with FollowTrickPattern.
+GOAL_SCRIPT_TRACE(8284A598, "FilterReset")
+GOAL_SCRIPT_TRACE(8284A4C8, "FilterPaths")
+GOAL_SCRIPT_TRACE(8284B770, "GetCharacterPercentageWillDoABDTrick")
+GOAL_SCRIPT_TRACE(82847FB8, "Skate.StartSkatePath")
+GOAL_SCRIPT_TRACE(8284B108, "FollowTrickPattern")
+// Teleport state graph natives (round 397: name the script that reset a nil volume, log 488).
+GOAL_SCRIPT_TRACE(82852180, "HUD2.SetupTeleportHUD")
+GOAL_SCRIPT_TRACE(82852298, "HUD2.ShowTeleportHUD")
+GOAL_SCRIPT_TRACE(828556D8, "Popup.ShowYesNoPopup")
+GOAL_SCRIPT_TRACE(82855880, "ShowGenericAttributePopup")
+#undef GOAL_SCRIPT_TRACE
+
+// Teleports by locator name (sub_82D54C90: service r3, player r4, &name r5, r7, delay f1; the name is hashed with
+// sub_8296EA10 and handed to the teleporter). Reached from TeleportLocalPlayerToLocationName, RepositionAI and
+// the challenge code; the retail location teleport sub_828646E0 is a separate path (logged by nsv-menu). Round 393
+// (log 482): after Library S.K.A.T.E.'s intro the skater was placed near the world origin (camera (0.6, -21.3,
+// -6.7)) while the 'Press A' dialog was up, with no sub_828646E0 call. Goals log: each call's name, hash, player
+// and caller (capped), to name the locator the S.K.A.T.E. start asks for.
+// Locator registry (round 394, log 485: Library S.K.A.T.E.'s RepositionAI teleports by name to
+// 't_3b_01_skate_library_waitlocator01' (the skater) and '..._spawnlocator01' (the pro) both landed at the
+// world origin). Names resolve through the locator manager [[0x83083BCC]+0xA8]: sub_82911008 hashes the name
+// (sub_8296EA10) and looks it up in a multimap at manager+4 (sub_82910CE8: the entry, or 0); a miss answers the
+// manager's default location (manager + 0x10000 - 0x2EE0). A collection's locator groups enter the map when it
+// loads (82728350 / 82728458 -> sub_829110C0: each type-0x15 asset -> sub_82911190(manager, asset id, owner,
+// context)) and leave with it (sub_82911128 -> sub_829112F0). Goals log, New San Van: each registration and
+// removal (asset id, owner, groups), each name lookup that misses, and for each teleport by name whether its
+// hash is registered at that moment.
+namespace {
+uint32_t LocatorNameHash(const std::string& name) {  // sub_8296EA10
+  uint32_t hash = 0;
+  for (const unsigned char c : name) {
+    hash = (hash << 4) + uint32_t(int32_t(int8_t(c)));
+    const uint32_t top = hash & 0xF0000000u;
+    if (top) hash ^= (top >> 23) ^ top;
+  }
+  return hash;
+}
+uint32_t LocatorManager(uint8_t* base) {
+  uint32_t game = 0, manager = 0;
+  return GuestU32(base, 0x83083BCCu, game) && game >= 0x10000 && GuestU32(base, game + 0xA8, manager) ? manager : 0;
+}
+bool LocatorLogOn() { return REXCVAR_GET(skate3_skate2_goals_log) && skate2_loading.load(); }
+}  // namespace
+
+extern "C" REX_FUNC(sub_82911190) {  // register a locator asset's groups: manager r3, asset id r4, owner r5
+  const uint64_t asset = ctx.r4.u64;
+  const uint32_t owner = ctx.r5.u32;
+  __imp__sub_82911190(ctx, base);
+  static std::atomic<int> logged{0};
+  if (LocatorLogOn() && logged.fetch_add(1) < 256)
+    REXLOG_INFO("skate2-goals: locators registered: asset {:016X} owner {:08X} groups {}", asset, owner, ctx.r3.u32);
+}
+
+extern "C" REX_FUNC(sub_829112F0) {  // remove them: same arguments
+  const uint64_t asset = ctx.r4.u64;
+  const uint32_t owner = ctx.r5.u32;
+  __imp__sub_829112F0(ctx, base);
+  static std::atomic<int> logged{0};
+  if (LocatorLogOn() && logged.fetch_add(1) < 256)
+    REXLOG_INFO("skate2-goals: locators removed: asset {:016X} owner {:08X} groups {}", asset, owner, ctx.r3.u32);
+}
+
+extern "C" REX_FUNC(sub_82911008) {  // location of a locator name: manager r3, name r4
+  const uint32_t manager = ctx.r3.u32;
+  const uint32_t name_ptr = ctx.r4.u32;
+  __imp__sub_82911008(ctx, base);
+  static std::atomic<int> logged{0};
+  if (LocatorLogOn() && ctx.r3.u32 == manager + 0x10000u - 0x2EE0u && logged.fetch_add(1) < 128) {
+    const std::string name = GuestString(base, name_ptr);
+    REXLOG_INFO("skate2-goals: locator '{}' (hash {:08X}) not registered: the default location (from {:08X})",
+                name, LocatorNameHash(name), uint32_t(ctx.lr));
+  }
+}
+
+// Trigger.ResetTriggerVolumeState(volume id) (sub_8283BD88: luaL_checkudata(L, 1, "uint64_tMetaTable"), then the
+// reset by id). Round 397 (user, log 488): finishing the film Around The Outside on Rob's Fantasy Plaza (started
+// from New San Van's Challenge Map) ended the game: right after Progression.CompleteChallenge a script asked to
+// reset a nil volume ("bad argument #1 ... got nil"), an unprotected Lua error. The film's state graph
+// (objectives_shared) resets none; those that do are ownthespot_shared_mlui (OTSTriggerBoundary), teleport
+// (TeleporterTrigger), contest_shared / spot_battle / freeskate_ol_survival (SpotVolumes[i]) and goto. Round 398 (log
+// 490): the five New San Van (BAM) teleports' graphs restart when a goal ends, on Rob's stream too (every Skate 2
+// stream keeps Downtown's World key, so a stream switch does not end them), and their TeleporterTrigger is not loaded
+// there. Without a volume there is nothing to reset: the call does nothing (a nil argument, logged with its callers)
+// instead of ending the game; those teleports never fire off their stream.
+extern "C" REX_FUNC(sub_8283BD88) {
+  uint32_t stack_base = 0, top = 0, type = 0;
+  const bool read = GuestU32(base, ctx.r3.u32 + 12, stack_base) && GuestU32(base, ctx.r3.u32 + 8, top);
+  if (read && (stack_base >= top || (GuestU32(base, stack_base + 4, type) && type == 0))) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 32)
+      REXLOG_WARN("skate2-goals: Trigger.ResetTriggerVolumeState without a volume (nil) skipped [{}] (callers{})",
+                  skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", GuestCallerChain(base, ctx.r1.u32));
+    ctx.r3.u64 = 0;  // no results
+    return;
+  }
+  __imp__sub_8283BD88(ctx, base);
+}
+
+// FrontEnd.ShowGenericAttributePopup (round 397, user, log 489: choosing the stadium's Ramp Elevators ended the
+// game with "attempt to call field 'ShowGenericAttributePopup' (a nil value)"). The teleport state graph is Skate
+// 2's: a teleport with several exits shows its choice with FrontEnd.ShowGenericAttributePopup(title, description,
+// TeleportExitTitles) (wait_for_confirmation). Skate 3 registers that function (sub_82855880: string, string,
+// EA::Reflection::Text array) only under 'Popup' (entries 0x82314F58 with ShowYesNoPopup, registrar sub_82855AF0)
+// and none of its own teleports has several exits, so the call found nil. The namespace registrars (pointer table
+// 0x82FFEEE8) all run with the same arguments; FrontEnd's (sub_828556B0) registers its entries (0x82314CD8,
+// {kind, name, function, 0} x 16 bytes, ended by a null name) into a new table through sub_82924FE0, which copies
+// each name and closes each function over those arguments. Here it registers FrontEnd's own entries plus that
+// function, from a copy in a scratch frame above the callee's stack.
+extern "C" REX_FUNC(sub_828556B0) {
+  constexpr uint32_t kEntries = 0x82314CD8u, kFrontEnd = 0x82193CD8u;
+  constexpr uint32_t kPopupName = 0x82193D14u, kPopup = 0x82855880u;
+  uint32_t count = 0, name = 0;
+  bool present = false;
+  while (count < 512 && GuestU32(base, kEntries + count * 16 + 4, name) && name != 0) {
+    present = present || GuestString(base, name) == "ShowGenericAttributePopup";
+    ++count;
+  }
+  if (present || count == 0 || count >= 512) {
+    __imp__sub_828556B0(ctx, base);
+    return;
+  }
+  const uint32_t bytes = (count + 2) * 16;
+  const uint32_t frame = (ctx.r1.u32 - bytes - 512) & ~15u;
+  const uint32_t table = frame + 256;
+  std::memcpy(base + table, base + kEntries, size_t(count) * 16);
+  StoreGuestU32(base, table + count * 16 + 0, 2);  // a function
+  StoreGuestU32(base, table + count * 16 + 4, kPopupName);
+  StoreGuestU32(base, table + count * 16 + 8, kPopup);
+  StoreGuestU32(base, table + count * 16 + 12, 0);
+  std::memset(base + table + (count + 1) * 16, 0, 16);
+  // The thunk's own argument order: sub_82924FE0(L, name, r4, r5, entries, r6).
+  auto call = ctx;
+  call.r1.u64 = frame;
+  call.r4.u64 = kFrontEnd;
+  call.r5.u64 = ctx.r4.u64;
+  call.r6.u64 = ctx.r5.u64;
+  call.r7.u64 = table;
+  call.r8.u64 = ctx.r6.u64;
+  sub_82924FE0(call, base);
+  ctx.r3.u64 = call.r3.u64;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true))
+    REXLOG_INFO("skate2-goals: FrontEnd Lua namespace registered with ShowGenericAttributePopup ({} entries + 1; "
+                "the teleport state graph's several-exit choice)", count);
+}
+
+extern "C" REX_FUNC(sub_82D54C90) {
+  if (LocatorLogOn()) {
+    static std::atomic<int> logged{0};
+    uint32_t name_ptr = 0;
+    std::string name;
+    if (GuestU32(base, ctx.r5.u32, name_ptr)) name = GuestString(base, name_ptr);
+    const uint32_t hash = LocatorNameHash(name);
+    // Is the hash in the manager's map now? (sub_82910CE8 is a pure lookup.)
+    int registered = -1;
+    if (const uint32_t manager = LocatorManager(base)) {
+      auto call = ctx;
+      call.r3.u32 = manager;
+      call.r4.u32 = hash;
+      sub_82910CE8(call, base);
+      registered = call.r3.u32 != 0;
+    }
+    if (logged.fetch_add(1) < 128) {
+      REXLOG_INFO("skate2-goals: teleport by name '{}' (hash {:08X}, {}) player {:08X} flag {} delay {:.2f} from "
+                  "{:08X}{}",
+                  name, hash, registered < 0 ? "no locator manager" : registered ? "registered" : "NOT registered",
+                  ctx.r4.u32, ctx.r7.u32 & 0xFF, ctx.f1.f64, uint32_t(ctx.lr),
+                  nsv_goal_locators.contains(name) || nsv_teleport_exits.contains(name) ? " (package locator)" : "");
+    }
+  }
+  __imp__sub_82D54C90(ctx, base);
+}
+
+// Own the Spot objectives (skate3_skate2_goals_log). Log 358: in Downtown the
+// goal script reacts to every line (wipeout; didnotgetenoughpoints ->
+// GetAccumulatedPoints, SetHighScore); in Lilypads it never does after
+// NotifyChallengeRunning. The objective manager (subscriptions in
+// sub_82C702C0) hands skater messages to its active objective groups (list at
+// manager +100, node +20 = group, group +68 active, +64 player). The group
+// enter handler sub_82C6E8C0 passes cMsgTriggerEnterCollision (volume ID +16,
+// player +24) to each objective (sub_82C74290): type = record attribute
+// D7332063BE5CC0EB (sub_82C5FA58), state +1272 (4 = evaluating), inside byte
+// +1549, scoring boundary = attribute FC7C6353408B885C, ID at +8
+// (sub_82C5FCB0), in-volume list count +1704. Group evaluation
+// (sub_82C6E4B0) runs an objective's event handler sub_82C752A8 only in
+// state 4; it posts cMsgDidNotGetEnoughPoints / cMsgAllObjectiveComplete to
+// the script. Logged: messages per map every 5 s while a goal runs, the
+// objective states seen, and the first scoring-area checks in full.
+namespace {
+constexpr const char* kObjectiveMessages[] = {
+    "TriggerEnter", "TriggerExit", "Wipeout", "WipeoutOver", "SequenceBegin", "SequenceComplete",
+    "PointsAwarded", "GrindCompleted", "AirCompleted", "TrickComplete", "PlayerResult", "PlayerOverallResult"};
+constexpr size_t kObjectiveMessageKinds = std::size(kObjectiveMessages);
+struct ObjectiveTrace {
+  std::mutex mutex;
+  int64_t next_ms = 0;
+  uint32_t messages[2][kObjectiveMessageKinds]{};
+  uint32_t evaluations[2]{};                            // group evaluations (sub_82C6E4B0)
+  std::map<uint32_t, uint32_t> states[2];               // objective state -> count, in group evaluations
+  std::map<uint64_t, uint32_t> handled[2];              // (type, state, result) -> count (sub_82C752A8)
+  std::map<std::string, std::pair<uint32_t, uint32_t>> conditions[2];  // name -> (met, not met)
+  std::string inside[2];                                // last logged in-volume list of a type 5 objective
+  int enter_lines[2]{};
+  int group_lines[2]{};
+  int inside_lines[2]{};
+  // Log 372: the 5 s camera sample never caught Rock the Gap's 6 m deep spot volume, so whether the
+  // line crossed it stayed unknown. Each evaluation (every frame while a goal runs) compares the
+  // camera with every goal volume and logs entries and exits.
+  std::vector<uint8_t> camera_inside;
+  int crossing_lines = 0;
+};
+ObjectiveTrace& Objectives() {
+  static ObjectiveTrace trace;
+  return trace;
+}
+int ObjectiveMap() { return skate3::world_loading::IsSkate2Gameplay() ? 1 : 0; }
+
+uint32_t ObjectiveAttributePointer(PPCContext& ctx, uint8_t* base, uint32_t objective, bool boundary) {
+  auto call = ctx;
+  call.r3.u32 = objective + 1552;
+  if (boundary) sub_82C5FCB0(call, base);
+  else sub_82C5FA58(call, base);
+  return call.r3.u32;
+}
+
+uint32_t ObjectiveType(PPCContext& ctx, uint8_t* base, uint32_t objective) {
+  uint32_t value = 0;
+  const uint32_t at = ObjectiveAttributePointer(ctx, base, objective, false);
+  if (at < 0x10000 || !GuestU32(base, at, value)) return 0xFFFFFFFFu;
+  return value;
+}
+
+// Called with the trace locked.
+void TrackCameraVolumesLocked(ObjectiveTrace& t) {
+  if (package_volumes.empty() || ObjectiveMap() != 1 || t.crossing_lines >= 400) return;
+  float cam[3]{};
+  skate3::native_scene::GetFrameCamera(cam);
+  t.camera_inside.resize(package_volumes.size());
+  for (size_t i = 0; i < package_volumes.size(); ++i) {
+    const auto& v = package_volumes[i];
+    const uint8_t in = cam[0] >= v.lo[0] && cam[0] <= v.hi[0] && cam[1] >= v.lo[1] && cam[1] <= v.hi[1] &&
+                       cam[2] >= v.lo[2] && cam[2] <= v.hi[2];
+    if (in == t.camera_inside[i]) continue;
+    t.camera_inside[i] = in;
+    if (++t.crossing_lines > 400) return;
+    REXLOG_INFO("skate2-goals: camera {} {} at ({:.1f}, {:.1f}, {:.1f})", in ? "entered" : "left", v.label, cam[0],
+                cam[1], cam[2]);
+  }
+}
+
+void ReportObjectivesLocked(ObjectiveTrace& t) {
+  TrackCameraVolumesLocked(t);
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (t.next_ms == 0) t.next_ms = now + 5000;
+  if (now < t.next_ms) return;
+  t.next_ms = now + 5000;
+  for (int map = 0; map < 2; ++map) {
+    std::string line;
+    for (size_t i = 0; i < kObjectiveMessageKinds; ++i) {
+      if (t.messages[map][i] == 0) continue;
+      line += fmt::format("{}{}={}", line.empty() ? "" : " ", kObjectiveMessages[i], t.messages[map][i]);
+    }
+    if (line.empty() && t.evaluations[map] == 0) continue;
+    std::string states, handled, conditions;
+    for (const auto& [name, n] : t.conditions[map])
+      conditions += fmt::format(" '{}' met {} not {}", name, n.first, n.second);
+    for (const auto& [state, n] : t.states[map]) states += fmt::format(" {}:{}", state, n);
+    for (const auto& [key, n] : t.handled[map])
+      handled += fmt::format(" type {} state {} result {}:{}", uint32_t(key >> 40), uint32_t(key >> 32) & 0xFF,
+                             int32_t(uint32_t(key)), n);
+    // The camera trails the skater by a few metres; good enough to tell
+    // whether a goal's scoring volume was ever near.
+    std::string where;
+    if (map == 1 && !package_volumes.empty()) {
+      float cam[3]{};
+      skate3::native_scene::GetFrameCamera(cam);
+      std::string inside;
+      for (const auto& v : package_volumes)
+        if (cam[0] >= v.lo[0] && cam[0] <= v.hi[0] && cam[1] >= v.lo[1] && cam[1] <= v.hi[1] && cam[2] >= v.lo[2] &&
+            cam[2] <= v.hi[2] && inside.size() < 600)
+          inside += " " + v.label;
+      where = fmt::format("; camera ({:.1f}, {:.1f}, {:.1f}) inside{}", cam[0], cam[1], cam[2],
+                          inside.empty() ? std::string(" no goal volume") : inside);
+    }
+    REXLOG_INFO("skate2-goals: objectives [{}] last 5 s: messages {}; group evaluations {} (objective states{}); "
+                "objective event handling{}; conditions{}{}",
+                map ? "nsv" : "s3", line.empty() ? std::string("none") : line, t.evaluations[map],
+                states.empty() ? std::string(" none") : states, handled.empty() ? std::string(" none") : handled,
+                conditions.empty() ? std::string(" none") : conditions, where);
+    std::fill(std::begin(t.messages[map]), std::end(t.messages[map]), 0u);
+    t.evaluations[map] = 0;
+    t.states[map].clear();
+    t.handled[map].clear();
+    t.conditions[map].clear();
+  }
+}
+
+void CountObjectiveMessage(size_t kind) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  ObjectiveTrace& t = Objectives();
+  std::lock_guard lock(t.mutex);
+  ++t.messages[ObjectiveMap()][kind];
+  ReportObjectivesLocked(t);
+}
+}  // namespace
+
+#define OBJECTIVE_MESSAGE(address, kind)  extern "C" REX_FUNC(sub_##address) {  CountObjectiveMessage(kind);  __imp__sub_##address(ctx, base); }
+OBJECTIVE_MESSAGE(82C71B28, 0)
+OBJECTIVE_MESSAGE(82C71B80, 1)
+// Wipeout (kind 2), round 394 (user, log 484: walking into the stadium's teleport area bails the skater every
+// time; no teleport was asked for): in New San Van, also each wipeout's camera position and message bytes.
+extern "C" REX_FUNC(sub_82C71BD8) {
+  CountObjectiveMessage(2);
+  if (REXCVAR_GET(skate3_skate2_goals_log) && skate3::world_loading::IsSkate2Gameplay()) {
+    static std::atomic<int> logged{0};
+    std::array<uint8_t, 48> raw{};
+    if (logged.fetch_add(1) < 64 && ctx.r4.u32 >= 0x10000 &&
+        skate3::native_scene::GuestTryCopy(raw.data(), base + ctx.r4.u32, raw.size())) {
+      float cam[3]{};
+      skate3::native_scene::GetFrameCamera(cam);
+      std::string hex;
+      for (size_t i = 0; i < raw.size(); i += 4)
+        hex += fmt::format("{}{:02X}{:02X}{:02X}{:02X}", i ? " " : "", raw[i], raw[i + 1], raw[i + 2], raw[i + 3]);
+      REXLOG_INFO("skate2-goals: wipeout at camera ({:.1f}, {:.1f}, {:.1f}): message {:08X} [{}] (from {:08X})",
+                  cam[0], cam[1], cam[2], ctx.r4.u32, hex, uint32_t(ctx.lr));
+    }
+  }
+  __imp__sub_82C71BD8(ctx, base);
+}
+OBJECTIVE_MESSAGE(82C71D20, 3)
+OBJECTIVE_MESSAGE(82C71E28, 4)
+OBJECTIVE_MESSAGE(82C71E80, 5)
+OBJECTIVE_MESSAGE(82C71ED8, 6)
+OBJECTIVE_MESSAGE(82C71F48, 7)
+OBJECTIVE_MESSAGE(82C71FA0, 8)
+OBJECTIVE_MESSAGE(82C72160, 9)
+OBJECTIVE_MESSAGE(82C720D0, 10)
+OBJECTIVE_MESSAGE(82C72060, 11)
+#undef OBJECTIVE_MESSAGE
+
+// Group enter handler: group r3 (player +64, objectives [+0, +4)), message r4.
+extern "C" REX_FUNC(sub_82C6E8C0) {
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    ObjectiveTrace& t = Objectives();
+    const int map = ObjectiveMap();
+    std::lock_guard lock(t.mutex);
+    if (t.group_lines[map] < (map ? 40 : 16)) {
+      ++t.group_lines[map];
+      uint32_t group_player = 0, message_player = 0, first = 0, last = 0;
+      uint64_t volume = 0;
+      GuestU32(base, ctx.r3.u32 + 64, group_player);
+      GuestU32(base, ctx.r4.u32 + 24, message_player);
+      GuestU64(base, ctx.r4.u32 + 16, volume);
+      GuestU32(base, ctx.r3.u32, first);
+      GuestU32(base, ctx.r3.u32 + 4, last);
+      REXLOG_INFO("skate2-goals: objectives [{}] group {:08X} enter volume {:016X}: player group {} message {}{}, "
+                  "{} objectives",
+                  map ? "nsv" : "s3", ctx.r3.u32, volume, group_player, message_player,
+                  group_player == message_player ? "" : " (MISMATCH: no objective sees it)",
+                  last >= first ? (last - first) / 4 : 0);
+    }
+  }
+  __imp__sub_82C6E8C0(ctx, base);
+}
+
+// Objective enter check: objective r3, message r4.
+extern "C" REX_FUNC(sub_82C74290) {
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    ObjectiveTrace& t = Objectives();
+    const int map = ObjectiveMap();
+    bool log = false;
+    {
+      std::lock_guard lock(t.mutex);
+      if (t.enter_lines[map] < (map ? 60 : 24)) {
+        ++t.enter_lines[map];
+        log = true;
+      }
+    }
+    if (log) {
+      const uint32_t objective = ctx.r3.u32;
+      uint32_t state = 0, count = 0;
+      uint64_t volume = 0, scoring = 0;
+      GuestU32(base, objective + 1272, state);
+      GuestU32(base, objective + 1704, count);
+      GuestU64(base, ctx.r4.u32 + 16, volume);
+      const uint32_t type = ObjectiveType(ctx, base, objective);
+      const uint32_t boundary = ObjectiveAttributePointer(ctx, base, objective, true);
+      if (boundary >= 0x10000) GuestU64(base, boundary + 8, scoring);
+      const uint8_t inside_before = base[objective + 1549];
+      __imp__sub_82C74290(ctx, base);
+      uint32_t state_after = 0, count_after = 0;
+      GuestU32(base, objective + 1272, state_after);
+      GuestU32(base, objective + 1704, count_after);
+      REXLOG_INFO("skate2-goals: objectives [{}] objective {:08X} type {} state {}->{} enter volume {:016X} "
+                  "scoring boundary {:016X}{} inside {}->{} in-volume list {}->{}",
+                  map ? "nsv" : "s3", objective, int32_t(type), state, state_after, volume, scoring,
+                  volume == scoring ? " (match)" : "", inside_before, base[objective + 1549], count, count_after);
+      return;
+    }
+  }
+  __imp__sub_82C74290(ctx, base);
+}
+
+// Group evaluation: group r3 (objectives [+0, +4), state at objective +1272).
+extern "C" REX_FUNC(sub_82C6E4B0) {
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    ObjectiveTrace& t = Objectives();
+    const int map = ObjectiveMap();
+    uint32_t first = 0, last = 0;
+    GuestU32(base, ctx.r3.u32, first);
+    GuestU32(base, ctx.r3.u32 + 4, last);
+    std::lock_guard lock(t.mutex);
+    ++t.evaluations[map];
+    for (uint32_t at = first; at < last && at - first < 64; at += 4) {
+      uint32_t objective = 0, state = 0;
+      if (GuestU32(base, at, objective) && objective >= 0x10000 && GuestU32(base, objective + 1272, state) &&
+          t.states[map].size() < 16)
+        ++t.states[map][state];
+    }
+    ReportObjectivesLocked(t);
+  }
+  __imp__sub_82C6E4B0(ctx, base);
+}
+
+// Objective condition check (lists at objective +264, +408, +552): condition
+// r3 names a Lua function at +12 (inline text) that sub_82C75EC8 calls; r3 out
+// = met. Counted per name and map while goal logging is on.
+extern "C" REX_FUNC(sub_82C75EC8) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) {
+    __imp__sub_82C75EC8(ctx, base);
+    return;
+  }
+  const std::string name = GuestString(base, ctx.r3.u32 + 12).substr(0, 64);
+  __imp__sub_82C75EC8(ctx, base);
+  const bool met = (ctx.r3.u32 & 0xFF) != 0;
+  ObjectiveTrace& t = Objectives();
+  std::lock_guard lock(t.mutex);
+  auto& entry = t.conditions[ObjectiveMap()];
+  if (entry.size() < 24 || entry.contains(name)) {
+    auto& n = entry[name];
+    (met ? n.first : n.second)++;
+  }
+}
+
+// Objective event handler (state 4 only): objective r3 -> result r3.
+extern "C" REX_FUNC(sub_82C752A8) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) {
+    __imp__sub_82C752A8(ctx, base);
+    return;
+  }
+  const uint32_t objective = ctx.r3.u32;
+  uint32_t state = 0;
+  GuestU32(base, objective + 1272, state);
+  const uint32_t type = ObjectiveType(ctx, base, objective);
+  // The volumes the objective counts the skater inside: a circular list at
+  // +1696 (node +0 next, +8 volume ID), as sub_82C65438 walks it.
+  std::string inside;
+  if (type == 5) {
+    uint32_t node = 0;
+    GuestU32(base, objective + 1696, node);
+    for (int i = 0; i < 16 && node >= 0x10000 && node != objective + 1696; ++i) {
+      uint64_t id = 0;
+      GuestU64(base, node + 8, id);
+      inside += fmt::format(" {:016X}", id);
+      if (!GuestU32(base, node, node)) break;
+    }
+  }
+  __imp__sub_82C752A8(ctx, base);
+  ObjectiveTrace& t = Objectives();
+  std::lock_guard lock(t.mutex);
+  const int map = ObjectiveMap();
+  if (type == 5 && inside != t.inside[map] && t.inside_lines[map] < 40) {
+    ++t.inside_lines[map];
+    t.inside[map] = inside;
+    REXLOG_INFO("skate2-goals: objectives [{}] objective {:08X} type 5 state {} result {} inside{}", map ? "nsv" : "s3",
+                objective, state, int32_t(ctx.r3.u32), inside.empty() ? std::string(" none") : inside);
+  }
+  const uint64_t key = (uint64_t(type & 0xFFFFFF) << 40) | (uint64_t(state & 0xFF) << 32) | ctx.r3.u32;
+  if (t.handled[map].size() < 16 || t.handled[map].contains(key)) ++t.handled[map][key];
+}
+
+// ObjectiveTrigger.IsInVolume (Lua binding sub_82C65620: parses the quoted decimal id, ignores the name) asks
+// sub_82C75148(objective, id): a volume query ([[objective+1588]+4]+8376, vt+28, with objective+8) and a match of
+// the id against each returned volume's +176 (name hash) / +184 (instance id). Round 386: BLAOW's hip-to-hip
+// transfer (three IsInVolume checks) was met on its first evaluation, before the skater entered any of its
+// volumes. Goals log: each change of an (objective, volume) answer, with objective+8, at most 160 lines.
+extern "C" REX_FUNC(sub_82C75148) {
+  const uint32_t objective = ctx.r3.u32;
+  const uint64_t id = ctx.r4.u64;
+  uint32_t query = 0;
+  GuestU32(base, objective + 8, query);
+  __imp__sub_82C75148(ctx, base);
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  const uint32_t answer = ctx.r3.u32 & 0xFF;
+  static std::mutex mutex;
+  static std::map<std::pair<uint32_t, uint64_t>, uint32_t> last;
+  static int lines = 0;
+  std::lock_guard lock(mutex);
+  const auto key = std::make_pair(objective, id);
+  const auto it = last.find(key);
+  if ((it != last.end() && it->second == answer) || lines >= 160) return;
+  last[key] = answer;
+  ++lines;
+  REXLOG_INFO("skate2-goals: IsInVolume objective {:08X} (+8 {:08X}) volume {:016X} -> {}", objective, query, id,
+              answer);
+}
+
+// ObjectiveTrigger.EnteredVolumesInOrder (Lua, sub_82C659D8). Skate 3's reads ONE small integer key
+// (sub_82925390: a volume id saturates to INT_MAX) and looks it up in a map at [object]+8; Skate 3
+// commented out every condition of its own that called it. Skate 2's (82B24648 in its XEX) takes any
+// number of volume ids and answers whether the objective's entered-volumes list holds them in that order
+// (a subsequence): Skate 2 list at objective +0x668, Skate 3's at +1696 (sub_82C65438 = EnteredVolume walks
+// it: circular, node +0 next, +8 u64 id; sub_82C764C0 appends at the tail on each volume entered,
+// sub_82C76530 clears it). Round 389 (user: Closing the Circuit's loading-bay gaps, Double the Grinds'
+// blind gap and Drop Your Skills never completed): 35 New San Van objectives call it with volume ids, so a
+// call with a string argument, two or more arguments or a number past the int range gets Skate 2's answer;
+// one small number keeps Skate 3's. Quoted ids (the converter quotes them) compare as exact 64-bit ids,
+// numbers as Skate 2 does (float(id) == argument).
+extern "C" REX_FUNC(sub_82C659D8) {
+  const uint32_t lua = ctx.r3.u32;
+  uint32_t top = 0, stack = 0;
+  if (!GuestU32(base, lua + 8, top) || !GuestU32(base, lua + 12, stack) || top < stack) {
+    __imp__sub_82C659D8(ctx, base);
+    return;
+  }
+  struct Wanted {
+    bool exact;
+    uint64_t id;
+    float value;
+  };
+  std::vector<Wanted> wanted;
+  bool skate2 = (top - stack) / 8 >= 2;
+  for (uint32_t at = stack; at + 8 <= top && wanted.size() < 16; at += 8) {
+    uint32_t value = 0, type = 0;
+    if (!GuestU32(base, at, value) || !GuestU32(base, at + 4, type)) break;
+    if (type == 4) {  // string: TString, characters at +16
+      const std::string text = GuestString(base, value + 16);
+      if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) break;
+      wanted.push_back({true, std::strtoull(text.c_str(), nullptr, 10), 0.0f});
+      skate2 = true;
+    } else if (type == 3) {  // number: lua_Number is a float in Skate 3 (and Skate 2)
+      const float number = std::bit_cast<float>(value);
+      if (!(std::fabs(number) < 2147483648.0f)) skate2 = true;
+      wanted.push_back({false, 0, number});
+    } else {
+      break;  // Skate 2 reads arguments while they are numbers
+    }
+  }
+  if (!skate2) {
+    __imp__sub_82C659D8(ctx, base);
+    return;
+  }
+  // The objective, the way EnteredVolume gets it: [[sub_828575A8(L)]].
+  PPCContext call = ctx;
+  call.r1.u64 = (ctx.r1.u32 - 512u) & ~15u;
+  REX_STORE_U32(call.r1.u32, ctx.r1.u32);
+  call.r3.u64 = lua;
+  sub_828575A8(call, base);
+  uint32_t holder = 0, objective = 0;
+  if (GuestU32(base, call.r3.u32, holder) && holder) GuestU32(base, holder, objective);
+  bool answer = false;
+  size_t matched = 0;
+  if (objective >= 0x10000) {
+    const uint32_t head = objective + 1696;
+    uint32_t node = 0;
+    GuestU32(base, head, node);
+    answer = wanted.empty();
+    for (int guard = 0; !answer && node >= 0x10000 && node != head && guard < 4096; ++guard) {
+      uint32_t hi = 0, lo = 0;
+      if (!GuestU32(base, node + 8, hi) || !GuestU32(base, node + 12, lo)) break;
+      const uint64_t id = (uint64_t(hi) << 32) | lo;
+      const Wanted& w = wanted[matched];
+      if (w.exact ? id == w.id : float(double(id)) == w.value) answer = ++matched == wanted.size();
+      if (!GuestU32(base, node, node)) break;
+    }
+  }
+  REX_STORE_U32(top, answer ? 1u : 0u);
+  REX_STORE_U32(top + 4, 1u);  // boolean
+  REX_STORE_U32(lua + 8, top + 8);
+  ctx.r3.u64 = 1;
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  static std::mutex mutex;
+  static std::map<std::pair<uint32_t, uint64_t>, std::pair<bool, size_t>> last;
+  static int lines = 0;
+  const uint64_t first = wanted.empty() ? 0 : wanted[0].exact ? wanted[0].id : uint64_t(double(wanted[0].value));
+  std::lock_guard lock(mutex);
+  const auto key = std::make_pair(objective, first);
+  const auto it = last.find(key);
+  if ((it != last.end() && it->second == std::make_pair(answer, matched)) || lines >= 160) return;
+  last[key] = {answer, matched};
+  ++lines;
+  REXLOG_INFO("skate2-goals: EnteredVolumesInOrder objective {:08X} volumes {} from {:016X}: {} entered in order -> {}",
+              objective, wanted.size(), first, matched, answer ? 1 : 0);
+}
+
 // Cutscene audio (log 353): Skate 3's Own the Lot intro otl_dwtn_01 looked up
 // its narration (speaker 77 line 8253) and effect (99/8253) at scene start from
 // sub_82826C98 (cutscene presenter vtable 823127D0 slot 8): it builds an ICE
@@ -3599,18 +5726,66 @@ extern "C" REX_FUNC(sub_82BD0E98) {  // challenge manager update (manager r3, dt
 // start with every channel read inside (skate3_skate2_goals_log).
 namespace {
 struct SceneAudioTrace {
-  bool active = false;
+  bool active = false;   // goals log: every channel read
+  bool capture = false;  // the scene's own effect channels (141 type, 142 line), always
+  int32_t effect_type = 0, effect_line = 0;
   std::string reads;
 };
 thread_local SceneAudioTrace t_scene_audio;
 }  // namespace
 
+static void Skate2LensWithoutDistance(PPCContext& ctx);  // below, with the Skate 2 scene state
+
 extern "C" REX_FUNC(sub_828EEB20) {  // ICE evaluator r3: value of channel r4
-  const uint32_t channel = ctx.r4.u32;
+  const uint32_t channel = ctx.r4.u32, from = uint32_t(ctx.lr);
   __imp__sub_828EEB20(ctx, base);
+  // The ICEUserChannelLens update's read of channel 102 (bl at 82676D98).
+  if (channel == 102 && from == 0x82676D9Cu) Skate2LensWithoutDistance(ctx);
+  if (t_scene_audio.capture) {
+    if (channel == 141) t_scene_audio.effect_type = ctx.r3.s32;
+    if (channel == 142) t_scene_audio.effect_line = ctx.r3.s32;
+  }
   if (t_scene_audio.active && t_scene_audio.reads.size() < 400)
     t_scene_audio.reads += " " + std::to_string(channel) + "=" + std::to_string(ctx.r3.s32);
 }
+
+static std::atomic<int64_t> g_scene_audio_start_ms{0};
+// The playing cutscene (its scene id, set at its audio start) and the unreadable animation samples
+// logged for it (sub_82C8E950).
+static std::atomic<uint32_t> g_anim_scene{0};
+static std::atomic<uint32_t> g_anim_bits_refused{0};
+
+// The cutscene camera's lens (user, log 411: the Creature Style and Busenitz Blitz intros look zoomed
+// in, with Skate 3's fisheye; BS Roll and Applebutters look right). Both games' ICE cameras share one
+// channel table (EYE 0-2, LOOK 3-5, DUTCH 6, LENS_LENGTH 9, LENS_LENGTH_AUX 10, NEAR_CLIP 11, ...) and an
+// ICEUserChannelLens handler that turns the lens length into the camera's angle (atan2 against 15.96,
+// sub_828ED1A8). Skate 2's handler (Skate 2 XEX vtable 822AC928 slot 7, sub_82597250) takes channel 9, or
+// 10 when channel 101 is set, clamped to the lens table. Skate 3's (sub_82676D48) first reads channel
+// 102 and, when set, derives the lens from the distance between the eye and look points (sub_82676778)
+// instead. Skate 2's handheld intro cameras aim at look points ~1.8 km away (Creature Style: eye
+// (1071.6, 72.0, -483.7), look (-507.1, -262.5, -1203.1)), so that distance lens gave an extreme
+// telephoto (logs 410-411: 0.0549, 3.1 degrees, for the whole shot), which the fisheye pass then
+// magnified. Round 346 found why channel 102 was set at all: Skate 2's scenes were exported without
+// LENS_USE_DYNAMIC (102) and RAWFOCUS_RELATIVE (106), so 102 read the next channel's bits; the goals build
+// now gives them Skate 3's layout (skate2_goal_intros.skate3_channel_layout, zeroed blocks: the channels'
+// default 0) and the read answers 0 by itself. A Skate 2 scene still reading 1 here is one the build did
+// not convert: warn (goals log) and leave the game's value alone.
+static void Skate2LensWithoutDistance(PPCContext& ctx) {
+  const uint32_t scene = g_anim_scene.load(std::memory_order_relaxed);
+  if (ctx.r3.s32 == 0 || !scene || !nsv_skate2_scenes.count(scene)) return;
+  static std::atomic<uint32_t> logged{0};
+  if (REXCVAR_GET(skate3_skate2_goals_log) && logged.exchange(scene) != scene)
+    REXLOG_WARN("skate2-goals: Skate 2 scene {:08X} reads LENS_USE_DYNAMIC (channel 102) = {}: its ICE object is "
+                "not in Skate 3's channel layout (rebuild the goals package)",
+                scene, ctx.r3.s32);
+}
+// Cutscene channel trace (goals log): for 3 s from each scene start, the first value each (object,
+// channel) samples, both samplers. User, log 404: Appleyard's intro opened with projection m11 315
+// (a 0.36 degree field of view; 0.3638 rad = 20.8 degrees) - which channel carries it.
+static std::atomic<int64_t> g_channel_trace_until_ms{0};
+static std::mutex g_channel_trace_mutex;
+static std::unordered_set<uint64_t> g_channel_trace_seen;
+static std::atomic<uint32_t> g_scene_audio_polls{0};
 
 extern "C" REX_FUNC(sub_82826C98) {  // cutscene presenter r3, scene id r4: start its audio
   const uint32_t presenter = ctx.r3.u32, scene = ctx.r4.u32;
@@ -3618,8 +5793,10 @@ extern "C" REX_FUNC(sub_82826C98) {  // cutscene presenter r3, scene id r4: star
   const SceneAudioTrace saved = t_scene_audio;
   t_scene_audio = SceneAudioTrace{};
   t_scene_audio.active = log;
+  t_scene_audio.capture = true;
   __imp__sub_82826C98(ctx, base);
   const std::string reads = t_scene_audio.reads;
+  const int32_t scene_effect_type = t_scene_audio.effect_type, scene_effect_line = t_scene_audio.effect_line;
   t_scene_audio = saved;
   // Log 356: for the Skate 2 Lilypads intro (scene 3671477D) channels 138-140
   // read 0 / unset / 0, so no speech started (Own the Lot: speaker 77, line
@@ -3627,32 +5804,1349 @@ extern "C" REX_FUNC(sub_82826C98) {  // cutscene presenter r3, scene id r4: star
   // (r4 speaker = channel 140, r5 line = channel 139; the lookup that ran from
   // 82826E7C) and keeps speaker +232, line +236, started byte +240, which its
   // update plays. Do the same with the intro's own Reda line (goals.txt).
+  // Log 367: the effect line (channels 141/142: vt+104 start, held as speaker
+  // 99, vt+108 play) is empty in Skate 2 scenes too, so the pro films'
+  // conversations (effect lines) never played; hand it over the same way.
   std::string started;
   const auto it = nsv_intro_lines.find(scene);
-  if (REXCVAR_GET(skate3_skate2_goal_intros) && it != nsv_intro_lines.end() && base[presenter + 240] == 0) {
-    uint32_t object = 0, vtable = 0, lookup = 0;
-    if (GuestU32(base, 0x830CFDC4u, object) && object >= 0x10000 && GuestU32(base, object, vtable) &&
-        GuestU32(base, vtable + 116, lookup) && lookup >= 0x82380000u && lookup < 0x83000000u) {
-      const auto [speaker, number] = it->second;
+  if (REXCVAR_GET(skate3_skate2_goal_intros) && it != nsv_intro_lines.end()) {
+    skate3::pedestrian_speech::BeginCutsceneLines();
+    // Its lines may keep the fly-by on its last frame for at most 30 s (sub_828272C8, sub_82C5E1D8).
+    skate3::pedestrian_speech::HoldIntroUntil(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::steady_clock::now().time_since_epoch()).count() +
+                                              30000);
+    intro_scene_started_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count(),
+                                 std::memory_order_relaxed);
+    intro_scene_playing.store(scene, std::memory_order_release);
+    uint32_t object = 0, vtable = 0;
+    const bool speech_object = GuestU32(base, 0x830CFDC4u, object) && object >= 0x10000 &&
+                               GuestU32(base, object, vtable);
+    const auto start = [&](uint32_t slot, uint32_t speaker, uint32_t number, const char* what) {
+      uint32_t function = 0;
+      if (!speech_object || !GuestU32(base, vtable + slot, function) || function < 0x82380000u ||
+          function >= 0x83000000u)
+        return;
       auto call = ctx;
       call.r3.u32 = object;
-      call.r4.u32 = speaker;
+      call.r4.u32 = speaker;     // vt+116: speaker, line; vt+104: line
       call.r5.u32 = number;
+      if (slot == 104) call.r4.u32 = number;
       {
         PPCContext& ctx = call;  // REX_CALL_INDIRECT_FUNC uses ctx/base
-        REX_CALL_INDIRECT_FUNC(lookup);
+        REX_CALL_INDIRECT_FUNC(function);
       }
-      StoreGuestU32(base, presenter + 232, speaker);
-      StoreGuestU32(base, presenter + 236, number);
-      base[presenter + 240] = 1;
-      started = " -> Skate 2 intro line speaker " + std::to_string(speaker) + " line " + std::to_string(number) +
-                " handed to the cutscene (lookup " + std::to_string(call.r3.s32) + ")";
+      // Log 359: the line stays held for the whole intro (no Skate 3 audio
+      // cue in a Skate 2 scene); start it once a channel holds it.
+      skate3::pedestrian_speech::ReleaseCutsceneLineWhenHeld(speaker, number);
+      started += fmt::format(" -> Skate 2 intro {} speaker {} line {} handed to the cutscene (start {:08X} on {:08X})",
+                             what, speaker, number, function, object);
+    };
+    const IntroLines lines = it->second;
+    // The presenter's own order: effect (channels 141/142), then speech (138-140). Log 372: started
+    // after the speech, the effect's start (sub_82482D38 first posts to [0x830CFDE4] via
+    // sub_8249C2D8) left Reda's Rock the Gap line never held, so it never played.
+    // Log 410 (user: Busenitz Blitz's intro has no voice): its scene's own effect channels read 141 = 2,
+    // 142 = 32340, a line Skate 3 has no sample for (lookup 2, not loaded); the presenter started that and
+    // set +241, so the intro's conversation (99_5029, nis.big) was never handed over. Every other Skate 2
+    // intro reads 141 = 0. The intro's own line from Skate 2's data replaces a different scene effect.
+    const bool own_effect = scene_effect_type != 0 && scene_effect_line != int32_t(lines.effect);
+    if (lines.effect && (base[presenter + 241] == 0 || own_effect)) {
+      start(104, 99, lines.effect, "effect");
+      base[presenter + 241] = 1;
+      if (own_effect)
+        started += fmt::format(" (in place of the scene's own effect channels 141={} 142={})", scene_effect_type,
+                               scene_effect_line);
     }
+    if (lines.line && base[presenter + 240] == 0) {
+      start(116, lines.speaker, lines.line, "speech");
+      StoreGuestU32(base, presenter + 232, lines.speaker);
+      StoreGuestU32(base, presenter + 236, lines.line);
+      base[presenter + 240] = 1;
+    }
+  } else {
+    intro_scene_playing.store(0, std::memory_order_release);
   }
+  // Every scene start (Skate 3's own intros too, for comparison) traces the
+  // speech channels for 12 s, the camera for 1.5 s (user, log 403: the Slappy
+  // and Appleyard intros opened sideways / inside an object), and gets its own
+  // budget of unreadable-animation-sample lines (sub_82C8E950, 24 per scene).
+  g_anim_scene.store(scene, std::memory_order_relaxed);
+  g_anim_bits_refused.store(0, std::memory_order_relaxed);
+  if (log) {
+    std::lock_guard<std::mutex> lock(g_channel_trace_mutex);
+    g_channel_trace_seen.clear();
+    g_channel_trace_until_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count() + 3000,
+                                   std::memory_order_relaxed);
+  }
+  if (log) {
+    skate3::pedestrian_speech::WatchCutsceneSpeech(12000);
+    skate3::native_scene::TraceCutsceneCamera(scene);
+  }
+  g_scene_audio_start_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count(),
+                               std::memory_order_relaxed);
+  // Goal start black screen: the presentation's intro scene started; black holds until its first frame.
+  if (const int phase = goal_black_phase.load();
+      (phase == kBlackPresentation || phase == kBlackAccepted) && skate3::world_loading::IsSkate2Gameplay()) {
+    SetGoalBlack(kBlackIntroLoading, "the intro scene started");
+  }
+  g_scene_audio_polls.store(0, std::memory_order_relaxed);
   static std::atomic<uint32_t> logged{0};
   if (log && logged.fetch_add(1) < 64)
     REXLOG_INFO("skate2-goals: cutscene audio start presenter {:08X} scene {:08X}: channels{}{}", presenter, scene,
                 reads.empty() ? std::string(" none read (no scene element)") : reads, started);
+}
+
+// The presenter's audio poll (sub_82826EC0, presenter r3 -> 1 once +240 and
+// +241 are clear: it calls the speech object's vt+124(speaker +232, line +236)
+// while +240 is set and vt+112 while +241 is set). Log 361: the Lilypads
+// intro's loading screen lasted exactly as long as Reda's line once we started
+// it. When the presenter polls (loading or camera) decides when a held line
+// may start: the first calls after each scene start, with the flags and result
+// (skate3_skate2_goals_log).
+extern "C" REX_FUNC(sub_82826EC0) {
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log);
+  const uint32_t presenter = ctx.r3.u32;
+  const uint8_t speech = base[presenter + 240], effect = base[presenter + 241];
+  __imp__sub_82826EC0(ctx, base);
+  // Log 371: released 1.2 s after its hold, the film intro's conversation started during the loading
+  // screen (the scene took 1.3 s to load), and this poll then waited for it to end before the camera
+  // began. Skate 3 plays a held line when its intro starts. Log 410: this poll's first 'done' is not that
+  // moment (Projects Picnic's round intro: +34 ms, its camera +988 ms; Navarrette +354 / +989): the
+  // announcer began over the loading screen and the gameplay view. The camera getter (sub_827A0DD8)
+  // now releases the lines when the scene's camera takes over; this poll only does after 3 s, for a
+  // scene whose camera never reports.
+  if ((ctx.r3.u32 & 0xFF) != 0 && intro_scene_playing.load(std::memory_order_acquire) != 0) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now_ms - intro_scene_started_ms.load(std::memory_order_relaxed) >= 3000)
+      skate3::pedestrian_speech::CutsceneCameraStarted();
+  }
+  if (!log) return;
+  const uint32_t n = g_scene_audio_polls.fetch_add(1, std::memory_order_relaxed);
+  if (n >= 6 && (n & 63) != 0) return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  REXLOG_INFO("skate2-goals: cutscene audio poll {} at +{} ms: speech {}->{} effect {}->{} done {}", n + 1,
+              now - g_scene_audio_start_ms.load(std::memory_order_relaxed), speech, base[presenter + 240], effect,
+              base[presenter + 241], ctx.r3.u32 & 0xFF);
+}
+
+// Presenter vtable slot 16 (823127D0 + 64): is scene r4 done (its instance
+// state past 1)? Log 367: Rock the Gap's camera ended 8 s into Reda's line
+// and the goal began, cutting the line off. While a Skate 2 intro's handed-over
+// line still plays, report its scene as not done yet, so the presentation keeps
+// the fly-by's last frame until the line ends (skate3_skate2_intro_hold_for_line,
+// at most 30 s after the intro started).
+// Contest crowd trace (goals log; user, logs 410-412: no crowd at Projects Picnic). Skate 2's and Skate 3's
+// contest scripts (contest_shared) do, per round: LivingWorld.ActivateSpectatorWaypoint(SpectatorWaypoints[i])
+// and Crowd.LoadLargeCrowd(LargeCrowdData[i]). ActivateSpectatorWaypoint (sub_8284D1E0) takes its
+// tSpectatorSpawnInfo (sub_82912518 arg 1; +8 the waypoint's instance id), looks the object up in the
+// world object registry ([0x82085494] vt+12 by id) and hands a waypoint to the living world; an unknown id
+// does nothing, silently. Projects Picnic's four (DIST_Projects|c_1a_01_street_rnd1_spectators1..4,
+// 0x00074FA8..AB03E38706) are in no Skate 2 file scanned (not by name, id or hash) and Skate 2 gives it no
+// large crowd. LoadLargeCrowd (sub_8284C070): tLargeCrowd (+8 crowd volume id, +16 density, +20 flag).
+// One line per call, whether the registry knows the waypoint, at most 64.
+static uint32_t ContestCrowdArg(PPCContext& ctx, uint8_t* base) {
+  auto call = ctx;
+  call.r4.u64 = 1;
+  sub_82912518(call, base);
+  return call.r3.u32;
+}
+static bool ContestCrowdLogging() {
+  static std::atomic<uint32_t> lines{0};
+  return REXCVAR_GET(skate3_skate2_goals_log) && lines.fetch_add(1, std::memory_order_relaxed) < 64;
+}
+
+extern "C" REX_FUNC(sub_8284D1E0) {  // LivingWorld.ActivateSpectatorWaypoint(tSpectatorSpawnInfo)
+  if (!ContestCrowdLogging()) {
+    __imp__sub_8284D1E0(ctx, base);
+    return;
+  }
+  const uint32_t info = ContestCrowdArg(ctx, base);
+  uint64_t id = 0;
+  uint32_t object = 0, registry = 0, vtable = 0, lookup = 0;
+  if (info >= 0x10000 && GuestU64(base, info + 8, id) && GuestU32(base, 0x82085494u, registry) && registry >= 0x10000 &&
+      GuestU32(base, registry, vtable) && GuestU32(base, vtable + 12, lookup) && lookup >= 0x82380000u &&
+      lookup < 0x83000000u) {
+    auto call = ctx;
+    call.r3.u32 = registry;
+    call.r4.u64 = id;
+    {
+      PPCContext& ctx = call;  // REX_CALL_INDIRECT_FUNC uses ctx/base
+      REX_CALL_INDIRECT_FUNC(lookup);
+    }
+    object = call.r3.u32;
+  }
+  __imp__sub_8284D1E0(ctx, base);
+  REXLOG_INFO("skate2-goals: contest spectator waypoint {:016X}: {}", id,
+              object ? fmt::format("object {:08X} in the world registry", object)
+                     : std::string("no such object loaded (nothing spawns)"));
+}
+
+std::atomic<uint32_t> g_crowd_load_generation{0};  // LoadLargeCrowd calls (the registry dump's trigger)
+extern "C" REX_FUNC(sub_8284C070) {  // Crowd.LoadLargeCrowd(tLargeCrowd)
+  g_crowd_load_generation.fetch_add(1, std::memory_order_relaxed);
+  if (!ContestCrowdLogging()) {
+    __imp__sub_8284C070(ctx, base);
+    return;
+  }
+  const uint32_t info = ContestCrowdArg(ctx, base);
+  uint64_t id = 0;
+  uint32_t density = 0, flag = 0;
+  if (info >= 0x10000) {
+    GuestU64(base, info + 8, id);
+    GuestU32(base, info + 16, density);
+    GuestU32(base, info + 20, flag);
+  }
+  float d;
+  std::memcpy(&d, &density, sizeof(d));
+  __imp__sub_8284C070(ctx, base);
+  REXLOG_INFO("skate2-goals: contest large crowd volume {:016X} density {:.2f} flag {}", id, d, flag);
+}
+
+// A large crowd request's progress (user, log 414: Monster Open loads six crowd volumes, density 0.5, and no
+// crowd appears). LoadLargeCrowd queues a 72-byte node (sub_82D5B2F0: +0 the crowd's +12, +4 state, +24 the
+// volume id, +36 density, +48/+52 its spawned members); sub_82D5A458 advances it each frame. State 0 looks the
+// id up in the three volume sets at [node+0]+8376 (sub_82DD7818: count +1104, objects from +80, ids +176 /
+// +184) and stays at 0, retrying every frame, while none has it; a volume without a shape (+220 -> 0) ends at
+// 4 with no crowd; otherwise 1 (members requested), 2, 3 (spawned, sub_82D5A798 per member), 4 (all placed).
+// Goals log: every state change of a Skate 2 volume's node, and one line when a node still waits at state 0
+// after 600 updates (with whether any set holds the id then), at most 96 lines.
+static std::string LargeCrowdVolumeSets(uint8_t* base, uint32_t holder, uint64_t id) {
+  std::string sets;
+  for (uint32_t set = 0; set < 3; ++set) {
+    uint32_t s = 0, count = 0, sentinel = 0;
+    if (!GuestU32(base, holder + 8376 + 4 * set, s) || s < 0x10000 || !GuestU32(base, s + 1104, count) ||
+        !GuestU32(base, s + 2152, sentinel))
+      continue;
+    sets += fmt::format(" set {}: {} volumes", set, count);
+    for (uint32_t i = 0; i < count && i < 256; ++i) {
+      uint32_t o = 0;
+      uint64_t a = 0, b = 0;
+      if (!GuestU32(base, s + 80 + 4 * i, o) || o < 0x10000 || o == sentinel) continue;
+      GuestU64(base, o + 176, a);
+      GuestU64(base, o + 184, b);
+      if (a == id || b == id) sets += fmt::format(" (holds it: {:08X})", o);
+    }
+  }
+  return sets.empty() ? std::string(" no volume sets") : sets;
+}
+
+// The large crowd's presentation (user, log 416: no crowd draw of any crowd shader in New San Van, native or
+// emulated, while the six volumes place 193 members). Skate 3's CrowdPresentation update (sub_827B3B10) takes
+// up to 200 positions from Sk8::Challenge::TheCrowdPositionBuffer ([0x830CFE74] vt+24) and makes an impostor of
+// each (sub_827B3BF8, 0x70 bytes at [p+24], count p+28) from a target (sub_827B3CA8): one of at most six crowd
+// characters (p+32, count p+36), each picked from the frame context's character types (sub_827B3F80: none
+// when ctx+0x190 is 0) and created by the character manager ([0x83083C38]+0x219D0, sub_827BAB28). Without a
+// target no impostor is made and nothing draws. Goals log, New San Van gameplay: once a second while the
+// presentation updates, each stage's counts, at most 64 lines.
+namespace {
+struct CrowdPresentationStats {
+  uint32_t updates = 0, lookups = 0, no_target = 0, creates = 0, failed_creates = 0;
+  uint32_t impostors = 0, targets = 0, types = 0, types_b = 0;
+  int64_t since_ms = 0;
+};
+std::mutex g_crowd_stats_mutex;
+CrowdPresentationStats g_crowd_stats;
+// Any map (a Skate 3 contest's crowd is the comparison for New San Van's).
+bool CrowdPresentationTracing() { return REXCVAR_GET(skate3_skate2_goals_log); }
+
+// The living-world model registry (registry +16: an eastl map, anchor +20, root +28; node right +0, left
+// +4, key u32 +16, character type u64 +24, state +0x20, refs +0x24, family +0x28, handle +0x30) is keyed
+// by sub_8296EA10 (an ELF-style string hash) of the lowercased recipe name (sub_82AE8B40), in both the
+// registration sub_826AFCB8 and the crowd's lookup sub_826B0A08. Host copy, to name the entries.
+uint32_t RegistryNameHash(std::string_view name) {
+  uint32_t h = 0;
+  for (const char raw : name) {
+    const char c = raw >= 'A' && raw <= 'Z' ? char(raw + 32) : raw;
+    h = (h << 4) + uint32_t(int32_t(int8_t(c)));
+    const uint32_t g = h & 0xF0000000u;
+    if (g) h ^= g ^ (g >> 23);
+  }
+  return h;
+}
+std::mutex registry_names_mutex;
+std::unordered_map<uint32_t, std::string> registry_names;  // hash -> recipe, from registrations seen
+
+// Every entry of the registry, named where a registration was seen (round 352: New San Van's contest crowd
+// candidates have no entry; this shows what the registry holds at that moment).
+void DumpModelRegistry(uint8_t* base, uint32_t registry, const char* why) {
+  uint32_t root = 0;
+  GuestU32(base, registry + 28, root);
+  std::vector<uint32_t> stack, nodes;
+  const auto valid = [&](uint32_t node) { return node >= 0x10000 && node != registry + 20; };
+  for (uint32_t node = root; (valid(node) || !stack.empty()) && nodes.size() < 512;) {
+    if (valid(node) && stack.size() < 64) {
+      stack.push_back(node);
+      if (!GuestU32(base, node + 4, node)) node = 0;  // left
+      continue;
+    }
+    if (stack.empty()) break;
+    node = stack.back();
+    stack.pop_back();
+    nodes.push_back(node);
+    if (!GuestU32(base, node + 0, node)) node = 0;  // right
+  }
+  REXLOG_INFO("skate2-goals: model registry {:08X} ({}): {} entries", registry, why, nodes.size());
+  std::lock_guard lock(registry_names_mutex);
+  std::string line;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    uint32_t key = 0, state = 0, refs = 0, family = 0, handle = 0;
+    uint64_t type = 0;
+    GuestU32(base, nodes[i] + 16, key);
+    GuestU64(base, nodes[i] + 24, type);
+    GuestU32(base, nodes[i] + 0x20, state);
+    GuestU32(base, nodes[i] + 0x24, refs);
+    GuestU32(base, nodes[i] + 0x28, family);
+    GuestU32(base, nodes[i] + 0x30, handle);
+    const auto name = registry_names.find(key);
+    line += fmt::format(" | {} {:08X} type {:016X} state {} refs {} family {} handle {:08X}",
+                        name != registry_names.end() ? name->second : std::string("?"), key, type, state, refs,
+                        family, handle);
+    if ((i + 1) % 6 == 0 || i + 1 == nodes.size()) {
+      REXLOG_INFO("skate2-goals: model registry entries{}", line);
+      line.clear();
+    }
+  }
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_827B3B10) {  // CrowdPresentation r3: per-frame update
+  const uint32_t presentation = ctx.r3.u32;
+  __imp__sub_827B3B10(ctx, base);
+  if (!CrowdPresentationTracing()) return;
+  uint32_t impostors = 0, targets = 0;
+  GuestU32(base, presentation + 0x1C, impostors);
+  GuestU32(base, presentation + 0x24, targets);
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  CrowdPresentationStats s;
+  {
+    std::lock_guard<std::mutex> lock(g_crowd_stats_mutex);
+    g_crowd_stats.updates++;
+    g_crowd_stats.impostors = impostors;
+    g_crowd_stats.targets = targets;
+    if (!g_crowd_stats.since_ms) g_crowd_stats.since_ms = now;
+    if (now - g_crowd_stats.since_ms < 1000) return;
+    s = g_crowd_stats;
+    g_crowd_stats = CrowdPresentationStats{};
+    g_crowd_stats.since_ms = now;
+  }
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 64)
+    REXLOG_INFO("skate2-goals: crowd presentation {:08X}: {} updates in {} ms, impostors {}, targets {}; target "
+                "lookups {} ({} without a target), character types in the frame context {} / {}, crowd "
+                "characters created {} ({} failed)",
+                presentation, s.updates, now - s.since_ms, s.impostors, s.targets, s.lookups, s.no_target, s.types,
+                s.types_b, s.creates, s.failed_creates);
+}
+
+// Where the frame context's character types go missing (log 420: the crowd query now finds Skate 2's three
+// groups under nsv_s2_challenge_spectators, still 0 types). sub_827B4300 (frame context r3): candidate models from
+// sub_827B46E8, each turned into a type key by sub_826B0A08 (from 827B4494) into the map ctx+0x198 (count
+// ctx+0x1A4), then kept when the character manager lists the type loaded (sub_827B89F8 from 827B45CC: map nodes
+// key +0x10, entry [+0x18] state +0x48 == 1) into ctx[0..] (count ctx+0x190). Goals log, New San Van, at most
+// 16 context lines, 24 conversions and 8 loaded lists.
+extern "C" REX_FUNC(sub_827B4300) {  // crowd presentation frame context r3
+  const uint32_t frame = ctx.r3.u32;
+  __imp__sub_827B4300(ctx, base);
+  if (!CrowdPresentationTracing()) return;
+  uint32_t candidates = 0, kept = 0;
+  GuestU32(base, frame + 0x1A4, candidates);
+  GuestU32(base, frame + 0x190, kept);
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 16)
+    REXLOG_INFO("skate2-goals: crowd frame context {:08X}: {} candidate character types, {} loaded", frame,
+                candidates, kept);
+}
+
+// The registry map find (sub_82528840: r3 out node pointer, r4 map, r5 key) inside a traced crowd candidate
+// lookup records the node it found.
+thread_local bool t_registry_find = false;
+thread_local uint32_t t_registry_node = 0;
+extern "C" REX_FUNC(sub_82528840) {
+  const uint32_t out = ctx.r3.u32;
+  __imp__sub_82528840(ctx, base);
+  if (!t_registry_find) return;
+  t_registry_find = false;
+  GuestU32(base, out, t_registry_node);
+}
+
+// The registry entry's character type (node +0x18) is written in one place found so far: sub_826B04C8 (the
+// living-world model update, from sub_82859E70 / sub_82861318) walks the registry and, for each entry whose
+// character manager handle (+0x30, returned by sub_827D60A0 when sub_826AFCB8 registered the recipe) is in
+// the manager's loaded list, stores that list's type and moves the state (+0x20) to 3 or 4. So a candidate
+// with no type either has no entry (its model was never registered: not in the loaded actor group) or its
+// character never loaded. The trace says which (log 421: all 17 New San Van candidates had no type).
+extern "C" REX_FUNC(sub_826B0A08) {  // r3 out u64 type key, r4 registry, r5 {model collection, name}
+  const uint32_t out = ctx.r3.u32, registry = ctx.r4.u32, info = ctx.r5.u32;
+  const bool crowd = uint32_t(ctx.lr) == 0x827B4498u && CrowdPresentationTracing();
+  if (crowd) {
+    t_registry_find = true;
+    t_registry_node = 0;
+  }
+  __imp__sub_826B0A08(ctx, base);
+  if (!crowd) return;
+  t_registry_find = false;
+  uint32_t record = 0, name_field = 0, name = 0;
+  uint64_t model = 0, type = 0;
+  if (GuestU32(base, info, record) && record >= 0x10000) GuestU64(base, record + 24, model);
+  if (GuestU32(base, info + 4, name_field) && name_field >= 0x10000) GuestU32(base, name_field, name);
+  GuestU64(base, out, type);
+  std::string entry = "no registry entry";
+  const uint32_t node = t_registry_node;
+  if (node >= 0x10000 && node != registry + 20) {
+    uint32_t state = 0, refs = 0, family = 0, recipe = 0, handle = 0;
+    GuestU32(base, node + 0x20, state);
+    GuestU32(base, node + 0x24, refs);
+    GuestU32(base, node + 0x28, family);
+    GuestU32(base, node + 0x2C, recipe);
+    GuestU32(base, node + 0x30, handle);
+    entry = fmt::format("registry entry state {} (3 loaded), refs {}, family {}, character manager handle {:08X}",
+                        state, refs, family, handle);
+  }
+  const std::string recipe = name >= 0x10000 ? GuestString(base, name) : std::string();
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 32)
+    REXLOG_INFO("skate2-goals: crowd candidate model {:016X} '{}' (registry key {:08X}) -> character type "
+                "{:016X} ({})",
+                model, recipe, RegistryNameHash(recipe), type, entry);
+  // Round 352: the first New San Van miss after each crowd load dumps what the registry holds.
+  static std::atomic<uint32_t> dumped_generation{~0u};
+  const uint32_t generation = g_crowd_load_generation.load(std::memory_order_relaxed);
+  if (entry == "no registry entry" && recipe.starts_with("nsv_s2_") &&
+      dumped_generation.exchange(generation, std::memory_order_relaxed) != generation)
+    DumpModelRegistry(base, registry, fmt::format("New San Van crowd candidate '{}' missing", recipe).c_str());
+}
+
+extern "C" REX_FUNC(sub_827B89F8) {  // character manager r3: loaded type keys into r4[0..r5)
+  const uint32_t keys = ctx.r4.u32;
+  const bool crowd = uint32_t(ctx.lr) == 0x827B45D0u && CrowdPresentationTracing();
+  __imp__sub_827B89F8(ctx, base);
+  if (!crowd) return;
+  const uint32_t n = ctx.r3.u32;
+  std::string list;
+  for (uint32_t i = 0; i < n && i < 12; ++i) {
+    uint64_t k = 0;
+    GuestU64(base, keys + 8 * i, k);
+    list += fmt::format(" {:016X}", k);
+  }
+  static std::atomic<uint32_t> lines{0};
+  if (lines.fetch_add(1, std::memory_order_relaxed) < 8)
+    REXLOG_INFO("skate2-goals: crowd: the character manager lists {} loaded character types:{}", n, list);
+}
+
+extern "C" REX_FUNC(sub_827B3CA8) {  // CrowdPresentation r3, frame context r4: an impostor target or 0
+  const uint32_t frame = ctx.r4.u32;
+  __imp__sub_827B3CA8(ctx, base);
+  if (!CrowdPresentationTracing()) return;
+  uint32_t types = 0, types_b = 0;
+  GuestU32(base, frame + 0x190, types);
+  GuestU32(base, frame + 0x194, types_b);
+  std::lock_guard<std::mutex> lock(g_crowd_stats_mutex);
+  g_crowd_stats.lookups++;
+  if (!ctx.r3.u32) g_crowd_stats.no_target++;
+  g_crowd_stats.types = types;
+  g_crowd_stats.types_b = types_b;
+}
+
+extern "C" REX_FUNC(sub_827BAB28) {  // crowd character manager: create a crowd character (0 = failed)
+  __imp__sub_827BAB28(ctx, base);
+  if (!CrowdPresentationTracing()) return;
+  std::lock_guard<std::mutex> lock(g_crowd_stats_mutex);
+  g_crowd_stats.creates++;
+  if (!ctx.r3.u32) g_crowd_stats.failed_creates++;
+}
+
+extern "C" REX_FUNC(sub_82D5A458) {  // large crowd request node r3: advance one frame
+  const uint32_t node = ctx.r3.u32;
+  uint32_t before = 0, holder = 0;
+  uint64_t id = 0;
+  const bool trace = REXCVAR_GET(skate3_skate2_goals_log) && GuestU32(base, node + 4, before) &&
+                     GuestU64(base, node + 24, id);
+  __imp__sub_82D5A458(ctx, base);
+  if (!trace) return;
+  static std::atomic<uint32_t> lines{0};
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, uint32_t> waiting;  // node -> updates spent at state 0
+  uint32_t after = 0, first = 0, last = 0;
+  GuestU32(base, node + 4, after);
+  GuestU32(base, node + 0, holder);
+  GuestU32(base, node + 48, first);
+  GuestU32(base, node + 52, last);
+  uint32_t waited = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    waited = after == 0 ? ++waiting[node] : (waiting.erase(node), 0u);
+  }
+  if (after != before && lines.fetch_add(1, std::memory_order_relaxed) < 96)
+    REXLOG_INFO("skate2-goals: large crowd volume {:016X} (node {:08X}): state {} -> {}, {} members", id, node,
+                before, after, last >= first ? (last - first) / 48 : 0);
+  if (after == 0 && waited == 600 && lines.fetch_add(1, std::memory_order_relaxed) < 96)
+    REXLOG_INFO("skate2-goals: large crowd volume {:016X} (node {:08X}) still unresolved after 600 updates:{}", id,
+                node, holder >= 0x10000 ? LargeCrowdVolumeSets(base, holder, id) : std::string(" no crowd holder"));
+}
+
+extern "C" REX_FUNC(sub_82827248) {
+  const uint32_t scene = ctx.r4.u32;
+  __imp__sub_82827248(ctx, base);
+  if ((ctx.r3.u32 & 0xFF) == 0 || !REXCVAR_GET(skate3_skate2_intro_hold_for_line) || scene == 0 ||
+      intro_scene_playing.load(std::memory_order_acquire) != scene)
+    return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  const int64_t elapsed = now - intro_scene_started_ms.load(std::memory_order_relaxed);
+  static std::atomic<uint32_t> held_scene{0};
+  static std::atomic<int64_t> held_since{0};
+  if (elapsed < 30000 && skate3::pedestrian_speech::CutsceneLinesPlaying(base)) {
+    if (held_scene.exchange(scene) != scene) {
+      held_since.store(now, std::memory_order_relaxed);
+      REXLOG_INFO("skate2-goals: intro scene {:08X} ended {} ms in with its line still playing; holding its "
+                  "last frame until the line ends", scene, elapsed);
+    }
+    ctx.r3.u64 = 0;
+    return;
+  }
+  if (held_scene.exchange(0) == scene)
+    REXLOG_INFO("skate2-goals: intro scene {:08X} released after holding its last frame {} ms", scene,
+                now - held_since.load(std::memory_order_relaxed));
+  else if (REXCVAR_GET(skate3_skate2_goals_log))
+    REXLOG_INFO("skate2-goals: intro scene {:08X} done {} ms in; no handed-over line playing", scene, elapsed);
+  intro_scene_playing.store(0, std::memory_order_release);
+}
+
+// Presenter vtable slot 17 (sub_828272C8): is scene r4 playing (instance state 1)? Logs 374/377: Rock
+// the Gap's line was cut when the fly-by ended and slot 16 never reported the scene done (its instance
+// is already gone, so both queries answer 0). While the intro's handed-over line still plays, answer
+// 'playing', so the presentation stays on the fly-by's last frame (the channel stop is held off in
+// sub_82C5E1D8).
+extern "C" REX_FUNC(sub_828272C8) {
+  const uint32_t scene = ctx.r4.u32;
+  __imp__sub_828272C8(ctx, base);
+  if ((ctx.r3.u32 & 0xFF) != 0 || scene == 0 || intro_scene_playing.load(std::memory_order_acquire) != scene)
+    return;
+  static std::atomic<uint32_t> holding{0};
+  if (skate3::pedestrian_speech::IntroHoldActive() && skate3::pedestrian_speech::IntroLinesStartedPlaying(base)) {
+    if (holding.exchange(scene) != scene && REXCVAR_GET(skate3_skate2_goals_log))
+      REXLOG_INFO("skate2-goals: intro scene {:08X} finished with its line still playing; reported as playing "
+                  "until the line ends", scene);
+    ctx.r3.u64 = 1;
+    return;
+  }
+  // Only after a hold: before its instance exists the scene also answers 0.
+  if (holding.exchange(0) != scene) return;
+  if (REXCVAR_GET(skate3_skate2_goals_log))
+    REXLOG_INFO("skate2-goals: intro scene {:08X} line ended; the intro moves on", scene);
+  skate3::pedestrian_speech::HoldIntroUntil(0);
+  intro_scene_playing.store(0, std::memory_order_release);
+}
+
+// Cutscene channel sampler (sub_828EE8E8: out r3, ICE object r4, channel r5, key index r6). A channel's
+// key count is the u16 at object + [descriptor (0x830BBEA8 + channel*4) +16] * 16 + 610 and its data at
+// object + (channel + 1257) * 4. Logs 373/375: the film intro 4e01 crashed ~9 s into the conversation in
+// the bit reader (sub_82C8E950) reading key 0xFFFF of a camera-effect channel (81-83, sub_828F2410) of a
+// Skate 2 scene. Log 378: Skate 3's own scenes read key == count all the time (interpolation reads one key
+// past the last segment), so only an index beyond the count reads the last key instead. The same holds
+// for the second sampler, sub_82C88198 (descriptors 0x830C1424, count +558, data (channel + 1199) * 4).
+static void ClampCutsceneKey(PPCContext& ctx, uint8_t* base, uint32_t table, uint32_t count_at) {
+  const uint32_t object = ctx.r4.u32, channel = ctx.r5.u32, key = ctx.r6.u32 & 0xFFFF;
+  uint32_t descriptor = 0, slot = 0;
+  if (object < 0x10000 || channel >= 1024 || !GuestU32(base, table + channel * 4, descriptor) ||
+      descriptor < 0x10000 || !GuestU32(base, descriptor + 16, slot) || slot >= 4096)
+    return;
+  const uint32_t count = REX_LOAD_U16(object + slot * 16 + count_at);
+  // Logs 385-386 (Hit And Bounce, ~10 s into the intro): a channel without keys (count 0) asked for key
+  // 0xFFFF (-1) and the bit reader read 0xFFFF elements past the track. Key 0 instead.
+  if (count == 0) {
+    if (key == 0) return;
+    static std::atomic<uint32_t> empty{0};
+    if (REXCVAR_GET(skate3_skate2_goals_log) && empty.fetch_add(1) < 16)
+      REXLOG_INFO("skate2-goals: cutscene channel {} of ICE object {:08X} has no keys; key {} -> 0 (from {:08X})",
+                  channel, object, key, uint32_t(ctx.lr));
+    ctx.r6.u64 = 0;
+    return;
+  }
+  if (key <= count) return;
+  static std::atomic<uint32_t> clamped{0};
+  if (REXCVAR_GET(skate3_skate2_goals_log) && clamped.fetch_add(1) < 24)
+    REXLOG_INFO("skate2-goals: cutscene channel {} of ICE object {:08X}: key {} beyond its last key {} (from {:08X}); "
+                "last key used", channel, object, key, count, uint32_t(ctx.lr));
+  ctx.r6.u64 = count;
+}
+
+static void TraceCutsceneChannel(uint8_t* base, const char* sampler, uint32_t out, uint32_t object,
+                                 uint32_t channel, uint32_t key) {
+  const int64_t until = g_channel_trace_until_ms.load(std::memory_order_relaxed);
+  if (!until || out < 0x10000 || object < 0x10000) return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now > until) return;
+  {
+    std::lock_guard<std::mutex> lock(g_channel_trace_mutex);
+    if (g_channel_trace_seen.size() >= 192 ||
+        !g_channel_trace_seen.insert((uint64_t(object) << 16) ^ (uint64_t(channel) << 1) ^ (sampler[0] == 'B'))
+             .second)
+      return;
+  }
+  uint32_t words[4] = {};
+  for (int i = 0; i < 4; ++i) GuestU32(base, out + i * 4, words[i]);
+  float floats[4];
+  std::memcpy(floats, words, sizeof(floats));
+  REXLOG_INFO("skate2-goals: cutscene {:08X} channel {} {} of object {:08X} key {}: out {:08X} {:08X} {:08X} "
+              "{:08X} ({:.4f} {:.4f} {:.4f} {:.4f})",
+              g_anim_scene.load(std::memory_order_relaxed), sampler, channel, object, key, words[0], words[1],
+              words[2], words[3], floats[0], floats[1], floats[2], floats[3]);
+}
+
+// Skate 2 cutscene camera field of view (log 406, Appleyard's intro: an extreme close-up, projection m11
+// 315 = a 0.3637 degree field of view). The camera manager's field of view getter sub_827A0DD8 returns
+// DEGREES (sub_827FFBD0 multiplies by pi/180 into ViewCamera::SetProjection, sub_82802B98). It picks one of
+// four sources: +4064 (bytes 3922 or 4224 set), +4308 (byte 4304), +4720 (byte 4640: the cutscene camera
+// message 0x95A7A8D8, handler sub_827A0E90), else the active camera's +112. In the camera mode Appleyard's
+// first shot uses (channel 12 = 1, channel 20 = 0) Skate 3's ICE camera hands channel 14 over as that
+// value; Skate 2's data keeps channel 14 in radians there (0.3637 = 20.8 degrees). Hit And Bounce (channel
+// 12 = 0) and Slappy's fly-by (channel 20 = 1) take their field of view from other channels and were
+// right. So for Skate 2 scenes only: the camera channels 12, 14 and 20 are recorded per ICE object as
+// sampled, and a field of view the getter returns that is the channel 14 of an object in that mode is
+// converted to degrees. Log 407: the 328 conversion in the message handler never fired (that scene's
+// camera reaches the manager through another of the four sources), so it sits on the getter now.
+// Log 409 (user: Applebutters, BS Roll and Creature Style FTL intros all look like an extreme close-up;
+// BS Roll throughout, Creature Style normal for its last seconds): the getter returned 0.2856, 0.0549 and
+// 0.5493 "degrees" in those scenes, and none equalled a recorded channel 14 (BS Roll and Creature Style
+// play in the other camera mode, channel 12 = 0 and channel 20 = 1), so the 329 match never fired. The
+// value the camera hands the manager is derived from the channels, not channel 14 as is. No shot has a
+// field of view under 3.2 degrees and a radians one is always under pi, so in a Skate 2 scene any such
+// value is taken as radians, whatever source and camera mode delivered it. The goals log traces the
+// getter per scene (source, value, the camera objects' channels 9-24 as last sampled) when it changes.
+struct Skate2CameraChannels {
+  float ch[32];
+  uint32_t seen = 0;  // bit per channel
+};
+static std::mutex g_skate2_camera_mutex;
+static std::unordered_map<uint32_t, Skate2CameraChannels> g_skate2_camera;
+static std::atomic<uint32_t> g_skate2_camera_scene{0};
+
+static void RecordSkate2CameraChannel(uint8_t* base, uint32_t out, uint32_t object, uint32_t channel) {
+  if (channel >= 32) return;
+  const uint32_t scene = g_anim_scene.load(std::memory_order_relaxed);
+  if (!scene || !nsv_skate2_scenes.count(scene) || out < 0x10000) return;
+  uint32_t raw = 0;
+  if (!GuestU32(base, out, raw)) return;
+  float value;
+  std::memcpy(&value, &raw, sizeof(value));
+  std::lock_guard<std::mutex> lock(g_skate2_camera_mutex);
+  if (g_skate2_camera_scene.exchange(scene, std::memory_order_relaxed) != scene) g_skate2_camera.clear();
+  Skate2CameraChannels& cam = g_skate2_camera[object];
+  cam.ch[channel] = value;
+  cam.seen |= 1u << channel;
+}
+
+// Which of the getter's sources answered (its own branch order).
+static const char* CameraFovSource(uint8_t* base, uint32_t manager) {
+  if (base[manager + 3922] || base[manager + 4224]) return "+4064";
+  if (base[manager + 4304]) return "+4308";
+  if (base[manager + 4640]) return "+4720 (cutscene message)";
+  uint32_t camera = 0;
+  if (GuestU32(base, manager + 3656, camera) && camera >= 0x10000 && base[camera + 105]) return "active camera +112";
+  return "fallback camera +192";
+}
+
+static void TraceSkate2CameraFov(uint8_t* base, uint32_t scene, uint32_t manager, float fov, bool converted) {
+  struct Trace {
+    uint32_t scene = 0, lines = 0;
+    float last = -1.0f;
+    const char* source = nullptr;
+    std::chrono::steady_clock::time_point start;
+  };
+  static std::mutex mutex;
+  static Trace t;
+  const char* source = CameraFovSource(base, manager);
+  std::string channels;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (t.scene != scene) t = Trace{scene, 0, -1.0f, nullptr, std::chrono::steady_clock::now()};
+    if (t.lines >= 48 || (source == t.source && std::fabs(fov - t.last) <= 0.05f * std::fabs(t.last))) return;
+    ++t.lines;
+    t.last = fov;
+    t.source = source;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_skate2_camera_mutex);
+    if (g_skate2_camera_scene.load(std::memory_order_relaxed) == scene) {
+      int objects = 0;
+      for (const auto& [o, cam] : g_skate2_camera) {
+        if (++objects > 2) break;
+        channels += fmt::format(" | object {:08X}:", o);
+        for (int c = 9; c <= 24; ++c)
+          if (cam.seen & (1u << c)) channels += fmt::format(" {}={:.4f}", c, cam.ch[c]);
+      }
+    }
+  }
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t.start).count();
+  REXLOG_INFO("skate2-goals: scene {:08X} +{:.0f} ms camera field of view {:.4f} from {}{}{}", scene, ms, fov,
+              source, converted ? fmt::format(" (radians: {:.2f} degrees used)", fov * 57.2957795f) : "",
+              channels);
+}
+
+extern "C" REX_FUNC(sub_827A0DD8) {
+  const uint32_t manager = ctx.r3.u32;
+  __imp__sub_827A0DD8(ctx, base);
+  const uint32_t scene = g_anim_scene.load(std::memory_order_relaxed);
+  if (!scene || !nsv_skate2_scenes.count(scene)) return;
+  const float fov = float(ctx.f1.f64);
+  // Log 412: with Skate 3's distance lens skipped (Skate2LensWithoutDistance) every Skate 2 intro hands
+  // the manager degrees from Skate 2's lens path (Navarrette 38.2, Busenitz 24.4, Braydon 39.0, the Projects
+  // Picnic round intro 67.2 = 2 * atan(15.96 / 24)). The sub-3.2 values the 329-333 radians conversion
+  // corrected were that distance lens's output; the conversion is gone, the trace stays.
+  const bool radians = false;
+  // The intro's held lines start when its own camera takes over (one of the cutscene sources; the
+  // fallback camera is the gameplay view still showing while the scene loads). Log 410: ~1 s after
+  // the scene start in every Skate 2 intro.
+  if (intro_scene_playing.load(std::memory_order_acquire) == scene &&
+      (base[manager + 3922] || base[manager + 4224] || base[manager + 4304] || base[manager + 4640]))
+    skate3::pedestrian_speech::CutsceneCameraStarted();
+  if (REXCVAR_GET(skate3_skate2_goals_log)) TraceSkate2CameraFov(base, scene, manager, fov, radians);
+}
+
+extern "C" REX_FUNC(sub_82C88198) {
+  ClampCutsceneKey(ctx, base, 0x830C1424u, 558);
+  const uint32_t out = ctx.r3.u32, object = ctx.r4.u32, channel = ctx.r5.u32, key = ctx.r6.u32 & 0xFFFF;
+  __imp__sub_82C88198(ctx, base);
+  TraceCutsceneChannel(base, "B", out, object, channel, key);
+  RecordSkate2CameraChannel(base, out, object, channel);
+}
+
+extern "C" REX_FUNC(sub_828EE8E8) {
+  ClampCutsceneKey(ctx, base, 0x830BBEA8u, 610);
+  const uint32_t out = ctx.r3.u32, object = ctx.r4.u32, channel = ctx.r5.u32, key = ctx.r6.u32 & 0xFFFF;
+  __imp__sub_828EE8E8(ctx, base);
+  TraceCutsceneChannel(base, "A", out, object, channel, key);
+  RecordSkate2CameraChannel(base, out, object, channel);
+}
+
+// Packed channel value (sub_82C8EA70: out r3, channel descriptor r4, data r5, element r6; modes 0-4 read
+// element r6 through the bit reader sub_82C8E950, otherwise the descriptor's constant at +32). Log 385
+// (dump 8008, as dump 17916 of log 373): Hit And Bounce's intro crashed in the bit reader with element
+// 0xFFFF, from the pedestrian/scene-actor path (sub_826D7E20, sub_8279E350) via the ICE sampler: a channel
+// without keys (count 0, which ClampCutsceneKey leaves alone) asked for key -1. The element 'not found'
+// sentinel now takes the descriptor's constant, as a constant channel does, instead of reading 0xFFFF *
+// width bits past the track.
+extern "C" REX_FUNC(sub_82C8EA70) {
+  if ((ctx.r6.u32 & 0xFFFF) == 0xFFFF && ctx.r4.u32 >= 0x10000 && ctx.r3.u32 >= 0x10000) {
+    uint32_t constant = 0;
+    GuestU32(base, ctx.r4.u32 + 32, constant);
+    StoreGuestU32(base, ctx.r3.u32, constant);
+    static std::atomic<uint32_t> guarded{0};
+    if (REXCVAR_GET(skate3_skate2_goals_log) && guarded.fetch_add(1) < 16)
+      REXLOG_INFO("skate2-goals: animation channel {:08X} asked for element 0xFFFF (from {:08X}); its constant "
+                  "used", ctx.r4.u32, uint32_t(ctx.lr));
+    return;  // r3 still holds out, as the function returns it
+  }
+  __imp__sub_82C8EA70(ctx, base);
+}
+
+// Animation channel bit reader (sub_82C8E950: descriptor r3 (bit width at +28), data r4, element r5; reads
+// the bytes holding bits [element * width, element * width + width) of data). Log 391 (dump 6048, Hit And
+// Bounce's intro at the second camera, the shot with the security guards): it faulted reading guest
+// 0x1FC3BB52, an unmapped page, through sub_828EE978 -> sub_828EE8E8 -> sub_82C8EA70, with an element that
+// was not the 0xFFFF sentinel (the guard above passed it). Whether the element or the data pointer is bad is
+// not known (the dump has no guest context). Unreadable bytes now read as 0 for that sample, logged with the
+// descriptor, data, element, width and caller (goals log).
+extern "C" REX_FUNC(sub_82C8E950) {
+  const uint32_t descriptor = ctx.r3.u32, data = ctx.r4.u32, element = ctx.r5.u32;
+  uint32_t width = 0;
+  if (descriptor >= 0x10000 && GuestU32(base, descriptor + 28, width) && width >= 1 && width <= 64) {
+    const uint64_t first_bit = uint64_t(width) * element;
+    const uint64_t start = uint64_t(data) + (first_bit >> 3);
+    const uint64_t length = ((first_bit + width + 7) >> 3) - (first_bit >> 3);
+    uint8_t bytes[16];
+    if (start + length > 0x100000000ull || data < 0x10000 ||
+        !skate3::native_scene::GuestTryCopy(bytes, base + start, size_t(length))) {
+      if (REXCVAR_GET(skate3_skate2_goals_log) && g_anim_bits_refused.fetch_add(1) < 24)
+        REXLOG_WARN("skate2-goals: animation bits unreadable in scene {:08X} (descriptor {:08X} data {:08X} element "
+                    "{} width {} -> {:08X}; from {:08X}); sample read as 0",
+                    g_anim_scene.load(std::memory_order_relaxed), descriptor, data, element, width,
+                    uint32_t(start), uint32_t(ctx.lr));
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  __imp__sub_82C8E950(ctx, base);
+}
+
+// ---- Goal givers: the character standing at a goal's marker (round 373) ----
+// User (round 373, screenshot): Busenitz's Follow the Leader marker had no Busenitz under it; of the three Urban
+// Downhill deathrace markers nearby (all three name Freeway) only one had a skater under it. The challenge
+// manager's living-world pass (sub_825543E0) queues one request per tGlobalSpawnCharacterInfo entry (64-byte
+// requests: +0 challenge, +8 the entry {+8 character key, +24 locator name}, +20 model pending, +24 entity,
+// +32 entity id, +40 slot). The spawner sub_82554C68 gives a request one of 8 slots (sub_82554B38: -1 once 8 are
+// in use), registers the character's model (sub_826AFCB8 from 82555574) and, once it is loaded, asks the entity
+// factory ([0x83085498] vtable +4) for the character; a created one is filed by sub_82D07180 (from 825556E0), a
+// refused one leaves +24 empty. Log 454: Busenitz got a slot and his model loaded, yet no Busenitz stood there.
+// skate3_skate2_goal_giver_trace logs each step per request (state changes only, capped).
+REXCVAR_DEFINE_BOOL(skate3_skate2_goal_giver_trace, false, "Skate 3",
+                    "Log New San Van goal givers (the character at a goal marker): slot, model request, creation")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+namespace {
+std::string GiverRequestText(uint8_t* base, uint32_t request) {
+  uint32_t challenge = 0, entry = 0, locator = 0;
+  uint64_t character = 0;
+  GuestU32(base, request, challenge);
+  GuestU32(base, request + 8, entry);
+  if (entry >= 0x10000) {
+    GuestU64(base, entry + 8, character);
+    GuestU32(base, entry + 24, locator);
+  }
+  const uint64_t key = challenge >= 0x10000 ? ChallengeKey(base, challenge) : 0;
+  const auto it = nsv_challenge_names.find(key);
+  return fmt::format("{} character {:016X} at '{}' (request {:08X})",
+                     it == nsv_challenge_names.end() ? fmt::format("challenge {:016X}", key) : it->second, character,
+                     locator >= 0x10000 ? GuestString(base, locator) : std::string(), request);
+}
+void GiverTrace(uint8_t* base, uint32_t request, const std::string& what) {
+  if (!skate3::world_loading::IsSkate2Gameplay() || request < 0x10000) return;
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, std::string> last;
+  static int lines = 0;
+  std::lock_guard lock(mutex);
+  auto& seen = last[request];
+  if (seen == what || lines >= 600) return;
+  seen = what;
+  ++lines;
+  REXLOG_INFO("skate2-givers: {}: {}", GiverRequestText(base, request), what);
+}
+
+// The challenge manager's current challenge (sub_82554C68 reads it as [manager+4] vtable +12 right after a
+// creation: a giver whose challenge it is gets character flags 0x40 at +3277 and +3276 and loses 0x20 at
+// +3276, [entity+5896]). Called the same way as the spawner does.
+std::string GiverActiveChallenge(PPCContext& ctx, uint8_t* base, uint32_t manager) {
+  uint32_t object = 0, vtable = 0, fn = 0;
+  if (manager < 0x10000 || !GuestU32(base, manager + 4, object) || object < 0x10000 ||
+      !GuestU32(base, object, vtable) || !GuestU32(base, vtable + 12, fn) || fn < 0x82000000u || fn >= 0x83000000u)
+    return "unknown";
+  const uint32_t frame = (ctx.r1.u32 - 256) & ~15u;
+  StoreGuestU32(base, frame, ctx.r1.u32);  // Back chain.
+  auto call = ctx;
+  call.r1.u32 = frame;
+  call.r3.u32 = object;
+  {
+    PPCContext& ctx = call;  // REX_CALL_INDIRECT_FUNC uses ctx/base
+    REX_CALL_INDIRECT_FUNC(fn);
+  }
+  const uint32_t challenge = call.r3.u32;
+  if (challenge < 0x10000) return "none";
+  const uint64_t key = ChallengeKey(base, challenge);
+  const auto it = nsv_challenge_names.find(key);
+  return it == nsv_challenge_names.end() ? fmt::format("{:016X}", key) : it->second;
+}
+
+// Created givers watched for 60 s. Log 457: the creation object's flag bytes stayed 00 and its +496/+528 0.0
+// for visible givers too, so the fade lives on the presentation entity (cLivingWorldPresEntity, ticked by
+// sub_827C1188: opacity Vector4 +528 = min(spawn ramp +576, distance term), fading byte +580, LOD +16);
+// GiverPresTick pairs presentation entities with a watched giver by position.
+struct GiverWatch {
+  uint32_t request = 0, entity = 0;
+  int64_t since_ms = 0;
+  float at[3] = {};
+  uint32_t pres = 0;        // presentation entity seen standing on the spawn point
+  bool reported_none = false;
+};
+std::mutex giver_watch_mutex;
+std::vector<GiverWatch> giver_watch;
+std::atomic<int> giver_watch_size{0};
+
+// Empty while the giver exists (its presentation entity reports the rest).
+std::string GiverEntityState(uint8_t* base, GiverWatch& w, int64_t now) {
+  uint32_t handle = 0;
+  GuestU32(base, w.request + 24, handle);
+  if (handle == 0) return "gone (request has no entity)";
+  if (w.pres == 0 && !w.reported_none && now - w.since_ms > 5000) {
+    w.reported_none = true;
+    return "no presentation entity ticked on its spawn point 5 s after creation";
+  }
+  return {};
+}
+
+float GuestF32(uint8_t* base, uint32_t address) {
+  uint32_t word = 0;
+  GuestU32(base, address, word);
+  return std::bit_cast<float>(word);
+}
+
+const char* FadeLevel(float x) { return x <= 0.004f ? "0" : x >= 0.996f ? "1" : "partial"; }
+}  // namespace
+
+namespace skate3::world_loading {
+// sub_827C1188 exit (sim thread), every LivingWorld presentation entity: one standing within 1 m (horizontal)
+// of a watched giver's spawn point is that giver's; its fade state is logged on change.
+void GiverPresTick(PPCContext& ctx, uint8_t* base, uint32_t pres) {
+  if (giver_watch_size.load(std::memory_order_relaxed) == 0 || pres < 0x10000 ||
+      !REXCVAR_GET(skate3_skate2_goal_giver_trace))
+    return;
+  // Position: vtable +56 returns a pointer to it (sub_827C1188 uses it for the distance fade).
+  uint32_t vtable = 0, fn = 0;
+  if (!GuestU32(base, pres, vtable) || !GuestU32(base, vtable + 56, fn) || fn < 0x82000000u || fn >= 0x83000000u)
+    return;
+  const uint32_t frame = (ctx.r1.u32 - 256) & ~15u;
+  StoreGuestU32(base, frame, ctx.r1.u32);  // Back chain.
+  auto call = ctx;
+  call.r1.u32 = frame;
+  call.r3.u32 = pres;
+  {
+    PPCContext& ctx = call;  // REX_CALL_INDIRECT_FUNC uses ctx/base
+    REX_CALL_INDIRECT_FUNC(fn);
+  }
+  const uint32_t at = call.r3.u32;
+  if (at < 0x10000) return;
+  const float x = GuestF32(base, at), y = GuestF32(base, at + 4), z = GuestF32(base, at + 8);
+  uint32_t request = 0;
+  {
+    std::lock_guard lock(giver_watch_mutex);
+    float best = 1.0f;
+    for (GiverWatch& w : giver_watch) {
+      const float d = std::hypot(w.at[0] - x, w.at[2] - z);
+      if (d < best && std::fabs(w.at[1] - y) < 2.5f) {
+        best = d;
+        request = w.request;
+      }
+    }
+    if (request == 0) return;
+    for (GiverWatch& w : giver_watch)
+      if (w.request == request) w.pres = pres;
+  }
+  uint32_t lod = 0;
+  GuestU32(base, pres + 16, lod);
+  uint8_t fading = 0;
+  skate3::native_scene::GuestTryCopy(&fading, base + pres + 580, 1);
+  const std::string state =
+      fmt::format("presentation entity {:08X}: opacity {} (spawn ramp {}, fading byte {}), LOD {}, +612/+616 = "
+                  "{:.1f}/{:.1f}",
+                  pres, FadeLevel(GuestF32(base, pres + 528)), FadeLevel(GuestF32(base, pres + 576)), fading, lod,
+                  GuestF32(base, pres + 612), GuestF32(base, pres + 616));
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, std::string> last;
+  static int lines = 0;
+  {
+    std::lock_guard lock(mutex);
+    auto& seen = last[pres];
+    if (seen == state || lines >= 600) return;
+    seen = state;
+    ++lines;
+  }
+  GiverTrace(base, request, state);
+}
+}  // namespace skate3::world_loading
+
+// The goal-giver spawner (manager r3), each living-world update: the watched givers' state on change.
+extern "C" REX_FUNC(sub_82554C68) {
+  __imp__sub_82554C68(ctx, base);
+  if (!REXCVAR_GET(skate3_skate2_goal_giver_trace)) return;
+  std::vector<std::pair<uint32_t, std::string>> lines;
+  {
+    std::lock_guard lock(giver_watch_mutex);
+    const int64_t now = SteadyNowMs();
+    std::erase_if(giver_watch, [&](const GiverWatch& w) { return now - w.since_ms > 60000; });
+    giver_watch_size.store(int(giver_watch.size()), std::memory_order_relaxed);
+    for (GiverWatch& w : giver_watch) {
+      std::string state = GiverEntityState(base, w, now);
+      if (!state.empty()) lines.emplace_back(w.request, std::move(state));
+    }
+  }
+  for (const auto& [request, state] : lines) GiverTrace(base, request, state);
+}
+
+// Slot for a request (called with the request in r29 at both sites).
+extern "C" REX_FUNC(sub_82554B38) {
+  const uint32_t request = ctx.r29.u32, caller = uint32_t(ctx.lr);
+  __imp__sub_82554B38(ctx, base);
+  // Only the spawner's two calls (sub_82554C68 .. 82555C08) carry the request in r29.
+  if (caller > 0x82554C68 && caller < 0x82555C08 && REXCVAR_GET(skate3_skate2_goal_giver_trace)) {
+    GiverTrace(base, request, ctx.r3.s32 < 0 ? std::string("no slot (all 8 goal-giver slots in use)")
+                                             : fmt::format("slot {}", ctx.r3.s32));
+  }
+}
+
+// A created goal giver is filed here (entity in r31, request in r29).
+extern "C" REX_FUNC(sub_82D07180) {
+  if (uint32_t(ctx.lr) == 0x825556E0 && REXCVAR_GET(skate3_skate2_goal_giver_trace)) {
+    uint32_t entity_handle = 0;
+    GuestU32(base, ctx.r29.u32 + 24, entity_handle);
+    // The spawn transform's translation row is the request's +48 (sub_82554C68: lvx v127, r29, r14 = 48).
+    float at[3] = {};
+    for (int i = 0; i < 3; ++i) {
+      uint32_t word = 0;
+      GuestU32(base, ctx.r29.u32 + 48 + i * 4, word);
+      at[i] = std::bit_cast<float>(word);
+    }
+    uint8_t request_flag = 0;
+    skate3::native_scene::GuestTryCopy(&request_flag, base + ctx.r29.u32 + 12, 1);
+    const std::string active = GiverActiveChallenge(ctx, base, ctx.r23.u32);
+    GiverTrace(base, ctx.r29.u32,
+               fmt::format("created at ({:.2f}, {:.2f}, {:.2f}) (entity {:08X}, handle {:08X}); the challenge manager's "
+                           "current challenge: {}; request flag +12 = {}",
+                           at[0], at[1], at[2], ctx.r31.u32, entity_handle, active, request_flag));
+    std::lock_guard lock(giver_watch_mutex);
+    std::erase_if(giver_watch, [&](const GiverWatch& w) { return w.request == ctx.r29.u32; });
+    giver_watch.push_back({ctx.r29.u32, ctx.r31.u32, SteadyNowMs(), {at[0], at[1], at[2]}});
+    giver_watch_size.store(int(giver_watch.size()), std::memory_order_relaxed);
+  }
+  __imp__sub_82D07180(ctx, base);
+}
+
+// Fixed camera object (vtable 823028A0) slot 18 (sub_825EE2D0): the challenge key its camera (sub_825EDCE8)
+// reads at +64. Log 375: after No Mugshots Please the photo editor filmed from Downtown photo_dwtn_01's
+// camera; one line per key with skate3_skate2_goals_log.
+extern "C" REX_FUNC(sub_825EE2D0) {
+  const uint64_t key = ctx.r4.u64;
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    static std::mutex mutex;
+    static std::unordered_set<uint64_t> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (seen.size() < 64 && seen.insert(key).second) {
+      const auto it = nsv_challenge_names.find(key);
+      REXLOG_INFO("skate2-goals: fixed camera given challenge {:016X} ({}) from {:08X}", key,
+                  it == nsv_challenge_names.end() ? "not a package goal" : it->second, uint32_t(ctx.lr));
+    }
+  }
+  __imp__sub_825EE2D0(ctx, base);
+}
+
+// The fixed camera builder itself (sub_825EDCE8): the challenge key at camera object +64 it reads the
+// camera from (log 378: the photo editor never called the setter, yet filmed from Downtown photo_dwtn_01's
+// camera). One line per key with skate3_skate2_goals_log.
+extern "C" REX_FUNC(sub_825EDCE8) {
+  uint64_t key = 0;
+  if (REXCVAR_GET(skate3_skate2_goals_log) && GuestU64(base, ctx.r3.u32 + 64, key)) {
+    static std::mutex mutex;
+    static std::unordered_set<uint64_t> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (seen.size() < 64 && seen.insert(key).second) {
+      const auto it = nsv_challenge_names.find(key);
+      REXLOG_INFO("skate2-goals: fixed camera built for challenge {:016X} ({}) by camera object {:08X} from {:08X}",
+                  key, it == nsv_challenge_names.end() ? "not a package goal" : it->second, ctx.r3.u32,
+                  uint32_t(ctx.lr));
+    }
+  }
+  __imp__sub_825EDCE8(ctx, base);
+}
+
+// Discovery status lookup (sub_8255C4C8: manager r3, challenge key r4 -> eDiscoveryStatus NotDiscovered 0,
+// Discovered 1, SeenIntro 2; Lua Discovery.GetDiscoveryStatus). User, log 378: an Own the Spot started from
+// the Challenge Map before its spot was ever found showed 'Spot Found' through the intro into the goal, and
+// no arrow or scoring followed (Rock the Gap); started again (then SeenIntro) it worked. A spot the Challenge
+// Map is starting (map_start_goal, BeforeRetailTeleport) counts as found: the intro still plays.
+REXCVAR_DEFINE_BOOL(skate3_skate2_map_start_found, true, "Skate 3",
+                    "New San Van: an Own the Spot started from the Challenge Map counts as already found (no "
+                    "'Spot Found' discovery at the start; its intro still plays)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+extern "C" REX_FUNC(sub_8255C4C8) {
+  const uint64_t key = ctx.r4.u64;
+  __imp__sub_8255C4C8(ctx, base);
+  // Only a New San Van goal start sets map_start_goal (the gameplay flag reads false during a Challenge Map
+  // start: the pause menu's mode 4).
+  if (ctx.r3.u32 != 0 || key == 0 || key != map_start_goal.load() || !REXCVAR_GET(skate3_skate2_map_start_found))
+    return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now > map_start_until.load()) return;
+  ctx.r3.u64 = 1;
+  static std::atomic<uint64_t> logged{0};
+  if (REXCVAR_GET(skate3_skate2_goals_log) && logged.exchange(key) != key) {
+    const auto it = nsv_challenge_names.find(key);
+    REXLOG_INFO("skate2-goals: {} started from the Challenge Map before its spot was found; counts as found",
+                it == nsv_challenge_names.end() ? std::string("?") : it->second);
+  }
+}
+
+// Living-world pass of a challenge (sub_825543E0: manager r3, challenge r4; reached from the challenge
+// manager's living-world update sub_82553DD0, vtable 822FEC68). It reads the challenge's living-world
+// management array (0x555C505A36C3353A, Skate 3's photos/contests/OTL) and its guard spawns on patrol
+// waypoints (0x0CBE4B5EE9580E8D, Sk8::Challenge::tSpawnLivingWorldOnWaypointInfo: Skate 2's no-skate
+// zones, which the goals package brings back as nsv_nsz_*) and queues each request (sub_825547F0) or
+// defers it (sub_82557228, when its entity/category is not resolvable yet). Logged per challenge once a
+// minute while skate3_skate2_goals_log is on, to see New San Van's security zones spawn their guards.
+// sub_82553AD0 (manager r3, challenge r4; vtable 822FEC6C next to the pass) puts a challenge on the
+// living-world list (manager+22792) when sub_8254D870 (character spawns) or sub_8254D8E0 (waypoint
+// spawns, 0x0CBE...) finds any. Log 384: no zone reached the pass; this says whether each package
+// challenge was offered and listed (goals log, once per challenge).
+extern "C" REX_FUNC(sub_82553AD0) {
+  const uint32_t manager = ctx.r3.u32, challenge = ctx.r4.u32;
+  uint32_t before = 0, after = 0;
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log);
+  if (log) GuestU32(base, manager + 22796, before);
+  __imp__sub_82553AD0(ctx, base);
+  if (!log) return;
+  GuestU32(base, manager + 22796, after);
+  const uint64_t key = ChallengeKey(base, challenge);
+  const auto it = nsv_challenge_names.find(key);
+  if (it == nsv_challenge_names.end()) return;
+  static std::mutex mutex;
+  static std::unordered_set<uint64_t> seen;
+  std::lock_guard lock(mutex);
+  if (seen.insert(key).second)
+    REXLOG_INFO("skate2-zones: {} offered to the living-world list: {}", it->second,
+                after != before ? "listed" : "not listed (no character or waypoint spawns found)");
+}
+
+// AI skater route load (sub_824597B8: r3 route object, r4 route name 'ch_<type>_<district>_<index>'; it opens
+// content/aipaths/AIPATH_Challenge_<name>.rx2). Logs 384-389: Hit And Bounce's pros stand still though the
+// package's routes are linked (no open failure since 308). Says which route each goal asks for and what the
+// loader returned (goals log, New San Van, each name once).
+extern "C" REX_FUNC(sub_824597B8) {
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log) && skate3::world_loading::IsSkate2Gameplay();
+  const std::string name = log ? GuestString(base, ctx.r4.u32) : std::string();
+  const uint32_t object = ctx.r3.u32;
+  __imp__sub_824597B8(ctx, base);
+  if (!log) return;
+  static std::mutex mutex;
+  static std::unordered_set<std::string> seen;
+  std::lock_guard lock(mutex);
+  if (seen.size() < 64 && seen.insert(name).second)
+    REXLOG_INFO("skate2-goals: AI skater route '{}' requested (object {:08X}) -> {:08X}", name, object, ctx.r3.u32);
+}
+
+// Hit And Bounce's pros idle (logs 380-395): the film never asks for its route. The only route request path is
+// slot 4 of the challenge system's AI interface (object +12, vtable 0x822FF0CC): sub_82566548 builds
+// 'ch_<type>_<district>_<index>' and calls sub_824597B8. Slot 3 (sub_82566740) counts the challenge's
+// Competitors (sub_8256D8D8 / sub_8256D970) and sets up the AI skaters. The film logic, Skate 3's shared
+// state graph challenge_stategraph\objectives_shared, spawns them from Lua (EnterAiBasedChallenge,
+// SpawnAIAtLocation, StartPath ...; its LoadPaths native only returns a constant). Says who calls the two
+// slots (guest callers) and which AI natives the script reaches (goals log, each line capped).
+namespace {
+std::string GuestCallerChain(uint8_t* base, uint32_t frame) {
+  std::string callers;
+  for (int i = 0; i < 8; ++i) {
+    uint32_t next = 0, lr = 0;
+    if (!GuestU32(base, frame, next) || next <= frame || !GuestU32(base, next - 8, lr)) break;
+    char text[16];
+    std::snprintf(text, sizeof(text), " %08X", lr);
+    callers += text;
+    frame = next;
+  }
+  return callers;
+}
+
+void TraceAiSlot(const char* what, PPCContext& ctx, uint8_t* base) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  static std::mutex mutex;
+  static int lines = 0;
+  static std::string last;  // the teleport loader repeats slot 3 every frame until the hull is in
+  std::lock_guard lock(mutex);
+  std::string key = fmt::format("{} {:08X} {:08X} {:08X}", what, ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+  if (lines >= 48 || key == last) return;
+  last = std::move(key);
+  ++lines;
+  REXLOG_INFO("skate2-goals: AI {} [{}] interface {:08X} challenge {:08X} r5 {:08X} from {:08X}; callers{}", what,
+              skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32,
+              uint32_t(ctx.lr), GuestCallerChain(base, ctx.r1.u32));
+}
+
+// The AI challenge whose competitors were set up last, and whether its route was loaded since (log 396).
+struct AiRouteState {
+  uint32_t iface = 0, challenge = 0;
+  bool active = false, routed = false;
+};
+std::mutex g_ai_route_mutex;
+AiRouteState g_ai_route;
+}  // namespace
+
+// Log 396: the challenge loader (sub_82DD4E08) loads a goal's AI route only in its state 4, which it reaches
+// when state 2 marked the goal (asset load type 1, or loader mode [+2076] 8/16 at that moment). A goal started
+// from the Challenge Map goes through the teleport loader sub_82709068 instead: it calls slot 1 and slot 3
+// (competitor setup) every frame until the hull is in, and never slot 4. Hit And Bounce's script then spawned
+// its two pros and ran StartPath with no route loaded: they stood still. No Mugshots (started from its marker)
+// took states 3/4 and its two AI skaters skated. When the script enters its AI phase (EnterAiBasedChallenge)
+// and the challenge set up last has had no route load, the route is loaded through the same slot 4 call,
+// before the AI phase starts, as state 4 does. All maps; acts only when the route is missing.
+REXCVAR_DEFINE_BOOL(skate3_challenge_ai_route_on_teleport, true, "Skate 3",
+                    "Load an AI challenge's skater route when it was started without the challenge loader's AI "
+                    "step (Challenge Map teleport): its pros/AI skaters follow their route instead of standing "
+                    "still")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+extern "C" REX_FUNC(sub_82566740) {  // challenge system AI slot 3: competitors set up
+  TraceAiSlot("competitor setup (slot 3)", ctx, base);
+  {
+    std::lock_guard lock(g_ai_route_mutex);
+    if (!g_ai_route.active || g_ai_route.challenge != ctx.r4.u32) {
+      g_ai_route = {ctx.r3.u32, ctx.r4.u32, true, false};
+    }
+  }
+  __imp__sub_82566740(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_82566548) {  // challenge system AI slot 4: route load
+  TraceAiSlot("route load (slot 4)", ctx, base);
+  {
+    std::lock_guard lock(g_ai_route_mutex);
+    if (g_ai_route.challenge == ctx.r4.u32) g_ai_route.routed = true;
+  }
+  __imp__sub_82566548(ctx, base);
+}
+
+// Lua EnterAiBasedChallenge (objectives_shared): see skate3_challenge_ai_route_on_teleport above.
+extern "C" REX_FUNC(sub_8284B5B8) {
+  TraceGoalScript("EnterAiBasedChallenge", uint32_t(ctx.lr));
+  AiRouteState pending;
+  {
+    std::lock_guard lock(g_ai_route_mutex);
+    if (g_ai_route.active && !g_ai_route.routed && REXCVAR_GET(skate3_challenge_ai_route_on_teleport)) {
+      pending = g_ai_route;
+      g_ai_route.routed = true;
+    }
+  }
+  if (pending.iface >= 0x10000 && pending.challenge >= 0x10000) {
+    if (REXCVAR_GET(skate3_skate2_goals_log))
+      REXLOG_INFO("skate2-goals: AI route for challenge {:08X} was never loaded (started without the loader's AI "
+                  "step); loading it before the AI phase",
+                  pending.challenge);
+    auto call = ctx;
+    call.r3.u64 = pending.iface;
+    call.r4.u64 = pending.challenge;
+    call.r5.u64 = 0;
+    sub_82566548(call, base);
+  }
+  __imp__sub_8284B5B8(ctx, base);
+}
+
+// Lua UnloadPaths: the loaded route is gone; a restart that enters the AI phase again loads it again.
+extern "C" REX_FUNC(sub_8284A498) {
+  TraceGoalScript("UnloadPaths", uint32_t(ctx.lr));
+  {
+    std::lock_guard lock(g_ai_route_mutex);
+    g_ai_route.routed = false;
+  }
+  __imp__sub_8284A498(ctx, base);
+}
+
+// Competitor count (r3 competitor list, r4 challenge; Competitors array of the global data, or the online
+// list): what the Lua GetNumCompetitors and slot 3 see.
+extern "C" REX_FUNC(sub_8256D8D8) {
+  const uint32_t challenge = ctx.r4.u32, caller = uint32_t(ctx.lr);
+  __imp__sub_8256D8D8(ctx, base);
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
+  static std::mutex mutex;
+  static int lines = 0;
+  static uint64_t last = 0;
+  std::lock_guard lock(mutex);
+  const uint64_t key = (uint64_t(challenge) << 32) ^ (uint64_t(caller) << 8) ^ uint32_t(ctx.r3.u32);
+  if (lines >= 32 || key == last) return;
+  last = key;
+  ++lines;
+  REXLOG_INFO("skate2-goals: AI competitor count [{}] challenge {:08X} = {} (from {:08X})",
+              skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", challenge, ctx.r3.s32, caller);
+}
+
+static thread_local int lw_pass_queued = -1;
+static thread_local int lw_pass_deferred = 0;
+extern "C" REX_FUNC(sub_825547F0) {
+  if (lw_pass_queued >= 0) ++lw_pass_queued;
+  __imp__sub_825547F0(ctx, base);
+}
+extern "C" REX_FUNC(sub_82557228) {
+  if (lw_pass_queued >= 0) ++lw_pass_deferred;
+  __imp__sub_82557228(ctx, base);
+}
+extern "C" REX_FUNC(sub_825543E0) {
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log);
+  const uint64_t key = log ? ChallengeKey(base, ctx.r4.u32) : 0;
+  if (log) { lw_pass_queued = 0; lw_pass_deferred = 0; }
+  __imp__sub_825543E0(ctx, base);
+  if (!log) return;
+  const int queued = lw_pass_queued, deferred = lw_pass_deferred;
+  lw_pass_queued = -1;
+  static std::mutex mutex;
+  static std::unordered_map<uint64_t, int64_t> last;
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  std::lock_guard lock(mutex);
+  auto [it, fresh] = last.try_emplace(key, now);
+  if (!fresh && now - it->second < 60) return;
+  it->second = now;
+  const auto name = nsv_challenge_names.find(key);
+  REXLOG_INFO("skate2-zones: living-world pass for {:016X} ({}): {} requests queued, {} deferred", key,
+              name == nsv_challenge_names.end() ? "not a package challenge" : name->second, queued, deferred);
+}
+
+// SceneCharacterAnim::Init (sub_8282E138, object r3; strings 0x82198D80-F18). It looks up the arm and
+// leg twist/helper bones of the character's animation skeleton by name (LeftArm, LeftArmTwist,
+// LeftShoulder, LeftShoulderHlp, ... RightUpLegHlp), keeps the 20 indices as bytes at +15148, and for a
+// skater (Skateboard_Root found, +14996 != -1) the helper solver sub_82474A80 writes pose[index] of
+// the two pose buffers (handles {skeleton, buffer} at +15124 and +15132, 48 bytes a bone). A Skate 2
+// skater skeleton has no ...Hlp bones: index 255 wrote past the buffer, and the heap free at the
+// scene's end crashed (logs 370/371, sub_8282DFE0 -> sub_82B16878). The goals package now ships
+// those animations on Skate 3's skeleton (tools/skate2_scene_anims.py); any index still outside the
+// skeleton is pointed at its last bone, so the solver stays inside the buffer.
+extern "C" REX_FUNC(sub_8282E138) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_8282E138(ctx, base);
+  uint32_t board = 0, skeleton = 0;
+  if (!GuestU32(base, self + 14996, board) || board == 0xFFFFFFFFu || !GuestU32(base, self + 15132, skeleton) ||
+      skeleton < 0x10000)
+    return;
+  const uint32_t bones = REX_LOAD_U16(skeleton);
+  if (bones == 0 || bones > 255) return;
+  uint32_t fixed = 0;
+  for (uint32_t k = 0; k < 20; ++k) {
+    if (base[self + 15148 + k] < bones) continue;
+    base[self + 15148 + k] = uint8_t(bones - 1);
+    ++fixed;
+  }
+  static std::atomic<uint32_t> logged{0};
+  if (fixed && REXCVAR_GET(skate3_skate2_goals_log) && logged.fetch_add(1) < 32)
+    REXLOG_INFO("skate2-goals: cutscene character {:08X}: {} twist/helper bone(s) missing from its {}-bone "
+                "animation skeleton; pointed at its last bone", self, fixed, bones);
+  // Hit And Bounce's intro player is missing since 314 put current_player's clip on Skate 3's cac_female /
+  // cac_male skeleton (131 bones; the pros keep Skate 2's 148 + 12 = 160): one line per skater character
+  // set up in New San Van says whether the player's character exists at all (goals log).
+  static std::atomic<uint32_t> listed{0};
+  if (REXCVAR_GET(skate3_skate2_goals_log) && skate3::world_loading::IsSkate2Gameplay() &&
+      listed.fetch_add(1) < 48)
+    REXLOG_INFO("skate2-goals: cutscene skater {:08X}: {}-bone animation skeleton, board bone {}, helper "
+                "indices fixed {}", self, bones, board, fixed);
+}
+
+// SceneCharacterAnim update (sub_8282EDB8, self r3; it runs the helper solver on the pose buffers at +15124 /
+// +15132, {skeleton, buffer}, 48 bytes a bone). Log 396: the intro created the player's cutscene skater
+// (131-bone cac_female skeleton) next to the two pros, yet the player is missing in BOTH renderers. In New San
+// Van (goals log) every cutscene skater's bones 0 (trajectory), 1 and 8 of both buffers are logged a few times
+// per scene: a far, collapsed or non-finite pose shows here.
+extern "C" REX_FUNC(sub_8282EDB8) {
+  const uint32_t self = ctx.r3.u32;
+  __imp__sub_8282EDB8(ctx, base);
+  if (!REXCVAR_GET(skate3_skate2_goals_log) || !skate3::world_loading::IsSkate2Gameplay()) return;
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, uint32_t> calls;
+  static uint32_t lines = 0;
+  std::lock_guard lock(mutex);
+  if (lines >= 48) return;
+  uint32_t& n = calls[self];
+  if (calls.size() > 64) calls.clear();
+  if (n++ % 120 != 0 || n > 600) return;
+  uint32_t skel_a = 0, buf_a = 0, skel_b = 0, buf_b = 0;
+  GuestU32(base, self + 15124, skel_a); GuestU32(base, self + 15128, buf_a);
+  GuestU32(base, self + 15132, skel_b); GuestU32(base, self + 15136, buf_b);
+  if (skel_b < 0x10000 || buf_b < 0x10000) return;
+  const uint32_t bones = REX_LOAD_U16(skel_b);
+  const auto bone = [&](uint32_t buf, uint32_t i) {
+    if (buf < 0x10000 || i >= bones) return std::string("-");
+    std::string s;
+    for (uint32_t k = 0; k < 12; ++k) {
+      uint32_t w = 0;
+      GuestU32(base, buf + i * 48 + k * 4, w);
+      char t[24];
+      std::snprintf(t, sizeof(t), k % 4 == 0 ? " %.3g" : ",%.3g", std::bit_cast<float>(w));
+      s += t;
+    }
+    return s;
+  };
+  ++lines;
+  REXLOG_INFO("skate2-goals: cutscene skater {:08X} update {} ({} bones): A[0]{} A[1]{} | B[0]{} B[1]{} B[8]{}", self,
+              n - 1, bones, bone(buf_a, 0), bone(buf_a, 1), bone(buf_b, 0), bone(buf_b, 1), bone(buf_b, 8));
 }
 
 extern "C" REX_FUNC(sub_824A5A08) {
@@ -3663,14 +7157,131 @@ extern "C" REX_FUNC(sub_824A5A08) {
   __imp__sub_824A5A08(ctx, base);
 }
 
+// ---- rw audio core module list ---------------------------------------------------------------------
+// Logs 429 / 431 (425's Carverton freeze looked the same): after a contest the guest render thread spun
+// forever in sub_82B1DE78, the audio core's "is module ID still linked" walk of its module list
+// (0x83036F4C, head at +8; a module's node is module +80 {next, prev}, its ID module +60, so node - 20),
+// called from the bank slot manager's free pass sub_828DC8A0 (per frame from sub_828DC0A8 <- the audio
+// update sub_82485190): the list had become a loop, and the stuck thread also kept the process alive after
+// the window closed (log 432: the next launch stayed black). The bank slot manager (100-byte slots at
+// manager + 12 + (40 * group + index) * 100: +0 state 0 free / 1 loaded / 2 loading / 3 released, +4 type,
+// +8 references, +12 path, +76 memory, +84 module ID, +88 byte 'not owned' (packed group arena), +96 byte
+// registered) registers a loaded type-1 bank with sub_82B1DF50 (from sub_828DC660, ID from 0x830CFFC8);
+// a release (sub_828DC760) queues sub_82B1DCD0, which posts the unlink sub_82B1DC00 to the audio core
+// thread, and sub_828DC8A0 frees the slot's memory only once its ID has left the list (type 1) or after
+// a countdown (type 2). A loop forms when a module's memory is freed while it is still linked and a later
+// bank lands at the same address and registers: its node then points back into the old chain. Which
+// path frees a linked module is not found yet. Guards (always on, ERROR lines): a slot whose memory is
+// still a linked module is not freed (kept: its 'not owned' byte set), a module already linked is not
+// linked a second time (the stale link is cut first), and the list is checked once a frame (a loop is cut
+// where it closes). skate3_audio_module_trace logs every slot load, release, registration, unlink and
+// free, for the round that finds the freeing path.
+REXCVAR_DEFINE_BOOL(skate3_audio_module_trace, false, "Skate 3",
+                    "Log every audio bank slot load, release, module registration, unlink and free (round "
+                    "352: the render thread froze walking a looped audio module list after contests)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+namespace {
+constexpr uint32_t kAudioModuleHead = 0x83036F4Cu + 8;
+thread_local uint32_t t_registering_slot = 0, t_registering_manager = 0;
+
+bool AudioModuleTrace() { return REXCVAR_GET(skate3_audio_module_trace); }
+
+struct AudioModuleWalk {
+  int count = 0;
+  bool loop = false;        // a node repeats (or more than 4096 nodes)
+  bool broken = false;      // a link outside guest memory
+  uint32_t loop_from = 0;   // the node whose next closes the loop (0 = the head pointer)
+  bool found = false;       // the searched node is linked
+  uint32_t found_prev = 0;  // its predecessor (0 = the head pointer)
+  bool id_found = false;    // a linked node carries the searched ID
+};
+
+AudioModuleWalk WalkAudioModules(uint8_t* base, uint32_t find_node = 0, uint32_t find_id = 0) {
+  AudioModuleWalk walk;
+  thread_local std::unordered_set<uint32_t> seen;
+  seen.clear();
+  uint32_t node = 0, previous = 0;
+  if (!GuestU32(base, kAudioModuleHead, node)) {
+    walk.broken = true;
+    return walk;
+  }
+  while (node != 0) {
+    if (node < 0x10000 || node > 0xFFFF0000u) {
+      walk.broken = true;
+      return walk;
+    }
+    if (walk.count >= 4096 || !seen.insert(node).second) {
+      walk.loop = true;
+      walk.loop_from = previous;
+      return walk;
+    }
+    ++walk.count;
+    if (node == find_node) {
+      walk.found = true;
+      walk.found_prev = previous;
+    }
+    uint32_t id = 0;
+    if (find_id != 0 && GuestU32(base, node - 20, id) && id == find_id) walk.id_found = true;
+    uint32_t next = 0;
+    if (!GuestU32(base, node, next)) {
+      walk.broken = true;
+      return walk;
+    }
+    previous = node;
+    node = next;
+  }
+  return walk;
+}
+
+// Points `previous`'s next (or the head when 0) at 0: everything from the cut on is unreachable already.
+void CutAudioModuleLink(uint8_t* base, uint32_t previous) {
+  StoreGuestU32(base, previous ? previous : kAudioModuleHead, 0);
+}
+
+std::string DescribeAudioSlot(uint8_t* base, uint32_t manager, uint32_t slot) {
+  uint32_t state = 0, type = 0, refs = 0, memory = 0, id = 0;
+  GuestU32(base, slot, state);
+  GuestU32(base, slot + 4, type);
+  GuestU32(base, slot + 8, refs);
+  GuestU32(base, slot + 76, memory);
+  GuestU32(base, slot + 84, id);
+  const uint32_t index = manager != 0 && slot >= manager + 12 ? (slot - manager - 12) / 100 : 0;
+  return fmt::format("slot {}/{} '{}' (state {} type {} refs {} memory {:08X} id {} registered {} owned {})",
+                     index / 40, index % 40, GuestString(base, slot + 12), state, type, refs, memory, id,
+                     base[slot + 96], base[slot + 88] == 0);
+}
+
+// The slot's memory is about to be freed: refused (kept) while it is still a linked module.
+void GuardAudioSlotFree(uint8_t* base, uint32_t manager, uint32_t slot, const char* path) {
+  uint32_t memory = 0;
+  if (!GuestU32(base, slot + 76, memory) || memory < 0x10000 || base[slot + 88] != 0) return;
+  const AudioModuleWalk walk = WalkAudioModules(base, memory + 80);
+  if (walk.found) {
+    REXLOG_ERROR("audio-modules: {} would free {} while its module is still linked; the memory is kept "
+                 "(round 352 guard)",
+                 path, DescribeAudioSlot(base, manager, slot));
+    base[slot + 88] = 1;
+  } else if (AudioModuleTrace()) {
+    REXLOG_INFO("audio-modules: {} frees {}", path, DescribeAudioSlot(base, manager, slot));
+  }
+}
+}  // namespace
+
 // Report successful native graph/data registration, separately from queuing.
 extern "C" REX_FUNC(sub_828DC660) {
-  const uint32_t slot = ctx.r4.u32;
+  const uint32_t slot = ctx.r4.u32, manager = ctx.r3.u32;
   const std::string path = GuestString(base, slot + 12);
   if (path == "data/audio/nsv_s2_traffic/Traffic_Horn.abk") {
     ApplyHornReplacements(base, slot);
   }
+  const uint32_t saved_slot = t_registering_slot, saved_manager = t_registering_manager;
+  t_registering_slot = slot;
+  t_registering_manager = manager;
   __imp__sub_828DC660(ctx, base);
+  t_registering_slot = saved_slot;
+  t_registering_manager = saved_manager;
+  if (AudioModuleTrace()) REXLOG_INFO("audio-modules: loaded {}", DescribeAudioSlot(base, manager, slot));
   if (REXCVAR_GET(skate3_skate2_livingworld_probe) && path.starts_with("data/audio/nsv_s2_traffic/")) {
     uint32_t state = 0, data = 0, bytes = 0;
     GuestU32(base, slot, state); GuestU32(base, slot + 0x4C, data); GuestU32(base, slot + 0x50, bytes);
@@ -3679,17 +7290,168 @@ extern "C" REX_FUNC(sub_828DC660) {
   }
 }
 
+// Release (manager r3, group r4, index r5, r6 = queue the unload): the last reference of a loaded slot
+// either queues it for sub_828DC8A0 or, without r6 (or for another type), frees its memory at once.
 extern "C" REX_FUNC(sub_828DC760) {
-  const uint32_t group = ctx.r4.u32, index = ctx.r5.u32;
-  const uint32_t slot = ctx.r3.u32 + 12 + (40 * group + index) * 100;
+  const uint32_t manager = ctx.r3.u32, group = ctx.r4.u32, index = ctx.r5.u32;
+  const bool queue = (ctx.r6.u32 & 0xFF) != 0;
+  const uint32_t slot = manager + 12 + (40 * group + index) * 100;
   const bool traffic = (group == 9 || group == 10) && index < 40;
   const std::string path = traffic ? GuestString(base, slot + 12) : std::string();
+  uint32_t state = 0, type = 0, refs = 0;
+  GuestU32(base, slot, state);
+  GuestU32(base, slot + 4, type);
+  GuestU32(base, slot + 8, refs);
+  if (AudioModuleTrace() && refs != 0)
+    REXLOG_INFO("audio-modules: release (queue {}) from {:08X}: {}", queue, uint32_t(ctx.lr),
+                DescribeAudioSlot(base, manager, slot));
+  if (refs == 1 && state != 2 && !((type == 1 || type == 2) && queue))
+    GuardAudioSlotFree(base, manager, slot, "an immediate release");
   __imp__sub_828DC760(ctx, base);
   if (path.starts_with("data/audio/nsv_s2_traffic/")) {
-    uint32_t state = 0, refs = 0;
     GuestU32(base, slot, state); GuestU32(base, slot + 8, refs);
     REXLOG_INFO("skate2-lw: original traffic bank release group={} index={} state={} refs={}", group, index, state, refs);
   }
+}
+
+// Free pass over released slots (manager r3; list sentinel manager + 0x2EE2C, count + 0x2EE34; each
+// entry's slot at +8): type 1 is freed once its module ID left the list, type 2 when its +92 countdown
+// runs out. The module list is checked first, each frame.
+extern "C" REX_FUNC(sub_828DC8A0) {
+  const uint32_t manager = ctx.r3.u32;
+  const AudioModuleWalk walk = WalkAudioModules(base);
+  if (walk.loop) {
+    static std::atomic<uint32_t> cuts{0};
+    const uint32_t n = cuts.fetch_add(1) + 1;
+    REXLOG_ERROR("audio-modules: the module list loops after {} nodes (closing link at {:08X}); cut there so "
+                 "the audio update cannot spin (round 352 guard, {} so far)",
+                 walk.count, walk.loop_from, n);
+    CutAudioModuleLink(base, walk.loop_from);
+  } else if (walk.broken) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+      REXLOG_ERROR("audio-modules: the module list has a link outside guest memory after {} nodes", walk.count);
+  }
+  uint32_t count = 0;
+  const uint32_t sentinel = manager + 0x2EE2C;
+  if (GuestU32(base, manager + 0x2EE34, count) && count != 0) {
+    uint32_t node = 0;
+    GuestU32(base, sentinel, node);
+    for (uint32_t i = 0; node != sentinel && node >= 0x10000 && i < 256; ++i) {
+      uint32_t slot = 0, type = 0, id = 0, countdown = 0;
+      if (GuestU32(base, node + 8, slot) && GuestU32(base, slot + 4, type)) {
+        bool frees = false;
+        if (type == 1 && GuestU32(base, slot + 84, id)) frees = !WalkAudioModules(base, 0, id).id_found;
+        if (type == 2 && GuestU32(base, slot + 92, countdown)) frees = int32_t(countdown) - 1 <= 0;
+        if (frees) GuardAudioSlotFree(base, manager, slot, "the free pass");
+      }
+      if (!GuestU32(base, node, node)) break;
+    }
+  }
+  __imp__sub_828DC8A0(ctx, base);
+}
+
+// Unload by module ID (r3): marks the module and posts the unlink (sub_82B1DC00) to the audio core thread.
+extern "C" REX_FUNC(sub_82B1DCD0) {
+  const uint32_t id = ctx.r3.u32, caller = uint32_t(ctx.lr);
+  __imp__sub_82B1DCD0(ctx, base);
+  if (AudioModuleTrace())
+    REXLOG_INFO("audio-modules: unload of module id {} from {:08X} -> {}", id, caller, int32_t(ctx.r3.u32));
+}
+
+// The posted unlink (command r3: module ID at +8), on the audio core thread.
+extern "C" REX_FUNC(sub_82B1DC00) {
+  uint32_t id = 0;
+  GuestU32(base, ctx.r3.u32 + 8, id);
+  const bool trace = AudioModuleTrace();
+  const bool linked = trace && WalkAudioModules(base, 0, id).id_found;
+  __imp__sub_82B1DC00(ctx, base);
+  if (trace) REXLOG_INFO("audio-modules: unlinked module id {} (was linked: {})", id, linked);
+}
+
+// Slot load requests: asynchronous (manager r3, path r4, group r5, index r6, type r7) and synchronous
+// (same registers; sub_828DC158 returns the memory).
+extern "C" REX_FUNC(sub_828DC290) {
+  if (AudioModuleTrace()) {
+    const uint32_t slot = ctx.r3.u32 + 12 + (40 * ctx.r5.u32 + ctx.r6.u32) * 100;
+    REXLOG_INFO("audio-modules: load '{}' type {} requested from {:08X} into {}", GuestString(base, ctx.r4.u32),
+                ctx.r7.u32, uint32_t(ctx.lr), DescribeAudioSlot(base, ctx.r3.u32, slot));
+  }
+  __imp__sub_828DC290(ctx, base);
+}
+extern "C" REX_FUNC(sub_828DC158) {
+  if (AudioModuleTrace()) {
+    const uint32_t slot = ctx.r3.u32 + 12 + (40 * ctx.r5.u32 + ctx.r6.u32) * 100;
+    REXLOG_INFO("audio-modules: synchronous load '{}' type {} from {:08X} into {}",
+                GuestString(base, ctx.r4.u32), ctx.r7.u32, uint32_t(ctx.lr),
+                DescribeAudioSlot(base, ctx.r3.u32, slot));
+  }
+  __imp__sub_828DC158(ctx, base);
+}
+
+// ---- Random ambient emitters with no aud_emitter record -----------------------
+// A random emitter (class vtable 822FBDC8: painted sound zones, the city ambience) keeps a list (sentinel
+// +40; node +8 = entry: u64 aud_emitter key, +8 weight, +12 state). sub_828EA290 picks an idle entry by
+// weight and has vtable +40 (sub_824A1890) build "data\audio\" + the aud_emitter record's first field (the
+// bank name) in a 64-byte stack buffer, copied without a bound. A key with no record gets the default
+// layout (0x820D0850), whose first word 0x56000000 is then read as the name: the copy ran through whatever
+// lay there and overwrote sub_828EA290's saved registers (logs 444/445, Sewerside -> Mega Park and the
+// Locations menu to Mega Park: the bank traced '<invalid or unterminated>', then sub_828EA3D0 read through
+// the float 0x3F827049 as its object). Skate 3's own lists only name records it ships; New San Van's come
+// from Skate 2 data. Such entries get weight 0 (never picked) and their keys are logged once each.
+namespace {
+constexpr uint64_t kAudEmitterClass = 0xF0CEF367088EFFF8ull;  // h64("aud_emitter")
+
+bool AudEmitterExists(PPCContext& ctx, uint8_t* base, uint64_t key) {
+  auto find = ctx;
+  find.r3.u64 = kAudEmitterClass;
+  find.r4.u64 = key;
+  __imp__sub_82B69B08(find, base);
+  return find.r3.u32 != 0;
+}
+
+void LogMissingAudEmitter(uint64_t key, uint32_t owner, const char* where) {
+  static std::mutex mutex;
+  static std::unordered_set<uint64_t> logged;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (logged.size() < 64 && logged.insert(key).second) {
+    REXLOG_WARN("skate2-audio: random emitter {:08X} lists aud_emitter {:016X}, which has no record: {}", owner,
+                key, where);
+  }
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_828EA290) {
+  const uint32_t owner = ctx.r3.u32;
+  const uint32_t sentinel = owner + 40;
+  uint32_t node = 0;
+  if (owner >= 0x10000 && GuestU32(base, sentinel, node)) {
+    for (uint32_t i = 0; i < 256 && node != sentinel && node >= 0x10000; ++i) {
+      uint32_t entry = 0, weight = 0;
+      uint64_t key = 0;
+      if (GuestU32(base, node + 8, entry) && entry >= 0x10000 && GuestU32(base, entry + 8, weight) &&
+          weight != 0 && GuestU64(base, entry, key) && !AudEmitterExists(ctx, base, key)) {
+        StoreGuestU32(base, entry + 8, 0);
+        LogMissingAudEmitter(key, owner, "never picked");
+      }
+      if (!GuestU32(base, node, node)) break;
+    }
+  }
+  __imp__sub_828EA290(ctx, base);
+}
+
+// The bank path (this r3, key r4, buffer r5, size r6): for a key with no record, the bare prefix instead of a
+// copy from the default layout (any other caller of vtable +40).
+extern "C" REX_FUNC(sub_824A1890) {
+  const uint64_t key = ctx.r4.u64;
+  const uint32_t buffer = ctx.r5.u32, size = ctx.r6.u32;
+  if (buffer >= 0x10000 && size >= 12 && !AudEmitterExists(ctx, base, key)) {
+    static constexpr char kPrefix[] = "data\\audio\\";
+    std::memcpy(base + buffer, kPrefix, sizeof(kPrefix));
+    LogMissingAudEmitter(key, ctx.r3.u32, "its bank path is left empty");
+    return;
+  }
+  __imp__sub_824A1890(ctx, base);
 }
 
 // Emitter map load from the audio world update (return 824A266C): r4 is the
@@ -3844,12 +7606,35 @@ extern "C" REX_FUNC(sub_827B9488) {
   __imp__sub_827B9488(ctx, base);
 }
 
+// The contest crowd's characters (user, logs 414-419: Monster Open's crowd volumes place 193 members and no
+// crowd shows; log 419: every impostor target lookup found 0 character types). The crowd presentation's frame
+// context (sub_827B4300 -> sub_827B46E8) lists the category groups under challenge_spectators (this call, from
+// 827B4734: large/medium/small_contest -> teen, skater and tourist categories -> their ped types -> every variant
+// of their models) and keeps the models the character manager has loaded. In New San Van the loaded peds are
+// Skate 2's, prepared under nsv_s2_* (tools/build_skate2_livingworld.py, crowd groups included), so Skate 3's
+// groups never meet a loaded model. There the query names nsv_s2_challenge_spectators: Skate 2's own crowd
+// groups, as Skate 2 runs the same code on its own records.
+constexpr uint64_t kCategoryGroupsClass = 0xD4DD1D82B9981BC5ull;  // h64("livingworld_categorygroups")
+constexpr uint64_t kChallengeSpectators = 0x96A090476C57F4B9ull;  // h64("challenge_spectators")
+constexpr uint64_t kNsvChallengeSpectators = 0xEACE20FEBAAA6C91ull;  // h64("nsv_s2_challenge_spectators")
+
 extern "C" REX_FUNC(sub_828DA2C8) {
   const uint32_t output = ctx.r5.u32;
   const bool imported = lw_pose_query && ctx.r3.u64 == 0x4E740A6670F241A7 &&
                         ctx.r4.u64 == 0x8BE1D151F9DA2D29 && uint32_t(ctx.lr) == 0x827B9D40;
   if (imported) ctx.r4.u64 = kOriginalVehiclesGroup;
+  const bool crowd = uint32_t(ctx.lr) == 0x827B4738u && ctx.r3.u64 == kCategoryGroupsClass &&
+                     ctx.r4.u64 == kChallengeSpectators && skate3::world_loading::IsSkate2Gameplay();
+  if (crowd) ctx.r4.u64 = kNsvChallengeSpectators;
   __imp__sub_828DA2C8(ctx, base);
+  if (crowd && REXCVAR_GET(skate3_skate2_goals_log)) {
+    uint32_t begin = 0, end = 0;
+    static std::atomic<uint32_t> lines{0};
+    if (GuestU32(base, output, begin) && GuestU32(base, output + 4, end) && end >= begin &&
+        lines.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXLOG_INFO("skate2-goals: contest crowd character groups from nsv_s2_challenge_spectators: {}",
+                  (end - begin) / 8);
+  }
   if (imported) {
     uint32_t begin = 0, end = 0;
     if (GuestU32(base, output, begin) && GuestU32(base, output + 4, end) && end >= begin)
@@ -4008,6 +7793,14 @@ extern "C" REX_FUNC(sub_824D6110) {
 // A pending, explicitly armed imported actor stream load is consumed once. Do not infer a
 // New San Van request from a stale active-world flag during a retail load.
 extern "C" REX_FUNC(sub_826B0B28) {
+  // Round 352 (goals log): every actor load group request (does a contest ask for its own group?).
+  if (CrowdPresentationTracing()) {
+    static std::atomic<uint32_t> lines{0};
+    if (lines.fetch_add(1, std::memory_order_relaxed) < 48)
+      REXLOG_INFO("skate2-goals: actor load group {:016X} requested from {:08X} (template district's {:016X}, "
+                  "New San Van swap pending {})",
+                  ctx.r4.u64, uint32_t(ctx.lr), lw_template_group_key.load(), lw_load_group_pending.load());
+  }
   if (lw_assets_ready && (REXCVAR_GET(skate3_skate2_original_vehicles) || PreparedPedestriansFor(requested_stream.load())) &&
       ctx.r4.u64 == lw_template_group_key.load() && lw_load_group_pending.exchange(false)) {
     const uint64_t group = OriginalActorGroup();
@@ -4030,7 +7823,67 @@ extern "C" REX_FUNC(sub_826B0B28) {
 // Observe the same inherited family attribute used by 826AFCB8. A correct
 // vehicle record reads enum 3 through its linked parent chain; a missing
 // parent caused the native fallback to request pedestrian recipe paths.
+// Round 352 (goals log): how models leave the registry. sub_826AFF28 (registry r3, recipe name r4) drops one
+// reference and erases the entry at zero; sub_826AFFE0 (out r3, registry r4, &node r5) is the erase (it also
+// tells the character manager to unload the type). Log 433: at Monster Open's crowd load the registry held
+// only 7 of the 35 New San Van ped models registered at the city's load (adults and bums), none of the
+// crowd's teens, skaters or tourists.
+extern "C" REX_FUNC(sub_826AFF28) {
+  const bool trace = CrowdPresentationTracing();
+  const std::string name = trace ? GuestString(base, ctx.r4.u32) : std::string();
+  const uint32_t caller = uint32_t(ctx.lr);
+  __imp__sub_826AFF28(ctx, base);
+  static std::atomic<uint32_t> lines{0};
+  if (trace && lines.fetch_add(1, std::memory_order_relaxed) < 64)
+    REXLOG_INFO("skate2-goals: model reference released '{}' from {:08X}", name, caller);
+}
+extern "C" REX_FUNC(sub_826AFFE0) {
+  const bool trace = CrowdPresentationTracing();
+  uint32_t node = 0, key = 0, refs = 0, state = 0;
+  if (trace && GuestU32(base, ctx.r5.u32, node)) {
+    GuestU32(base, node + 16, key);
+    GuestU32(base, node + 0x20, state);
+    GuestU32(base, node + 0x24, refs);
+  }
+  const uint32_t caller = uint32_t(ctx.lr);
+  __imp__sub_826AFFE0(ctx, base);
+  static std::atomic<uint32_t> lines{0};
+  if (trace && lines.fetch_add(1, std::memory_order_relaxed) < 96) {
+    std::string name = "?";
+    {
+      std::lock_guard lock(registry_names_mutex);
+      if (const auto it = registry_names.find(key); it != registry_names.end()) name = it->second;
+    }
+    REXLOG_INFO("skate2-goals: model unregistered '{}' (registry key {:08X}, state {} refs {}) from {:08X}", name,
+                key, state, refs, caller);
+  }
+}
+
 extern "C" REX_FUNC(sub_826AFCB8) {
+  if (uint32_t(ctx.lr) == 0x82555574 && REXCVAR_GET(skate3_skate2_goal_giver_trace)) {
+    uint32_t name_field = 0, recipe_pointer = 0;
+    std::string recipe = "?";
+    if (GuestU32(base, ctx.r4.u32 + 4, name_field) && name_field && GuestU32(base, name_field, recipe_pointer))
+      recipe = GuestString(base, recipe_pointer);
+    GiverTrace(base, ctx.r29.u32, fmt::format("model '{}' requested", recipe));
+  }
+  // Round 352 (goals log): every registration, named, for the registry dump (DumpModelRegistry).
+  if (CrowdPresentationTracing()) {
+    uint32_t name_field = 0, recipe_pointer = 0;
+    if (GuestU32(base, ctx.r4.u32 + 4, name_field) && name_field && GuestU32(base, name_field, recipe_pointer)) {
+      const std::string recipe = GuestString(base, recipe_pointer);
+      const uint32_t key = RegistryNameHash(recipe);
+      bool fresh = false;
+      {
+        std::lock_guard lock(registry_names_mutex);
+        if (registry_names.size() < 4096) fresh = registry_names.emplace(key, recipe).second;
+      }
+      static std::atomic<uint32_t> lines{0};
+      if (fresh && lines.fetch_add(1, std::memory_order_relaxed) < 160)
+        REXLOG_INFO("skate2-goals: model registered '{}' (registry key {:08X}) from {:08X}", recipe, key,
+                    uint32_t(ctx.lr));
+    }
+  }
   if (LivingWorldProbe()) {
     uint32_t collection = 0, name_field = 0, recipe_pointer = 0;
     GuestU32(base, ctx.r4.u32, collection);
@@ -4123,6 +7976,13 @@ extern "C" REX_FUNC(sub_826B8A28) {
     if (GuestU32(base, output + 0x18, target))
       StoreGuestU32(base, output + 0x18, lw_load_group_loaded.load() ? target : 0u);
   }
+  if (kind == 2) {
+    uint32_t target = 0;
+    GuestU32(base, output + 0x18, target);
+    ped_window_samples.fetch_add(1, std::memory_order_relaxed);
+    ped_window_target_sum.fetch_add(target, std::memory_order_relaxed);
+    if (!target) ped_window_zero_targets.fetch_add(1, std::memory_order_relaxed);
+  }
   if (trace && (kind == 2 || kind == 3)) {
     uint32_t target = 0;
     uint64_t key = 0;
@@ -4139,6 +7999,10 @@ extern "C" REX_FUNC(sub_826B8B88) {
   const bool trace = LivingWorldProbe();
   const uint32_t kind = ctx.r5.u32, population = ctx.r6.u32, output = ctx.r7.u32;
   __imp__sub_826B8B88(ctx, base);
+  if (kind == 2) {
+    ped_window_selections.fetch_add(1, std::memory_order_relaxed);
+    if (ctx.r3.u32) ped_window_accepted.fetch_add(1, std::memory_order_relaxed);
+  }
   if (trace && (kind == 2 || kind == 3)) {
     const bool accepted = ctx.r3.u32 != 0;
     uint64_t entity = 0;
@@ -4156,6 +8020,12 @@ extern "C" REX_FUNC(sub_826B8B88) {
 // sampling (826B90F8), 0x08 vehicles (826B7760). Read-only diagnostics.
 namespace {
 std::atomic<uint32_t> lw_population{0};
+// The challenge living-world enables and the population gates they drive, also under the goals log (user,
+// 26 Nov: after quitting Monster Open no ped spawned in New San Van free roam; an earlier run had only security
+// guards, some walking on Lake Sherwin's water).
+bool ChallengeLivingWorldTrace() {
+  return LivingWorldProbe() || (REXCVAR_GET(skate3_skate2_goals_log) && skate2_loading.load());
+}
 uint32_t PopulationFlags(uint8_t* base) {
   uint32_t word = 0;
   const uint32_t population = lw_population.load(std::memory_order_relaxed);
@@ -4163,7 +8033,7 @@ uint32_t PopulationFlags(uint8_t* base) {
 }
 template <typename Function>
 void TracePopulationEnable(PPCContext& ctx, uint8_t* base, Function original, const char* kind) {
-  const bool trace = LivingWorldProbe();
+  const bool trace = ChallengeLivingWorldTrace();
   const uint32_t before = trace ? PopulationFlags(base) : 0, caller = uint32_t(ctx.lr);
   const bool value = (ctx.r4.u32 & 0xFF) != 0;
   original(ctx, base);
@@ -4217,6 +8087,45 @@ extern "C" REX_FUNC(sub_826B83C8) {
   }
 }
 
+uint32_t skate3::world_loading::PopulationGatesForLog(uint8_t* base) { return PopulationFlags(base); }
+
+std::string skate3::world_loading::PedSpawnWindowForLog() {
+  const uint32_t samples = ped_window_samples.exchange(0, std::memory_order_relaxed);
+  const uint32_t sum = ped_window_target_sum.exchange(0, std::memory_order_relaxed);
+  const uint32_t zero = ped_window_zero_targets.exchange(0, std::memory_order_relaxed);
+  const uint32_t selections = ped_window_selections.exchange(0, std::memory_order_relaxed);
+  const uint32_t accepted = ped_window_accepted.exchange(0, std::memory_order_relaxed);
+  const uint32_t factory = ped_window_factory.exchange(0, std::memory_order_relaxed);
+  const uint32_t created = ped_window_created.exchange(0, std::memory_order_relaxed);
+  const uint32_t spawner = ped_window_spawner.exchange(0, std::memory_order_relaxed);
+  const uint32_t gated = ped_window_spawner_gated.exchange(0, std::memory_order_relaxed);
+  const uint32_t requests = ped_request_calls.exchange(0, std::memory_order_relaxed);
+  const uint32_t spawned = ped_request_spawned.exchange(0, std::memory_order_relaxed);
+  std::array<uint32_t, kPedRefusals> refused{};
+  for (int i = 0; i < kPedRefusals; ++i) refused[i] = ped_request_refused[i].exchange(0, std::memory_order_relaxed);
+  const uint32_t flags = ped_refused_flags.load(std::memory_order_relaxed);
+  return fmt::format("ped census samples {} (target avg {:.1f}, {} zero; actor group loaded {}), selections {} "
+                     "({} accepted), spawner calls {} ({} gated; last population +0x79 {}, global 83082929 {}), "
+                     "spawn requests {} ({} spawned; refused: {} population off, {} early, {} no record, {} no "
+                     "census slot, {} type/count, {} create; last refused {:016X} at ({:.1f}, {:.1f}), count {} "
+                     "limit {} reserve {} forced/12/30 bytes {:06X}), ped factory {} ({} created)",
+                     samples, samples ? double(sum) / samples : 0.0, zero, lw_load_group_loaded.load(), selections,
+                     accepted, spawner, gated, ped_window_gate_79.load(), ped_window_gate_global.load(), requests,
+                     spawned, refused[kPedOff], refused[kPedEarly], refused[kPedNoRecord], refused[kPedNoCensus],
+                     refused[kPedTypeOrCount], refused[kPedCreate], ped_refused_key.load(std::memory_order_relaxed),
+                     std::bit_cast<float>(ped_refused_x.load(std::memory_order_relaxed)),
+                     std::bit_cast<float>(ped_refused_z.load(std::memory_order_relaxed)),
+                     ped_refused_count.load(std::memory_order_relaxed),
+                     ped_refused_limit.load(std::memory_order_relaxed),
+                     ped_refused_reserve.load(std::memory_order_relaxed), flags, factory, created);
+}
+
+void skate3::world_loading::NotePedRequestLookup(int which, bool found) {
+  if (!t_ped_request.active) return;
+  int8_t& slot = which == 0 ? t_ped_request.record : t_ped_request.census;
+  if (slot < 0) slot = found ? 1 : 0;
+}
+
 extern "C" REX_FUNC(sub_826B71F0) {
   lw_population.store(ctx.r3.u32, std::memory_order_relaxed);
   __imp__sub_826B71F0(ctx, base);
@@ -4229,14 +8138,22 @@ extern "C" REX_FUNC(sub_8269B160) { TracePopulationEnable(ctx, base, __imp__sub_
 // enables (bit1 pedestrians, bit2 pedestrian census, bit3 vehicles); 82561198
 // reads them from a challenge collection, 82561250 restores all six.
 extern "C" REX_FUNC(sub_825612C0) {
-  const bool trace = LivingWorldProbe();
+  const bool trace = ChallengeLivingWorldTrace();
   uint32_t packed = 0;
   if (trace) GuestU32(base, ctx.r4.u32, packed);
-  const uint32_t caller = uint32_t(ctx.lr);
+  const uint32_t caller = uint32_t(ctx.lr), before = trace ? PopulationFlags(base) : 0;
   __imp__sub_825612C0(ctx, base);
   if (trace)
-    REXLOG_INFO("skate2-lw: challenge living-world flags value={:02X} pedestrians={} census={} vehicles={} caller={:08X} population_flags={:02X}",
-                packed & 0x3F, (packed >> 1) & 1, (packed >> 2) & 1, (packed >> 3) & 1, caller, PopulationFlags(base));
+    REXLOG_INFO("skate2-lw: challenge living-world flags value={:02X} pedestrians={} census={} vehicles={} caller={:08X} population_flags={:02X}->{:02X}",
+                packed & 0x3F, (packed >> 1) & 1, (packed >> 2) & 1, (packed >> 3) & 1, caller, before, PopulationFlags(base));
+}
+extern "C" REX_FUNC(sub_82561250) {  // tLivingWorldManagement: restore all six enables
+  const bool trace = ChallengeLivingWorldTrace();
+  const uint32_t caller = uint32_t(ctx.lr), before = trace ? PopulationFlags(base) : 0;
+  __imp__sub_82561250(ctx, base);
+  if (trace)
+    REXLOG_INFO("skate2-lw: challenge living-world restore caller={:08X} population_flags={:02X}->{:02X}", caller,
+                before, PopulationFlags(base));
 }
 extern "C" REX_FUNC(sub_82561198) {
   if (LivingWorldProbe()) {
@@ -4250,9 +8167,24 @@ extern "C" REX_FUNC(sub_82561198) {
   __imp__sub_82561198(ctx, base);
 }
 
+extern "C" REX_FUNC(sub_826B9940) {  // ped spawner (population r3)
+  uint32_t holder = 0;
+  uint8_t own = 0, global = 0;
+  if (GuestU32(base, ctx.r3.u32 + 0x4C, holder) && holder >= 0x10000) own = base[holder + 0x79];
+  global = base[0x83082929u];
+  ped_window_spawner.fetch_add(1, std::memory_order_relaxed);
+  if (!own || global) ped_window_spawner_gated.fetch_add(1, std::memory_order_relaxed);
+  ped_window_gate_79.store(own, std::memory_order_relaxed);
+  ped_window_gate_global.store(global, std::memory_order_relaxed);
+  __imp__sub_826B9940(ctx, base);
+}
+
 extern "C" REX_FUNC(sub_82E22F30) {
   const bool trace = LivingWorldProbe();
   __imp__sub_82E22F30(ctx, base);
+  if (t_ped_request.active) t_ped_request.factory = true;
+  ped_window_factory.fetch_add(1, std::memory_order_relaxed);
+  if (ctx.r3.u32) ped_window_created.fetch_add(1, std::memory_order_relaxed);
   if (trace) {
     const auto n = ++lw_factories[0];
     if (ctx.r3.u32) ++lw_created[0];
@@ -4454,10 +8386,129 @@ void LogLivingWorldSummary(uint8_t* base, uint32_t broadcaster) {
               PopulationFlags(base), audio[0], audio[1], audio[2], audio[3], audio[4], audio[5], audio[6], audio[7]);
 }
 
+// Skate 3 kept Skate 2's no-skate zone guard handling (sub_826B8038: r3 the living-world owner, r4 a spawn
+// request with the entity key at +0 and its position at +64): for an entity keyed exactly h64("security_nsz01")
+// or h64("security_nsz02") (hashes cached at 0x830E9950 / 0x830E9948, init bits 1|2 at 0x830E9958) it looks up
+// WorldPainter layer 6 (security guard areas) at the guard's position and, inside one, runs further
+// living-world setup (sub_8254ED30, sub_826B0A90, sub_8269A6E8). Logs 389-395: New San Van's zone guards are
+// the prepared nsv_s2_security_nsz01/02 and layer 6 is untranslated (translating it emptied City Hall,
+// round 310), so this never ran and the guards never acted as zone guards. In New San Van the cache names the
+// prepared guards and this call alone gets the area from Skate 2's paint (no_skate_areas.bin).
+constexpr uint64_t kAreaKeys[5] = {0, 0xFEF33234DF7839D7ull /*NoSkateZone_Area*/, 0x9013FF23169AAE5Full,
+                                   0x556A8EE146346927ull /*HighAlert_Area*/, 0x49F2C3B4871A25DDull};
+thread_local bool t_zone_guard_query = false;
+thread_local float t_zone_guard_x = 0.0f, t_zone_guard_z = 0.0f;
+thread_local int t_zone_guard_area = -1;
+// Log 396 (317): the routine only REFUSES a zone guard outside a painted area and then hands it to the ordinary
+// living-world spawn; nothing in it makes guards react to skating. With it on, City Hall's yellow guards never
+// spawned and Hit And Bounce's were refused every frame (result 0). Off by default.
+REXCVAR_DEFINE_BOOL(skate3_skate2_zone_guards, false, "Skate 3",
+                    "New San Van: Skate 3's leftover no-skate zone guard spawn filter applies to the zone guards "
+                    "(Skate 2's painted no-skate areas, answered only to that code). Off: they spawn like any "
+                    "patrolling ped (log 396: on, City Hall's guards never spawned)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+static void StoreGuestU64(uint8_t* base, uint32_t address, uint64_t value) {
+  StoreGuestU32(base, address, uint32_t(value >> 32));
+  StoreGuestU32(base, address + 4, uint32_t(value));
+}
+
+extern "C" REX_FUNC(sub_826B8038) {
+  const bool nsv = skate3::world_loading::IsSkate2Gameplay() && REXCVAR_GET(skate3_skate2_zone_guards);
+  StoreGuestU64(base, 0x830E9950u, nsv ? 0xCE11A3B3EAEDFDB8ull : 0x74ED302D84808459ull);  // nsz01
+  StoreGuestU64(base, 0x830E9948u, nsv ? 0x9D5CA4A5D4AD2212ull : 0x8894625376EE1158ull);  // nsz02
+  uint32_t init = 0;
+  if (GuestU32(base, 0x830E9958u, init)) StoreGuestU32(base, 0x830E9958u, init | 3u);
+  const uint32_t request = ctx.r4.u32;
+  uint32_t hi = 0, lo = 0, xw = 0, zw = 0;
+  const bool read = nsv && GuestU32(base, request, hi) && GuestU32(base, request + 4, lo) &&
+                    GuestU32(base, request + 64, xw) && GuestU32(base, request + 72, zw);
+  const uint64_t key = (uint64_t(hi) << 32) | lo;
+  t_zone_guard_query = read && (key == 0xCE11A3B3EAEDFDB8ull || key == 0x9D5CA4A5D4AD2212ull);
+  t_zone_guard_x = std::bit_cast<float>(xw);
+  t_zone_guard_z = std::bit_cast<float>(zw);
+  t_zone_guard_area = -1;
+  const uint32_t population = ctx.r3.u32;
+  uint32_t pop_word = 0, limit = 0, count = 0, game = 0, world = 0, reserve_list = 0, reserve = 0, gates = 0;
+  GuestU32(base, population + 168, pop_word);
+  GuestU32(base, population + 152, limit);
+  GuestU32(base, population + 156, count);
+  GuestU32(base, request + 80, gates);  // bytes +80 (limit 12), +81, +82 (limit 30), +83
+  uint8_t forced = 0;
+  if (request >= 0x10000) forced = base[request + 84];
+  if (GuestU32(base, 0x830CFD94u, game) && GuestU32(base, game + 212, world) &&
+      GuestU32(base, world + 32, reserve_list))
+    GuestU32(base, reserve_list + 16, reserve);
+  const PedRequestTrace saved_trace = t_ped_request;
+  t_ped_request = PedRequestTrace{};
+  t_ped_request.active = true;
+  __imp__sub_826B8038(ctx, base);
+  const PedRequestTrace seen = t_ped_request;
+  t_ped_request = saved_trace;
+  ped_request_calls.fetch_add(1, std::memory_order_relaxed);
+  if (ctx.r3.u32) {
+    ped_request_spawned.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    const PedRefusal why = !(pop_word & 0x80000000u) ? kPedOff
+                           : seen.record < 0       ? kPedEarly
+                           : seen.record == 0      ? kPedNoRecord
+                           : seen.census == 0      ? kPedNoCensus
+                           : seen.factory          ? kPedCreate
+                                                   : kPedTypeOrCount;
+    ped_request_refused[why].fetch_add(1, std::memory_order_relaxed);
+    uint32_t key_hi = 0, key_lo = 0, px = 0, pz = 0;
+    GuestU32(base, request, key_hi);
+    GuestU32(base, request + 4, key_lo);
+    GuestU32(base, request + 64, px);
+    GuestU32(base, request + 72, pz);
+    ped_refused_key.store((uint64_t(key_hi) << 32) | key_lo, std::memory_order_relaxed);
+    ped_refused_x.store(px, std::memory_order_relaxed);
+    ped_refused_z.store(pz, std::memory_order_relaxed);
+    ped_refused_count.store(count, std::memory_order_relaxed);
+    ped_refused_limit.store(limit, std::memory_order_relaxed);
+    ped_refused_reserve.store(reserve, std::memory_order_relaxed);
+    // +80 (limit 12) and +82 (limit 30) as the top two bytes, +84 (no limit) as the low byte.
+    ped_refused_flags.store(((gates >> 24) << 16) | (((gates >> 8) & 0xFF) << 8) | forced,
+                            std::memory_order_relaxed);
+  }
+  const bool asked = t_zone_guard_query && t_zone_guard_area >= 0;
+  t_zone_guard_query = false;
+  static std::atomic<uint32_t> logged{0};
+  if (asked && REXCVAR_GET(skate3_skate2_goals_log) && logged.fetch_add(1) < 24)
+    REXLOG_INFO("skate2-zones: zone guard {:016X} at ({:.1f}, {:.1f}): Skate 2 area {} (0 none, 1 no-skate, 2 buffer, "
+                "3 high alert, 4 its buffer); result {:08X}",
+                key, t_zone_guard_x, t_zone_guard_z, t_zone_guard_area, ctx.r3.u32);
+}
+
+// Layer-6 area record lookup (sub_826C39F8: r4 a position; layer 6 value -> record, 0 without one). Its
+// callers are ped-AI conditions (sub_82E0FC90/FD60/FE30, sub_82E400B8: 'inside the security area named X')
+// and sub_826B5790. Yellow guards ignore the player skating (user, 389-396): says whether the guards' AI
+// asks this at all in New San Van, from where, and what Skate 2's paint holds there (goals log, capped).
+extern "C" REX_FUNC(sub_826C39F8) {
+  const uint32_t caller = uint32_t(ctx.lr), pos = ctx.r4.u32;
+  __imp__sub_826C39F8(ctx, base);
+  if (!REXCVAR_GET(skate3_skate2_goals_log) || !skate3::world_loading::IsSkate2Gameplay()) return;
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, int> per_caller;
+  std::lock_guard lock(mutex);
+  if (per_caller.size() > 16 || per_caller[caller]++ >= 6) return;
+  // The position is a 2D (x, z) pair (log 397: +8 repeated x).
+  uint32_t xw = 0, zw = 0;
+  GuestU32(base, pos, xw); GuestU32(base, pos + 4, zw);
+  const float x = std::bit_cast<float>(xw), z = std::bit_cast<float>(zw);
+  REXLOG_INFO("skate2-zones: security area lookup from {:08X} at ({:.1f}, {:.1f}): Skate 2 area {} -> {:08X}",
+              caller, x, z, skate3::world_loading::NoSkateAreaAt(x, z), ctx.r3.u32);
+}
+
 // Missing DLC ambience uses the selected existing city record through the
 // native WorldPainter result. No extra player, loop, archive or guest write.
 extern "C" REX_FUNC(sub_82C0EAC0) {
   const uint32_t layer = ctx.r4.u32;
+  if (t_zone_guard_query && layer == 6) {
+    t_zone_guard_area = skate3::world_loading::NoSkateAreaAt(t_zone_guard_x, t_zone_guard_z);
+    ctx.r3.u64 = kAreaKeys[t_zone_guard_area >= 0 && t_zone_guard_area < 5 ? t_zone_guard_area : 0];
+    return;
+  }
   __imp__sub_82C0EAC0(ctx, base);
   if (ctx.r3.u64 != 0 || layer != 7 || !skate2_loading.load()) return;
   const int index = loaded_stream.load();
@@ -4601,11 +8652,13 @@ extern "C" REX_FUNC(sub_828AAE90) {
     }
   }
   __imp__sub_828AAE90(ctx, base);
-  if (skate2_loading.load() && size && !ctx.r3.u32) {
+  if (size && !ctx.r3.u32) {
+    // Every failure, any map (round 369; was New San Van loading only). `pool` is the memory category.
     static std::atomic<uint32_t> failures{0};
     const auto ordinal = failures.fetch_add(1) + 1;
     if (ordinal <= 8 || (ordinal & (ordinal - 1)) == 0)
-      REXLOG_ERROR("world-allocation-failed: size={} pool={} caller={:08X} ordinal={}", size, pool, caller, ordinal);
+      REXLOG_ERROR("world-allocation-failed: size={} category={} ({}) caller={:08X} ordinal={}", size, pool,
+                   CategoryName(base, pool), caller, ordinal);
     static std::array<std::atomic<uint32_t>, 256> pool_failures{};
     if (probe && pool < pool_failures.size() && pool_failures[pool].fetch_add(1) < 2)
       CapturePoolEvidence(base, pool, size, caller, true);
@@ -4631,7 +8684,223 @@ extern "C" REX_FUNC(sub_8298DBC0) {
   expand(0x82FDF5EC, skate3::world_loading::ExpandAudioHeapConfig,
          skate2 && REXCVAR_GET(skate3_skate2_audio_heap),
          "audio-heap-config: original_mib=30 requested_mib=34 startup=true");
+  expand(0x82FDF54C, skate3::world_loading::ExpandSystemHeapConfig,
+         skate2 && REXCVAR_GET(skate3_skate2_system_heap),
+         "system-heap-config: original_mib=10 requested_mib=16 startup=true");
   __imp__sub_8298DBC0(ctx, base);
+}
+
+namespace {
+// Count the face-animated characters' render object was created with by the last sub_827BA570 (0: not seen).
+std::atomic<uint32_t> full_hand_face_render_count{0};
+
+// Face pose buffers. sub_827BA570 ends by allocating three 'FaceBindPoseBuffer's (align128(48 x bones) + 256
+// bytes, bones = u16 at [[manager+10348]+52]) from the memory category [0x83036284]'s allocator ([[0x830CFEEC]+4]
+// + 0xC1B4 + category x 108 + 12, vtable +4: size, name, 1, alignment 128, 0) into manager+10332/+10336/+10340.
+// The face-animated draw pass (sub_827BD258) gives character i the pointer at manager+10332+4i, so a 4th
+// character took manager+10344 (the animation object) as its buffer and wrote its pose over that object (logs
+// 459 and 461: float 1.0 read as a pointer in sub_828D1890 / sub_828C9910). Eight buffers of our own come from the
+// same allocator (log 463: 49 bones, 2688 bytes each, as the game's three); FaceAnimatedPoseTable hands the draw
+// pass a table of them. Round 380: each has a guard of the same size behind it, filled with kFacePoseGuard and
+// checked after every draw pass (FaceAnimatedPoseCheck): log 463 crashed once more after a film goal was quit
+// (float data in a collision list read by sub_8268CB40), so an overrun is caught, logged and kept off the
+// neighbouring memory instead of guessed at.
+constexpr uint8_t kFacePoseGuard = 0xA5;
+std::mutex face_pose_mutex;
+uint32_t face_pose_manager = 0, face_pose_table = 0, face_pose_size = 0;
+std::array<uint32_t, skate3::world_loading::kFullHandFacePresentations> face_pose_buffers{};
+
+uint32_t AllocateFacePoseBuffer(PPCContext& ctx, uint8_t* base, uint32_t size) {
+  uint32_t table = 0, categories = 0, category = 0, vtable = 0, fn = 0;
+  if (!GuestU32(base, 0x830CFEEC, table) || table < 0x10000 || !GuestU32(base, table + 4, categories) ||
+      categories < 0x10000 || !GuestU32(base, 0x83036284, category) || category > 255)
+    return 0;
+  uint32_t entry = 0;
+  if (!GuestU32(base, categories + 0xC1B4, entry) || entry < 0x10000) return 0;
+  const uint32_t allocator = entry + category * 108 + 12;
+  if (!GuestU32(base, allocator, vtable) || vtable < 0x10000 || !GuestU32(base, vtable + 4, fn) ||
+      uint32_t(fn - REX_CODE_BASE) >= uint32_t(REX_CODE_SIZE))
+    return 0;
+  const uint32_t frame = (ctx.r1.u32 - 512) & ~15u;
+  StoreGuestU32(base, frame, ctx.r1.u32);  // Back chain.
+  auto call = ctx;
+  call.r1.u32 = frame;
+  call.r3.u64 = allocator;
+  call.r4.u64 = size;
+  call.r5.u64 = 0x821AA2BC;  // "FaceBindPoseBuffer", the game's own name for them
+  call.r6.u64 = 1;
+  call.r7.u64 = 128;
+  call.r8.u64 = 0;
+  {
+    PPCContext& ctx = call;  // REX_CALL_INDIRECT_FUNC uses ctx/base
+    REX_CALL_INDIRECT_FUNC(fn);
+  }
+  return call.r3.u32 >= 0x10000 ? call.r3.u32 : 0;
+}
+}  // namespace
+
+uint32_t skate3::world_loading::FaceAnimatedPoseTable(uint8_t* base, uint32_t manager) {
+  if (full_hand_face_render_count.load() != kFullHandFacePresentations) return 0;
+  std::lock_guard lock(face_pose_mutex);
+  if (manager != face_pose_manager || !face_pose_table) return 0;
+  for (uint32_t i = 0; i < face_pose_buffers.size(); ++i)
+    StoreGuestU32(base, face_pose_table + 4 * i, face_pose_buffers[i]);
+  return face_pose_table;
+}
+
+void skate3::world_loading::FaceAnimatedPoseCheck(uint8_t* base) {
+  std::lock_guard lock(face_pose_mutex);
+  if (!face_pose_size) return;
+  static std::atomic<uint32_t> reports{0};
+  for (uint32_t i = 0; i < face_pose_buffers.size(); ++i) {
+    uint8_t* guard = base + face_pose_buffers[i] + face_pose_size;
+    uint32_t last = face_pose_size;  // One past the last overwritten guard byte, from the end.
+    while (last > 0 && guard[last - 1] == kFacePoseGuard) --last;
+    if (!last) continue;
+    const uint32_t n = reports.fetch_add(1) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0)
+      REXLOG_ERROR("giver-presentations: face pose buffer {} (character {} in the draw order) overran its {} bytes "
+                   "by up to {} bytes; the guard kept it off other memory (report {})", i, i + 1, face_pose_size,
+                   last, n);
+    std::memset(guard, kFacePoseGuard, last);
+  }
+}
+
+// Living-world presentation manager setup, part 1 (before the stores, from sub_827B96A0): creates the
+// face-animated characters' render object through the renderer's factory with count 3 (see skate3_stream_heap.h
+// and sub_82474408 below). Each setup starts from "not grown"; if the factory hook did not see the call, the
+// stores keep Skate 3's sizes and the line names what the object's vtable held.
+extern "C" REX_FUNC(sub_827BA570) {
+  full_hand_face_render_count.store(0);
+  const uint32_t manager = ctx.r3.u32;
+  __imp__sub_827BA570(ctx, base);
+  if (full_hand_face_render_count.load() == skate3::world_loading::kFullHandFacePresentations) {
+    // Eight face pose buffers sized as the game's three, each followed by an equal guard (see
+    // AllocateFacePoseBuffer); without them the stores stay at Skate 3's sizes (the draw pass then never sees more
+    // than three characters).
+    uint32_t anim = 0, skeleton = 0;
+    uint16_t bones = 0;
+    if (GuestU32(base, manager + 10348, anim) && anim >= 0x10000 && GuestU32(base, anim + 52, skeleton) &&
+        skeleton >= 0x10000 && skate3::native_scene::GuestTryCopy(&bones, base + skeleton, 2))
+      bones = __builtin_bswap16(bones);
+    const uint32_t size = ((48u * bones + 127u) & ~127u) + 256u;
+    std::lock_guard lock(face_pose_mutex);
+    bool ok = bones > 0 && bones < 1024;
+    if (ok && !face_pose_table) face_pose_table = rex::system::kernel_memory()->SystemHeapAlloc(4 * 8, 16);
+    ok = ok && face_pose_table;
+    for (uint32_t& buffer : face_pose_buffers) {
+      buffer = ok ? AllocateFacePoseBuffer(ctx, base, 2 * size) : 0;
+      ok = ok && buffer;
+      if (buffer) std::memset(base + buffer + size, kFacePoseGuard, size);
+    }
+    face_pose_manager = ok ? manager : 0;
+    face_pose_size = ok ? size : 0;
+    if (ok) {
+      REXLOG_INFO("giver-presentations: {} face pose buffers of {} bytes ({} bones), each with a {}-byte guard",
+                  face_pose_buffers.size(), size, bones, size);
+    } else {
+      full_hand_face_render_count.store(0);
+      REXLOG_WARN("giver-presentations: face pose buffers not allocated ({} bones); Skate 3's 3 face-animated "
+                  "characters kept", bones);
+    }
+  }
+  if (full_hand_face_render_count.load() == 0 && REXCVAR_GET(skate3_skate2_enabled) &&
+      REXCVAR_GET(skate3_skate2_giver_presentations)) {
+    uint32_t world = 0, vtable = 0, factory = 0;
+    GuestU32(base, 0x83083C38, world);
+    if (world >= 0x10000) GuestU32(base, world + 0x3CFC4, vtable);
+    if (vtable >= 0x10000) GuestU32(base, vtable, factory);
+    REXLOG_WARN("giver-presentations: the render object was not made through sub_82474408 (world {:08X}, vtable "
+                "{:08X}, factory {:08X}); Skate 3's 3 face-animated characters kept", world, vtable, factory);
+  }
+}
+
+// The renderer's factory: slot 0 of vtable 0x822FBB38, the object sub_82473DA0 builds at [0x83083C38] + 0x3CFC4;
+// r8 = the instance count, passed to sub_828CF6D8 as the instance buffer's capacity. Log 460: the 376 run-time
+// route read the global at 0x82083C38 (lis -31992 is 0x8308, not 0x8208) and found nothing; hooked by address. Only the
+// call creating the face-animated characters' render object (from sub_827BA570, returning to 0x827BA6FC) changes.
+extern "C" REX_FUNC(sub_82474408) {
+  if (uint32_t(ctx.lr) == 0x827BA6FC && REXCVAR_GET(skate3_skate2_enabled) &&
+      REXCVAR_GET(skate3_skate2_giver_presentations)) {
+    const uint32_t count = ctx.r8.u32;
+    const uint32_t grown = skate3::world_loading::FullHandFaceRenderCount(true, count);
+    ctx.r8.u64 = grown;
+    full_hand_face_render_count.store(grown);
+    REXLOG_INFO("giver-presentations: face-animated characters' render object {} -> {}", count, grown);
+  }
+  __imp__sub_82474408(ctx, base);
+}
+
+// ---- GameInputBroadcaster event queue (round 382) ----
+// User (rounds 380-382): quitting Jake Brown's film crashed (logs 463, 466; crash report 466): sub_8268CB40, the
+// broadcaster's dispatch (vtable 0x82307960 slot 2, called from the FE 2D render through sub_826656F8), read its
+// queued events from guest address 0 (0x3F800000 there, so it looked like float data). The broadcaster (584 bytes,
+// built by sub_8268D6F8) queues event objects (0x60 apart, from its owner's pool at +576) in a fixed vector:
+// begin +8, end +12, capacity +16, 128 inline slots at +24, lock +544. The report showed begin 0, end 0x26C,
+// capacity 0x400: the queue grew past its 128 slots (155 events) and the growth's allocation returned null, so
+// the vector moved to address 0 and the next pushes wrote there. Retail has no working overflow for it. Each new
+// broadcaster gets a queue of kBroadcastQueue slots in guest memory instead, so it never grows; queue sizes past
+// Skate 3's 128 are logged (they would have crashed).
+REXCVAR_DEFINE_BOOL(skate3_input_queue_room, true, "Skate 3",
+                    "Give the game's input event queues room for 1024 events (Skate 3: 128, and a burst past "
+                    "that crashed after quitting a goal); restart required");
+namespace {
+constexpr uint32_t kBroadcastQueue = 1024;
+}  // namespace
+
+extern "C" REX_FUNC(sub_8268D6F8) {
+  __imp__sub_8268D6F8(ctx, base);
+  const uint32_t broadcaster = ctx.r3.u32;
+  if (broadcaster < 0x10000 || !REXCVAR_GET(skate3_input_queue_room)) return;
+  uint32_t begin = 0, end = 0, capacity = 0;
+  if (!GuestU32(base, broadcaster + 8, begin) || !GuestU32(base, broadcaster + 12, end) ||
+      !GuestU32(base, broadcaster + 16, capacity) || begin != broadcaster + 24 || end != begin ||
+      capacity != begin + 512) {
+    REXLOG_WARN("input-queue: broadcaster {:08X} not in its new state (begin {:08X} end {:08X} capacity {:08X}); "
+                "Skate 3's 128 slots kept", broadcaster, begin, end, capacity);
+    return;
+  }
+  const uint32_t queue = rex::system::kernel_memory()->SystemHeapAlloc(kBroadcastQueue * 4, 16);
+  if (!queue) return;
+  StoreGuestU32(base, broadcaster + 8, queue);
+  StoreGuestU32(base, broadcaster + 12, queue);
+  StoreGuestU32(base, broadcaster + 16, queue + kBroadcastQueue * 4);
+  static std::atomic<uint32_t> made{0};
+  if (made.fetch_add(1) < 8)
+    REXLOG_INFO("input-queue: broadcaster {:08X} queue {:08X}, room for {} events (Skate 3: 128)", broadcaster, queue,
+                kBroadcastQueue);
+}
+
+// The broadcaster's dispatch (r4 = the broadcaster): queue sizes past Skate 3's 128, new peaks only.
+extern "C" REX_FUNC(sub_8268CB40) {
+  uint32_t begin = 0, end = 0;
+  if (GuestU32(base, ctx.r4.u32 + 8, begin) && GuestU32(base, ctx.r4.u32 + 12, end) && end > begin) {
+    static std::atomic<uint32_t> peak{128};
+    const uint32_t queued = (end - begin) / 4;
+    uint32_t seen = peak.load();
+    while (queued > seen && !peak.compare_exchange_weak(seen, queued)) {
+    }
+    if (queued > seen)
+      REXLOG_WARN("input-queue: {} events queued on broadcaster {:08X} (Skate 3 holds 128)", queued, ctx.r4.u32);
+  }
+  __imp__sub_8268CB40(ctx, base);
+}
+
+// The living-world presentation stores are built here (sub_827B8238, after sub_827BA570: r3 store, r4 element
+// size, r5 count, r6 memory category, r7 name). FullHandFaceStoreCount (skate3_stream_heap.h) sizes the
+// face-animated characters' three stores for 8 instead of 3, only when their render object was made for 8.
+extern "C" REX_FUNC(sub_82970810) {
+  if (REXCVAR_GET(skate3_skate2_enabled) && REXCVAR_GET(skate3_skate2_giver_presentations) &&
+      full_hand_face_render_count.load() == skate3::world_loading::kFullHandFacePresentations) {
+    const uint32_t count = ctx.r5.u32;
+    const uint32_t grown = skate3::world_loading::FullHandFaceStoreCount(true, ctx.r7.u32, count);
+    if (grown != count) {
+      ctx.r5.u64 = grown;
+      REXLOG_INFO("giver-presentations: '{}' {} -> {} ({} bytes each)", GuestString(base, ctx.r7.u32), count,
+                  grown, ctx.r4.u32);
+    }
+  }
+  __imp__sub_82970810(ctx, base);
 }
 
 // Catch direct virtual calls as well as 828AAE90. The BigFile decoder's
@@ -4641,16 +8910,21 @@ extern "C" REX_FUNC(sub_82990398) {
   const auto alignment = ctx.r5.u32, flags = ctx.r7.u32, caller = uint32_t(ctx.lr);
   __imp__sub_82990398(ctx, base);
   const bool loading_probe = skate2_loading.load() && REXCVAR_GET(skate3_world_load_probe);
-  // New San Van gameplay too: run141 ended in an audio-voice allocation failure.
-  const bool gameplay_probe = LivingWorldProbe() && skate3::world_loading::IsSkate2Gameplay();
-  if ((loading_probe || gameplay_probe) && size && !ctx.r3.u32) {
+  // Every failure, any map (round 369: the Slappy's Deathrace crash left no line because this was gated on
+  // the loading and living-world probes). An error, capped: the first 16, then powers of two.
+  if (size && !ctx.r3.u32) {
     static std::atomic<uint32_t> failures{0};
     const auto ordinal = failures.fetch_add(1) + 1;
     if (ordinal <= 16 || (ordinal & (ordinal - 1)) == 0) {
-      REXLOG_ERROR("world-general-allocation-failed: allocator={:08X} size={} alignment={} flags={:08X} caller={:08X} capacity={} used={} peak={} ordinal={}",
-                  allocator, size, alignment, flags, caller,
-                  StreamWord(base, allocator, 12), StreamWord(base, allocator, 16),
-                  StreamWord(base, allocator, 20), ordinal);
+      REXLOG_ERROR("world-general-allocation-failed: {} could not give {} bytes (alignment {}, flags {:08X}) "
+                   "to caller {:08X}, callers{}; ordinal {} (a memory category with a second route then "
+                   "tries that pool)",
+                   DescribeAllocator(base, allocator), size, alignment, flags, caller,
+                   GuestCallerChain(base, ctx.r1.u32), ordinal);
+      if (ordinal == 1) {
+        REXLOG_ERROR("world-general-allocation-failed: memory pools now (fullest first): {}",
+                     DescribePoolMargins(ReadPoolMargins(base)));
+      }
     }
     if (loading_probe && ordinal <= 2) CapturePoolEvidence(base, 16, size, caller, true);
   }
@@ -4671,31 +8945,55 @@ extern "C" REX_FUNC(sub_82B48C48) {
   }
 }
 
-// Log048 faults inside the second relocation table of this routine. Capture
-// the input BEFORE original in-place fixups, including during the load screen.
+// Module registration (module r3, relocation table r4); see the module list notes above. Log048 faults
+// inside the second relocation table of this routine: with the world load probe its input is captured
+// BEFORE the original's in-place fixups, including during the load screen.
 extern "C" REX_FUNC(sub_82B1DF50) {
-  if (!skate2_loading.load() || !REXCVAR_GET(skate3_world_load_probe)) {
-    __imp__sub_82B1DF50(ctx, base); return;
+  const uint32_t module = ctx.r3.u32;
+  const AudioModuleWalk walk = WalkAudioModules(base, module + 80);
+  if (walk.found) {
+    REXLOG_ERROR("audio-modules: module {:08X} is registered again while its old registration is still "
+                 "linked (from {:08X}, {}); the stale link is cut first (round 352 guard)",
+                 module, uint32_t(ctx.lr),
+                 t_registering_slot ? DescribeAudioSlot(base, t_registering_manager, t_registering_slot)
+                                    : std::string("no slot"));
+    CutAudioModuleLink(base, walk.found_prev);
+  } else if (walk.loop) {
+    REXLOG_ERROR("audio-modules: the module list loops after {} nodes before registering {:08X}; cut at "
+                 "{:08X} (round 352 guard)",
+                 walk.count, module, walk.loop_from);
+    CutAudioModuleLink(base, walk.loop_from);
   }
-  const auto object = ctx.r3.u32, table = ctx.r4.u32;
+  if (!skate2_loading.load() || !REXCVAR_GET(skate3_world_load_probe)) {
+    __imp__sub_82B1DF50(ctx, base);
+    if (AudioModuleTrace()) {
+      uint32_t id = 0;
+      GuestU32(base, module + 60, id);
+      REXLOG_INFO("audio-modules: linked module {:08X} id {} ({} linked before) for {}", module, id, walk.count,
+                  t_registering_slot ? DescribeAudioSlot(base, t_registering_manager, t_registering_slot)
+                                     : std::string("no slot"));
+    }
+    return;
+  }
+  const auto table = ctx.r4.u32;
   const auto caller = uint32_t(ctx.lr);
   {
     static std::mutex fixup_evidence_mutex;
     std::lock_guard lock(fixup_evidence_mutex);
     std::ofstream out("skate2_fixup_evidence.txt", std::ios::app);
-    out << std::hex << "begin object=" << object << " table=" << table << " caller=" << caller << '\n';
-    WriteGuestWords(out, base, "header", object, 32);
+    out << std::hex << "begin object=" << module << " table=" << table << " caller=" << caller << '\n';
+    WriteGuestWords(out, base, "header", module, 32);
     WriteGuestWords(out, base, "table-1", table, 64);
     // The original computes delta = table - object[48], then adds the
     // table offsets at52/56. Do not interpret these fields as absolute ptrs.
-    const auto delta = table - StreamWord(base, object, 48);
-    WriteGuestWords(out, base, "table-2", delta + StreamWord(base, object, 52), 64);
-    WriteGuestWords(out, base, "table-3", delta + StreamWord(base, object, 56), 64);
+    const auto delta = table - StreamWord(base, module, 48);
+    WriteGuestWords(out, base, "table-2", delta + StreamWord(base, module, 52), 64);
+    WriteGuestWords(out, base, "table-3", delta + StreamWord(base, module, 56), 64);
     out << std::endl;
   }
-  REXLOG_INFO("world-fixup: phase=begin object={:08X} table={:08X} caller={:08X}", object, table, caller);
+  REXLOG_INFO("world-fixup: phase=begin object={:08X} table={:08X} caller={:08X}", module, table, caller);
   __imp__sub_82B1DF50(ctx, base);
-  REXLOG_INFO("world-fixup: phase=end object={:08X}", object);
+  REXLOG_INFO("world-fixup: phase=end object={:08X}", module);
 }
 
 extern "C" REX_FUNC(sub_8298FA10) {

@@ -45,7 +45,8 @@ cbuffer C : register(b0) {
                 // 3 = AO plane, 4 = shaft plane, 5 = haze term)
   float4 p1;    // x = downsample tap spread in source texels (2 on the 4x
                 // extraction so the 13-tap footprint covers the whole
-                // source block, 1 on the 2x chain), yzw spare
+                // source block, 1 on the 2x chain), y = ps_tonemap's Skate 2
+                // area colour grade weight (0 = none), zw spare
   // Volumetric rows (zero when the effect is off; every term drops out).
   // ps_vol_shafts overloads the tail with the world unprojection instead:
   // src = camera world position (xyz) + march reach, p0 = march steps /
@@ -83,6 +84,8 @@ Texture2D<float4> vol_plane : register(t3);
 // depth; sge(stored >= ray) = lit, uncovered texels hold the far clear).
 Texture2D<float4> ws_tex : register(t3);
 Texture2D<float> lin_depth : register(t4);
+// ps_tonemap: the Skate 2 area colour cube (32^3, postfx uber LUT layout).
+Texture3D<float4> area_lut : register(t5);
 // ps_vol_shafts: the native static sun-shadow atlas (the scene pass's t10,
 // three tiles inner/mid/far left to right, x = depth along the material
 // sun). White fallback = the far clear = lit everywhere when the map was
@@ -468,6 +471,14 @@ float4 ps_tonemap(VSOut i) : SV_Target {
   // overpass) saturated to a solid black void.
   float3 outc =
       ToneMapScene((x + haze) * (1.0 - 0.55 * saturate(shaft)) + bloom);
+  // Skate 2's per-area colour grade (p1.y = weight, t5 = the crossfaded colour cube): the postfx uber's 3D
+  // LUT step (photo_fx.hlsl ps_uber: coordinates g, r flipped, b; lerp by its blend weight), applied to the
+  // final colour it receives (the 1.41 scene multiplier is already in, as in the game's chain).
+  if (p1.y > 0.0) {
+    float3 uvw = float3(outc.g * 0.96875 + 0.015625, outc.r * -0.96875 + 0.984375,
+                        outc.b * 0.96875 + 0.015625);
+    outc = lerp(outc, area_lut.SampleLevel(smp_linear, uvw, 0).rgb, p1.y);
+  }
 #if SHOWCASE
   // Showcase divider: a soft white line at the split while a wipe is in
   // flight (the two sides show different stages).

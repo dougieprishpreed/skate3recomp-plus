@@ -109,7 +109,7 @@ def verify_installer(resources, platform):
         run(installer / 'media' / name, '-version')
     verify_media(installer / 'media/ffmpeg', installer / 'media/ffprobe')
     env = dict(os.environ, PYTHONPATH=str(installer / 'tools'))
-    run(python, '-B', '-s', '-c', 'import prepare_new_san_van,build_skate2_dlc_maps,build_skate2_audio', env=env)
+    run(python, '-B', '-s', '-c', 'import prepare_new_san_van,build_skate2_dlc_maps,build_skate2_training_facility,build_skate2_audio', env=env)
     if any(installer.rglob('__pycache__')) or any(installer.rglob('*.pyc')):
         raise ValueError('Installer verification modified bundled Python resources')
     return {'private_python': True, 'numpy_and_preparation_imports': True,

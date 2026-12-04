@@ -20,6 +20,9 @@ CAMERA_EVENTS = {'smoothed': 1, 'few_samples': 2, 'stale': 4, 'ring_gap': 8, 'ri
                  'ring_turn': 32, 'clock_snap': 64, 'disabled': 128, 'built_sample': 256,
                  'outlier': 512}
 PART_EVENTS = {'reset': 1, 'raw_short': 2, 'raw_size': 4, 'caster_hold': 8, 'interpolated': 16, 'held': 32}
+# Pose flags (low byte): 1 skinned, 2 ropa, 4 caster bank, 8 pending, 16 retained,
+# 32 gap fill (build 288+: an earlier publish drawn again because the part's draw
+# was not captured this frame).
 
 
 def names(bits, table):
@@ -168,6 +171,27 @@ def main():
 
     # Parts: reasons they left smoothing (build233), and camera-relative position changes.
     part_events, changes, previous, rows = [], [], {}, []
+    # Stand-in frames (the part's draw was not captured that frame and an earlier
+    # copy was drawn instead: source 3 rescue, 9 LW gap fill, pose flag 32 gap
+    # fill) and frames a part was missing between two recorded frames.
+    stand_ins, last_index = {}, {}
+    for index, frame in enumerate(frames):
+        for part in frame['parts']:
+            key = frame['world'], part['owner'], part['mesh'], part['ctx']
+            entry = stand_ins.setdefault(key, {'ctx': f"{part['ctx']:08X}", 'mesh': f"{part['mesh']:08X}",
+                                               'family': part['family'], 'stand_in': [], 'missing': []})
+            if part['final_present'] and (part['final_source'] in (3, 9) or part['final_flags'] & 32):
+                entry['stand_in'].append({**when(frame), 'source': part['final_source'],
+                                          'filled': bool(part['final_flags'] & 32)})
+            gap = index - last_index.get(key, index)
+            if 2 <= gap <= 5:
+                entry['missing'].append({**when(frame), 'frames': gap - 1})
+            last_index[key] = index
+    stand_in_parts = sorted((e for e in stand_ins.values() if e['stand_in'] or e['missing']),
+                            key=lambda e: len(e['stand_in']) + len(e['missing']), reverse=True)
+    for e in stand_in_parts:
+        e['stand_in_frames'], e['missing_events'] = len(e['stand_in']), len(e['missing'])
+        e['stand_in'], e['missing'] = e['stand_in'][-8:], e['missing'][-8:]
     for frame in frames:
         unsmoothed = []
         for part in frame['parts']:
@@ -212,6 +236,7 @@ def main():
                'long_frames': long_frames, 'camera_events': camera_events, 'render_pause_changes': pauses,
                'streaming': streaming, 'largest_camera_steps': camera_steps[:args.top],
                'part_events': part_events[-args.top * 4:],
+               'stand_in_and_missing_parts': stand_in_parts[:args.top],
                'largest_camera_relative_changes': sorted(changes, key=lambda r: r['final_camera_relative_m'], reverse=True)[:args.top]}
     cams, reads = load_stream(args.capture)
     if cams:

@@ -51,12 +51,12 @@ REXCVAR_DEFINE_INT32(skate3_native_render_snapshot_frames, 4, "Skate 3",
 REXCVAR_DECLARE(bool, skate3_native_render_snapshot_all_draws);
 REXCVAR_DEFINE_BOOL(
     skate3_native_render_photo_compose_trace, false, "Skate 3",
-    "Auto-capture an F10-style diagnostic recording (all draws, ~360 "
-    "frames + memory snapshot) the first time a photo display card comes "
-    "up in a session. Captures the game's one-shot framed-card compose "
-    "pass: its draws, source textures (frame art / logo / caption) and "
-    "geometry, for offline analysis. Writes ~100 MB into "
-    "native_render_snapshots once per session.")
+    "Diagnostics: at the first photo shutter of a session, record every "
+    "draw (render states, textures, geometry) of the next 12 frames, where "
+    "the game composes the magazine cover (frame art, masthead, photo, "
+    "caption), plus the cover screen's 2D draw list in the log. No memory "
+    "snapshot. Writes ~100 MB into native_render_snapshots once per "
+    "session (a one-second hitch at the shutter). Off by default.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(skate3_native_render_snapshot_stride, 1, "Skate 3",
                      "Record every Nth frame while collecting (long viewer recordings: "
@@ -486,6 +486,11 @@ bool g_collecting = false;
 // frames/stride cvars.
 bool g_immediate = false;
 bool g_snapshot_written = false;
+// Photo cover compose trace (skate3_native_render_photo_compose_trace): a fixed number of frames from the
+// shutter, records only (no memory snapshot); the all-draws filter it turned on is restored at write.
+constexpr size_t kComposeTraceFrames = 12;
+bool g_compose_light = false;
+bool g_compose_all_draws_saved = false;
 
 std::filesystem::path SnapshotDir() {
   std::filesystem::path dir{std::string(REXCVAR_GET(skate3_native_render_snapshot_dir))};
@@ -601,8 +606,12 @@ void WriteSnapshotLocked(uint8_t* base) {
   std::filesystem::create_directories(dir, ec);
   const std::string stem = SnapshotStem();
   const bool meta_ok = WriteMetadata(dir / (stem + ".meta.jsonl"), g_collected_frames);
-  const bool snap_ok = WriteMemorySnapshot(base, dir / (stem + ".gsnap"));
+  const bool snap_ok = g_compose_light || WriteMemorySnapshot(base, dir / (stem + ".gsnap"));
   WriteRecording(dir.string().c_str(), stem.c_str());
+  if (g_compose_light) {
+    g_compose_light = false;
+    REXCVAR_SET(skate3_native_render_snapshot_all_draws, g_compose_all_draws_saved);
+  }
   REXLOG_INFO("native-render snapshot: {} ({} frames of records, meta_ok={} snap_ok={})",
               stem, g_collected_frames.size(), meta_ok, snap_ok);
   g_collected_frames.clear();
@@ -944,40 +953,46 @@ void OnCaptureFrameEnd(uint8_t* base, uint64_t frame_index,
                   frame_index, mesh_count);
     }
   }
-  // Photo display-card compose auto-trace: the first time the framed card
-  // comes up in a session, record EVERY draw for ~360 frames + the memory
-  // snapshot; the game's one-shot card compose (frame art / logo / caption
-  // stamped over the photo) fires at an unpredictable moment within this
-  // window, and the capture pins its draws, source textures and geometry.
+  // Photo cover compose trace: the cover is baked into the 504x640 card
+  // texture at the shutter (log 390: the card screen's 2D list is button
+  // labels, icons and that one texture), so record from the first grab
+  // request of a session through the shot + compose frames: every draw of
+  // 12 frames, no memory snapshot (390's card-up trace wrote ~4 GB for 28 s,
+  // the freeze at the end of the cover). The all-draws filter is restored
+  // when the recording is written.
   if (!g_collecting && REXCVAR_GET(skate3_native_render_photo_compose_trace)) {
     static bool s_compose_trace_done = false;
-    if (!s_compose_trace_done && PhotoCardVisible()) {
+    static int64_t s_seen_request = -2;
+    const int64_t request = PhotoGrabRequestNs();
+    if (s_seen_request == -2) {
+      s_seen_request = request;  // a request older than the switch is not this session's shutter
+    }
+    if (!s_compose_trace_done && request >= 0 && request != s_seen_request) {
       s_compose_trace_done = true;
-      REXCVAR_SET(skate3_native_render_snapshot_frames, 360);
-      REXCVAR_SET(skate3_native_render_snapshot_stride, 1);
+      g_compose_all_draws_saved = REXCVAR_GET(skate3_native_render_snapshot_all_draws);
       REXCVAR_SET(skate3_native_render_snapshot_all_draws, true);
+      g_compose_light = true;
       g_collecting = true;
       g_collect_counter = 0;
       StartRecording(1);
-      REXLOG_INFO(
-          "native-render snapshot: photo display card up - compose trace "
-          "armed at frame {} (360 frames, all draws; snapshot cvars stay "
-          "changed for this session)",
-          frame_index);
+      REXLOG_INFO("native-render snapshot: photo shutter - compose trace armed at frame {} ({} frames, all draws, "
+                  "no memory snapshot)",
+                  frame_index, kComposeTraceFrames);
     }
   }
   if (g_collecting) {
     // Immediate (F10) captures skip the arming frame: the scene-side
     // recording was only armed after this frame's BuildFrameScene ran, so
     // the first fully-recorded frame is the next one.
-    const auto stride = g_immediate
-        ? uint64_t(2)
-        : static_cast<uint64_t>(REXCVAR_GET(skate3_native_render_snapshot_stride));
+    const auto stride = g_immediate ? uint64_t(2)
+                        : g_compose_light
+                            ? uint64_t(1)
+                            : static_cast<uint64_t>(REXCVAR_GET(skate3_native_render_snapshot_stride));
     if (++g_collect_counter % stride == 0) {
       g_collected_frames.push_back({frame_index, std::move(current_frame)});
-      const auto wanted = g_immediate
-          ? size_t(1)
-          : static_cast<size_t>(REXCVAR_GET(skate3_native_render_snapshot_frames));
+      const auto wanted = g_immediate       ? size_t(1)
+                          : g_compose_light ? kComposeTraceFrames
+                                            : static_cast<size_t>(REXCVAR_GET(skate3_native_render_snapshot_frames));
       if (g_collected_frames.size() >= wanted) {
         g_collecting = false;
         g_immediate = false;

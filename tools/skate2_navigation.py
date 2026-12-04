@@ -17,6 +17,7 @@ from inspect_sfil import assets, dictionary
 from navpower_resource import write_resource, wrap_resource
 from skate2_collision import static_triangles
 from skate2_pedestrian_areas import road_footprints
+from vlt64 import h64
 
 
 def collision(stream: Path, with_tags=False):
@@ -146,12 +147,52 @@ def exclude_water_polygons(vertices, polys, links, water):
             len(polys)-len(remap))
 
 
+# Interaction point types whose plugin walks the pedestrian onto the waypoint
+# (template/moveontowaypoint.xml, 0.025-0.05 m): the prop must not stop the walk mesh.
+# Trash bins are thrown at from where the pedestrian stands; patrols are routes.
+REACH_WAYPOINT_TYPES = frozenset(h64('waypoint_'+name) for name in
+                                 ('sit', 'atm', 'vendingmachine', 'waterfountain', 'newspaperbox'))
+
+
+def interaction_waypoints(stream: Path):
+    """Every EB001A interaction waypoint of a map as rows (x, y, z, reach).
+
+    EB001A: +0 point count, +4 link count, +12 points offset, +16 links offset.
+    Points are 0x60 bytes (+0x48 type: livingworld collection key waypoint_<plugin>);
+    links 0x30 bytes, the waypoint position first, +0x24 its point's offset
+    (big-endian). reach = 1 when the plugin walks the pedestrian onto it.
+    """
+    found = []
+    for path in sorted(p for p in stream.iterdir() if p.name.startswith('cSim_') and p.suffix == '.xsf'):
+        for _, _, (arena, _) in assets(path.read_bytes(), include_resource=False):
+            for o in dictionary(arena):
+                if o['kind'] != 0xeb001a:
+                    continue
+                data = arena[o['pointer']:o['pointer']+o['size']]
+                points, count, _, first, links = struct.unpack_from('>5I', data)
+                if links + count*0x30 > len(data) or first + points*0x60 > len(data):
+                    raise ValueError('interaction payload records outside its object')
+                for i in range(count):
+                    at = links + 0x30*i
+                    point = struct.unpack_from('>I', data, at + 0x24)[0]
+                    if point < first or point >= first + points*0x60 or (point - first) % 0x60:
+                        raise ValueError('interaction waypoint names no point of its payload')
+                    kind = struct.unpack_from('>Q', data, point + 0x48)[0]
+                    found.append((*struct.unpack_from('>3f', data, at), float(kind in REACH_WAYPOINT_TYPES)))
+    result = np.asarray(found, dtype=np.float32).reshape(-1, 4)
+    if not np.isfinite(result).all():
+        raise ValueError('non-finite interaction waypoint')
+    return result
+
+
 def bake_cell(triangles, low, high, center, helper: Path, scratch: Path,
-              floors=None, roads=None, crossings=None, water=None, pavement=None, vehicle=False):
+              floors=None, roads=None, crossings=None, water=None, pavement=None, vehicle=False,
+              waypoints=None):
     """200 m BAM cell, rasterized with a one-meter neighbor border.
 
     The helper removes the border after clearance erosion. This preserves open
-    seams for the native resource loader's tile connection pass.
+    seams for the native resource loader's tile connection pass. Interaction
+    waypoints get their eroded floor back (pedestrians must stand on them).
     """
     x, z = center
     extent = 102.2 if vehicle else 101
@@ -195,11 +236,35 @@ def bake_cell(triangles, low, high, center, helper: Path, scratch: Path,
                           (qhigh[:,2]>=z-extent)&(qlow[:,2]<=z+extent)]
             encoded += struct.pack('<I',len(parts))+parts.astype('<f4').tobytes()
             authored_counts[kind] = len(parts)
+    if waypoints is not None:
+        if pavement is None or vehicle:
+            raise ValueError('interaction waypoints require pedestrian pavement input')
+        points = np.asarray(waypoints, dtype=np.float32)
+        if points.ndim != 2 or points.shape[1] not in (3, 4) or not np.isfinite(points).all():
+            raise ValueError('interaction waypoints must be finite (x, y, z[, reach]) rows')
+        if points.shape[1] == 3:
+            points = np.hstack([points, np.zeros((len(points), 1), np.float32)])
+        if not np.isin(points[:,3], (0, 1)).all():
+            raise ValueError('interaction waypoint reach flag must be 0 or 1')
+        points = points[(points[:,0]>=x-extent)&(points[:,0]<=x+extent)&
+                        (points[:,2]>=z-extent)&(points[:,2]<=z+extent)]
+        encoded = (b'NSVCOL5\0'+encoded[8:]+struct.pack('<I',len(points))+points[:,:3].astype('<f4').tobytes()+
+                   points[:,3].astype(np.uint8).tobytes())
+        authored_counts['waypoints'] = len(points)
+        authored_counts['reach_waypoints'] = int(points[:,3].sum())
     source.write_bytes(encoded)
     target.unlink(missing_ok=True)
     process = subprocess.run([str(helper), str(source), str(target)]+(['--vehicle'] if vehicle else []), capture_output=True)
     if process.returncode:
         raise ValueError('navigation bake failed: ' + process.stderr.decode('utf-8', errors='replace').strip())
+    if waypoints is not None:
+        match = re.search(rb'clearance restored at (\d+) .* no floor (\d+) no route (\d+) prop spans carved (\d+)',
+                          process.stdout)
+        if not match:
+            raise ValueError('navigation bake did not report its interaction waypoints')
+        for key, value in zip(('waypoints_restored', 'waypoints_without_floor', 'waypoints_without_route',
+                               'prop_spans_carved'), match.groups()):
+            authored_counts[key] = int(value)
     vertices, polys, links = read_bake(target.read_bytes())
     polys,links,water_rejected=exclude_water_polygons(vertices,polys,links,water)
     authored_counts['water_export_rejected_polygons']=water_rejected
@@ -221,8 +286,8 @@ def prepare_navigation(stream: Path, native_data: Path, helper: Path, scratch: P
     from skate2_pedestrian_areas import pedestrian_surface_triangles
     if not helper.is_file():
         raise ValueError('navigation preparation helper is missing')
-    marker = stream/'NAVIGATION_COMPLETE_V4'
-    if any((stream/f'NAVIGATION_COMPLETE_V{i}').exists() for i in (1,2,3,4)):
+    marker = stream/'NAVIGATION_COMPLETE_V5'
+    if any((stream/f'NAVIGATION_COMPLETE_V{i}').exists() for i in (1,2,3,4,5)):
         raise ValueError('navigation must be prepared from a fresh map stage')
     template = native_template(native_data)
     triangles = collision(stream)
@@ -232,6 +297,7 @@ def prepare_navigation(stream: Path, native_data: Path, helper: Path, scratch: P
     scratch.mkdir(parents=True,exist_ok=True)
     for k,v in areas.items():
         np.save(scratch/(k+'.npy'),v)
+    waypoints = interaction_waypoints(stream)
     low, high = triangles.min(axis=1), triangles.max(axis=1)
     navigation, stats = {}, {}
     for path in sorted(p for p in stream.iterdir() if p.name.startswith('cSim_') and p.name.endswith('_high.xsf')):
@@ -239,15 +305,16 @@ def prepare_navigation(stream: Path, native_data: Path, helper: Path, scratch: P
         if not match:
             raise ValueError('unrecognized streaming cell name')
         data, counts = bake_cell(triangles,low,high,tuple(map(int,match.groups())),helper,scratch,
-                                 floors,roads,crossings,water,pavement)
+                                 floors,roads,crossings,water,pavement,waypoints=waypoints)
         if data:
             navigation[path.stem] = data
         stats[path.name] = counts
-        print(f"navigation: {path.name} polygons={counts['polygons']} forbidden={counts.get('forbidden_triangles',0)} roads={counts.get('road_quads',0)}", flush=True)
+        print(f"navigation: {path.name} polygons={counts['polygons']} forbidden={counts.get('forbidden_triangles',0)} roads={counts.get('road_quads',0)} waypoints={counts.get('waypoints_restored',0)}/{counts.get('waypoints',0)}", flush=True)
     if not navigation:
         raise ValueError('navigation bake produced no walkable cells')
     append_navigation(stream,navigation,template,stream_name)
-    result = dict(version=4,policy='water-roadways-crosswalks-v4' if classic else 'water-pavement-crosswalks-v4',cells=stats,
+    result = dict(version=5,interaction_waypoints=len(waypoints),
+                  reach_waypoints=int(waypoints[:,3].sum()),prop_carve_radius=.45,policy='water-roadways-crosswalks-v4' if classic else 'water-pavement-crosswalks-v4',cells=stats,
                   polygons=sum(s['polygons'] for s in stats.values()),
                   collision_triangles=len(triangles), forbidden_triangles=int((floors == 0).sum()),
                   road_quads=len(roads), crosswalk_triangles=len(crossings),water_triangles=len(water),
@@ -257,5 +324,5 @@ def prepare_navigation(stream: Path, native_data: Path, helper: Path, scratch: P
                   water_export_polygon_guard=True,
                   water_export_rejected_polygons=sum(s.get('water_export_rejected_polygons',0) for s in stats.values()))
     (stream/'navigation.json').write_bytes((json.dumps(result,indent=2)+'\n').encode('ascii'))
-    marker.write_bytes(f"NSV_NAVIGATION_V4\n{len(navigation)} {result['polygons']}\n".encode('ascii'))
+    marker.write_bytes(f"NSV_NAVIGATION_V5\n{len(navigation)} {result['polygons']}\n".encode('ascii'))
     return result

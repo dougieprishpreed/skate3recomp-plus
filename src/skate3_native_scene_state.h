@@ -456,6 +456,13 @@ inline std::atomic<uint64_t> g_lw_ctx_rescued{0};
 inline std::atomic<uint64_t> g_lw_stamped{0};
 inline std::atomic<uint64_t> g_lw_fade0{0};
 inline std::atomic<uint64_t> g_lw_gap_filled{0};
+// Character gap fills (LW + dyn, non-vehicle) and those served this tick's
+// packed pose (skate3_native_render_scene_fill_serve); 30 s pairing line.
+inline std::atomic<uint64_t> g_char_fills{0};
+inline std::atomic<uint64_t> g_char_fills_served{0};
+// Gap fills skipped because their owner switched part sets this frame
+// (skate3_native_render_scene_fill_skip_switch).
+inline std::atomic<uint64_t> g_char_fills_switched{0};
 // Authoritative caster-palette substitutions + per-ctx lighting-rows serves
 // (edge-of-view vehicles; see the stamp pass).
 inline std::atomic<uint64_t> g_lw_pal_sub{0};
@@ -501,6 +508,13 @@ struct CharRowsEnt {
   uint8_t fam = 0;  // donor family: the row layout is family-specific
 };
 inline std::unordered_map<uint32_t, CharRowsEnt> g_char_rows_cache_ent;
+// (LW entity << 8 | family) -> last validated rows of ANY part of that ped in that family (New San Van).
+// User, log 386 (capture actor_history_1_685397147427): a census guard flashed white during its startle
+// reaction; the capture shows his parts gap-filled/stand-in for 14-28 frames. A part new to the frame (a
+// level-of-detail or hand-prop part) on a capture-failed frame has no mesh/ctx/instance entry and fell to
+// the legacy empirical shading. Same-family rows of the same ped are the closest match.
+inline std::unordered_map<uint64_t, std::array<float, 72>> g_char_rows_cache_entfam;
+inline std::atomic<uint64_t> g_char_rows_entfam_served{0};
 inline std::atomic<uint64_t> g_char_rows_ent_served{0};
 inline std::atomic<uint64_t> g_char_rows_inst_served{0};
 // Items served authoritative pack palettes this frame / total (see
@@ -677,6 +691,51 @@ struct SplineDraw {
 inline std::vector<SplineDraw> g_frame_spline;  // guarded by g_2d_mutex
 inline std::vector<SplineDraw> g_scene_spline;
 inline std::atomic<uint64_t> g_draws_spline{0};
+// Contest crowd impostor billboards (Skate 3 crowdimposter_default; see crowd.hlsl): one 4-vertex
+// DrawVertices per crowd member. The guest VS is evaluated at capture (CaptureCrowdDraw) into two
+// world-space triangles of 40-byte vertices {float4 world (w = 1), float2 atlas uv, float4 fog}.
+struct CrowdDraw {
+  float verts[6 * 10];
+  float colorize_red[4];   // i_colorize_red (PS c0)
+  float colorize_blue[4];  // i_colorize_blue (PS c1)
+  uint32_t diffuse_fetch[6];  // fetch slot 3: the impostor atlas (i_diffuse)
+  uint32_t stencil_fetch[6];  // fetch slot 4: its coverage (i_stencil, .b = alpha)
+};
+inline std::vector<CrowdDraw> g_frame_crowd;  // guarded by g_2d_mutex
+inline std::vector<CrowdDraw> g_scene_crowd;
+// The game frames each crowd member's quad (i_matModelTarget, i_matTexture) to fit that frame's atlas image
+// (a raised arm shrinks the figure in its cell), so the quads must be drawn with the atlas image of the
+// SAME frame (log 441: quads from every frame over an image read back every 4th = twitchy scaling). Each
+// published crowd set keeps its guest frame (rex::graphics::GuestSwapsIssued() at capture); the native
+// draw takes the set whose frame matches the atlas copy's (AppResolveReadbackCopyInfo).
+struct CrowdFrame {
+  uint32_t guest_frame = 0;
+  std::vector<CrowdDraw> draws;
+};
+inline constexpr uint32_t kCrowdHistory = 8;
+inline CrowdFrame g_crowd_history[kCrowdHistory];  // guarded by g_2d_mutex, slot = guest_frame % 8
+inline uint32_t g_frame_crowd_guest_frame = 0;     // guarded by g_2d_mutex
+inline std::atomic<uint64_t> g_draws_crowd{0};
+// Particle effects (the game's lionREC particle pass, sub_82D9BEA0; see particle.hlsl): one quad-list
+// DrawVertices per effect type with live particles. CaptureParticleDraw expands each into world-space
+// triangles of 40-byte vertices {float4 world (w = 1), float2 uv, float4 colour} appended to one frame
+// list; a batch is one effect type's draw (its texture = fetch slot 0).
+struct ParticleBatch {
+  uint32_t first = 0;  // first vertex in the frame's vertex list
+  uint32_t count = 0;  // vertices (6 per particle)
+  uint32_t fetch[6] = {};
+};
+struct ParticleFrame {
+  std::vector<float> verts;  // 10 floats per vertex
+  std::vector<ParticleBatch> batches;
+  void clear() {
+    verts.clear();
+    batches.clear();
+  }
+};
+inline ParticleFrame g_frame_particles;  // guarded by g_2d_mutex
+inline ParticleFrame g_scene_particles;
+inline std::atomic<uint64_t> g_draws_particles{0};
 // Current guest shader objects and render-state shadow bank, for the 2D
 // recon recording (grouping the stream by shader / reading blend state).
 inline std::atomic<uint32_t> g_cur_ps_obj{0};

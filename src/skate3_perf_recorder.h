@@ -123,7 +123,8 @@ uint64_t ThreadCycles();
 void NameCurrentThread(const char* name);
 
 // Capture hotkey: dump the recent history now (plus a few seconds after).
-void RequestCapture();
+// reason names the trigger in the log and the capture (Home, a paint stall).
+void RequestCapture(const char* reason = "Home key");
 // Write a Home capture still waiting for its ~6 s window right away (the game
 // is closing), with the after-press window cut short, instead of losing it.
 void FlushPendingCapture();

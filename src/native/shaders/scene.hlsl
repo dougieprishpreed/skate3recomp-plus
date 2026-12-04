@@ -439,7 +439,11 @@ float4 ShadePixel(VSOut i) {
       // cloud layer; m_params[1] tint/saturation is identity (1,1,1,1) in
       // skater.bin), then MoveToLinearSpaceRGB. Same sampler/uv as the
       // gradient (S2 i_detail: wrap U, clamp V like i_diffuse).
-      float3 sky = max(albedo.rgb + detail_map.Sample(smp, i.uv).rgb - 0.5, 0.0);
+      // sky_gradient = lerp(luma, gradient, m_params[1].w) * m_params[1].xyz (overlay.w = saturation,
+      // misc.xzw = tint: Skate 2's per-area sky material; identity otherwise).
+      float3 grad = lerp(dot(albedo.rgb, float3(0.3, 0.59, 0.11)).xxx, albedo.rgb, overlay.w) *
+                    float3(misc.x, misc.z, misc.w);
+      float3 sky = max(grad + detail_map.Sample(smp, i.uv).rgb - 0.5, 0.0);
       lin = sky * sky;
     }
     float dotPL = saturate(dot(dome, mat_tint.xyz));

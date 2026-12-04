@@ -12,6 +12,20 @@
 // game's own teleport flow loads (or moves inside) New San Van. An entry's
 // optional `stream=` (the Skate 2 DLC maps) names the world stream to run in
 // BAM's place; a pick on another stream than the running one reloads.
+//
+// The same package adds playable characters (round 374): characters_marquee
+// records for Skate 3's marquee characters that have no playable record
+// (tools/build_nsv_dlc.py EXTRA_SKATERS), under the character select's Other
+// group ('ip', with Cuz and Reda) or, for Jake Brown, Alex Chalmers and Marc
+// Johnson, Pro Skaters ('pro_skaters'; the unlock check below would hide them
+// there too). The select screen (sub_8264D958) builds its
+// list (sub_825588A0) through a filter per tab, called with the
+// characters_marquee key in r3: 100 -> sub_8264D4C8 (a pro once unlocked, any
+// other character whose CABC362B1B05CA19 Bool is set: Cuz, Seb, the extras),
+// 200 -> sub_8264D6C8 (a pro or 'ip' character only once the unlock store
+// sub_82503AE0 holds the FNV-1 hash of its model name), 300 -> sub_8264D8B8
+// (the ambient skaters). Nothing ever unlocks the extras' names, so both
+// character filters pass them while skate3_extra_skaters is on.
 
 #include "generated/skate3_init.h"
 #include "native/skate3_native_guest_read.h"
@@ -21,10 +35,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rex/cvar.h>
@@ -33,6 +50,10 @@
 REXCVAR_DEFINE_BOOL(skate3_nsv_menu, true, "Skate 3",
                     "Load New San Van when one of its pause-menu Locations entries is chosen "
                     "(package from tools/build_nsv_dlc.py)");
+REXCVAR_DEFINE_BOOL(skate3_extra_skaters, true, "Skate 3",
+                    "List the extra playable characters the New San Van package adds (Marc Johnson, Jake "
+                    "Brown, Alex Chalmers, Big Black, Sammy, Mike) in the character select's Other section")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
 
@@ -46,6 +67,12 @@ struct Spawn {
   std::string stream = "BAM";  // Skate 2 world stream (DLC maps name theirs)
 };
 std::vector<Spawn> spawns;  // Loaded during Install before guest execution.
+// Every playable character the package adds (mods/skate2/extra_skaters.txt, written by tools/build_nsv_dlc.py:
+// the extras plus the peds), read at Install before guest execution; the unlock filter passes them.
+std::unordered_set<uint64_t> package_skaters;
+// Ped clothing tints (mods/skate2/ped_tints.txt): diffuse texture id -> red-mask rgba, blue-mask rgba. Filled at
+// Install, read-only afterwards (render threads).
+std::unordered_map<uint64_t, std::array<float, 8>> ped_tints;
 
 bool U64(uint8_t* base, uint32_t address, uint64_t& value) {
   if (address < 0x10000 || address > 0xfffffff7 ||
@@ -84,6 +111,31 @@ std::array<float, 3> Position(uint8_t* base, uint32_t matrix) {
 
 void skate3::nsv_menu::Install(const std::filesystem::path& app_root) {
   spawns.clear();
+  package_skaters.clear();
+  {
+    std::ifstream list(app_root / "mods" / "skate2" / "extra_skaters.txt");
+    std::string entry;
+    while (std::getline(list, entry)) {
+      if (entry.empty() || entry[0] == '#') continue;
+      package_skaters.insert(std::strtoull(entry.c_str(), nullptr, 16));
+    }
+    REXLOG_INFO("nsv-menu: {} playable characters listed by the package", package_skaters.size());
+  }
+  ped_tints.clear();
+  {
+    std::ifstream list(app_root / "mods" / "skate2" / "ped_tints.txt");
+    std::string line;
+    while (std::getline(list, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      std::istringstream fields(line.substr(0, line.find('#')));
+      std::string id;
+      std::array<float, 8> rgba{};
+      bool complete = static_cast<bool>(fields >> id);
+      for (float& v : rgba) complete = complete && static_cast<bool>(fields >> v);
+      if (complete) ped_tints[std::strtoull(id.c_str(), nullptr, 16)] = rgba;
+    }
+    REXLOG_INFO("nsv-menu: {} ped clothing tints listed by the package", ped_tints.size());
+  }
   const auto path = app_root / "mods" / "skate2" / "nsv_spawns.txt";
   std::ifstream in(path);
   if (!in) {
@@ -114,6 +166,49 @@ void skate3::nsv_menu::Install(const std::filesystem::path& app_root) {
     spawns.push_back(std::move(spawn));
   }
   REXLOG_INFO("nsv-menu: {} New San Van spawns from {}", spawns.size(), path.string());
+}
+
+namespace {
+// h64(model) of tools/build_nsv_dlc.py EXTRA_SKATERS (tools/test_extra_skaters.py checks they match).
+constexpr std::array<uint64_t, 6> kExtraSkaters{
+    0x1DBB21454C94A9C5ull,  // marc_johnson
+    0x576CBB5FB2964406ull,  // jake_brown
+    0x9B2C188B0F9C4913ull,  // alex_chalmers
+    0x0376A7B6E3AADC5Cull,  // big_black
+    0xD7AFD22C72BC07B0ull,  // sammy
+    0xE7B8ADCF0A6FAFEBull,  // mike_prop
+};
+
+bool PassExtraSkater(PPCContext& ctx, uint64_t key) {
+  if (ctx.r3.u32 != 0 || !REXCVAR_GET(skate3_extra_skaters) ||
+      (std::find(kExtraSkaters.begin(), kExtraSkaters.end(), key) == kExtraSkaters.end() &&
+       !package_skaters.contains(key)))
+    return false;
+  ctx.r3.u64 = 1;
+  return true;
+}
+}  // namespace
+
+bool skate3::nsv_menu::PedTint(uint64_t diffuse_texture, float red[4], float blue[4]) {
+  if (!REXCVAR_GET(skate3_extra_skaters)) return false;
+  const auto it = ped_tints.find(diffuse_texture);
+  if (it == ped_tints.end()) return false;
+  std::memcpy(red, it->second.data(), 4 * sizeof(float));
+  std::memcpy(blue, it->second.data() + 4, 4 * sizeof(float));
+  return true;
+}
+
+// Character select filters (see the top of this file): r3 = the characters_marquee key.
+extern "C" REX_FUNC(sub_8264D4C8) {
+  const uint64_t key = ctx.r3.u64;
+  __imp__sub_8264D4C8(ctx, base);
+  PassExtraSkater(ctx, key);
+}
+
+extern "C" REX_FUNC(sub_8264D6C8) {
+  const uint64_t key = ctx.r3.u64;
+  __imp__sub_8264D6C8(ctx, base);
+  PassExtraSkater(ctx, key);
 }
 
 extern "C" REX_FUNC(sub_828646E0) {
@@ -166,6 +261,85 @@ extern "C" REX_FUNC(sub_828646E0) {
                 "pos=({:.3f},{:.3f},{:.3f}) +40={:016X} +48={:016X} caller={:08X}",
                 world, locator, xyz[0], xyz[1], xyz[2], loaded, target, uint32_t(ctx.lr));
   }
-  if (have_world) skate3::world_loading::BeforeRetailTeleport(base, world, locator);
+  // The goals package's teleports (round 393). Their exits' matrices come with goals.txt (place=).
+  // (a) An exit on another Skate 2 stream (the Training Facility pair: Skate 2 loads its separate world
+  // 'trainingfacility' there): the same world change as a Locations-menu pick of that stream (ArmMenuSpawn: the
+  // stream armed, Downtown's template, a full reload, the career autosave held), placed at the exit's matrix;
+  // the teleport challenge's matrix (r6, copied into the reload message by sub_825582D0) is replaced.
+  // (b) An exit on this stream: the game's own locator lookup places the skater (r6); where it lands more than
+  // 5 m from the package's matrix (a lookup that found nothing), the package's matrix is used instead.
+  std::string teleport, exit_stream;
+  std::array<float, 16> place{};
+  const int package_exit =
+      have_world ? skate3::world_loading::PackageTeleportExit(locator, teleport, exit_stream, place) : 0;
+  const auto with_matrix = [&](auto& call, uint64_t key) {
+    // Key and matrix in an aligned scratch frame below the stack pointer, as the Locations pick above.
+    const uint32_t frame = (ctx.r1.u32 - 256) & ~15u;
+    const uint64_t key_be = __builtin_bswap64(key);
+    std::memcpy(base + frame + 80, &key_be, 8);
+    for (size_t i = 0; i < place.size(); ++i) {
+      uint32_t bits;
+      std::memcpy(&bits, &place[i], 4);
+      bits = __builtin_bswap32(bits);
+      std::memcpy(base + frame + 96 + i * 4, &bits, 4);
+    }
+    call.r1.u64 = frame;
+    call.r4.u64 = frame + 80;
+    call.r6.u64 = frame + 96;
+  };
+  if (package_exit == 2) {
+    uint64_t key = 0;
+    if (!skate3::world_loading::ArmMenuSpawn(base, teleport, exit_stream, key)) {
+      REXLOG_WARN("nsv-menu: teleport {} to '{}' on stream {} declined; the skater stays", teleport, locator,
+                  exit_stream);
+      return;
+    }
+    auto call = ctx;
+    with_matrix(call, key);
+    REXLOG_INFO("nsv-menu: teleport {} to '{}' on stream {} ({:.3f},{:.3f},{:.3f}) key={:016X}: a world change",
+                teleport, locator, exit_stream, place[12], place[13], place[14], key);
+    __imp__sub_828646E0(call, base);
+    return;
+  }
+  // (c) A Challenge Map start of a goal on another Skate 2 map (round 396: every map's goals are listed): the same
+  // world change into the goal's stream, placed at its start locator (goals.txt place=). TeleportAndStartChallenge
+  // marks the start before this call; the game starts the goal once the world has loaded, as for a goal in
+  // another Skate 3 district.
+  std::string goal, goal_stream;
+  if (have_world && skate3::world_loading::PackageGoalStartElsewhere(locator, goal, goal_stream, place)) {
+    uint64_t key = 0;
+    if (!skate3::world_loading::ArmMenuSpawn(base, goal, goal_stream, key)) {
+      REXLOG_WARN("nsv-menu: start of {} at '{}' on stream {} declined; the skater stays", goal, locator,
+                  goal_stream);
+      return;
+    }
+    auto call = ctx;
+    with_matrix(call, key);
+    REXLOG_INFO("nsv-menu: Challenge Map start of {} at '{}' on stream {} ({:.3f},{:.3f},{:.3f}) key={:016X}: a "
+                "world change",
+                goal, locator, goal_stream, place[12], place[13], place[14], key);
+    __imp__sub_828646E0(call, base);
+    return;
+  }
+  uint64_t use = world;
+  if (have_world) {
+    use = skate3::world_loading::BeforeRetailTeleport(base, world, locator);
+    if (use != world) {
+      const uint64_t be = __builtin_bswap64(use);
+      std::memcpy(base + ctx.r4.u32, &be, 8);  // the destination key the retail teleport compares with +40
+    }
+  }
+  if (package_exit == 1) {
+    const float dx = xyz[0] - place[12], dy = xyz[1] - place[13], dz = xyz[2] - place[14];
+    if (dx * dx + dy * dy + dz * dz > 25.f) {
+      REXLOG_WARN("nsv-menu: teleport {} exit '{}': the game's locator lookup gave ({:.3f},{:.3f},{:.3f}); "
+                  "placing at the package's ({:.3f},{:.3f},{:.3f})",
+                  teleport, locator, xyz[0], xyz[1], xyz[2], place[12], place[13], place[14]);
+      auto call = ctx;
+      with_matrix(call, use);
+      __imp__sub_828646E0(call, base);
+      return;
+    }
+  }
   __imp__sub_828646E0(ctx, base);
 }

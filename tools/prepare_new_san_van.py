@@ -225,6 +225,8 @@ def main():
         run('build_skate2_dlc_maps', '--source', args.dlc_source, '--root', stage,
             '--native-data', args.native_data, '--nav-baker', args.nav_baker,
             '--skate2-source', args.source, '--ocean-model', ocean)
+    if 'training_facility' in selected:
+        run('build_skate2_training_facility', '--source', args.source, '--root', stage)
     if 'audio' in selected:
         run('build_skate2_audio', '--skate2', args.source, '--native-data', args.native_data,
             '--dlc-source', args.dlc_source, '--root', stage)

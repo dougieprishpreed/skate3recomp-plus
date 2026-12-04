@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Port Skate 2's single-player Own the Spot goals into a New San Van goals package.
 
-Dev-only data pipeline (reports/log264_skate2_ots_port.md has the evidence).
+Data pipeline for the goals (reports/log264_skate2_ots_port.md has the evidence).
 Reads the user's original Skate 2 data and Skate 3's own data, both read only,
 and installs a separate DLC-style content package next to the New San Van menu
 package (tools/build_nsv_dlc.py), laid out like the retail Maloof Money Cup
@@ -68,6 +68,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import build_nsv_dlc as dlc                        # noqa: E402  verified vault/label/EB3 writers
 import skate2_goal_intros as intros                # noqa: E402  ICE scenes, resident archives
+import skate2_scene_anims as scene_anims           # noqa: E402  Skate 3 helper bones for Skate 2 skater anims
 import skate2_teleports as teleports              # noqa: E402  teleport trigger hulls, locator moves
 from attrib_vault import Vault as VaultReader     # noqa: E402
 from inspect_sfil import assets, dictionary       # noqa: E402
@@ -98,6 +99,52 @@ STAMP_BANK = 0xF28330A780B82E96
 STAMP_FRAMEWORK = 0x3B58AE2DDE869217
 S2_GROUP = 'ownthespot_shared_mlui'                   # Skate 2 single-player OTS parent
 S2_ONLINE_GROUP = 'spot_battle'
+# Skate 2 DLC map goals (reports/log268_skate2_dlc_goals.md). Each package carries its own vault
+# whose type groups are parented on base ChallengeCore groups; the goal records hold every value the
+# port reads. Package archive: (vault, single-player OTS group, online twin group, language pack).
+DLC_PACKS = {
+    'skate1_classic_xbox2.big': ('dlc_skate1_classic', 'dlc_ots_skate1_classic',
+                                 'dlc_spot_battle_ol_skate1_classic', 'SanVanClassic'),
+    'rob_fantasy_plaza_xbox2.big': ('dlc_rob_fantasy_plaza', 'dlc_ots_rob_fantasy_plaza',
+                                    'dlc_spot_battle_ol_rob_fantasy_plaza', 'DyrdekFantasy'),
+    # Round 393: the Maloof Money Cup's two contests (Maloof Pro Street / Pro Vert); it has no Own the Spot
+    # goals (no OTS or spot battle group: those names match nothing).
+    'maloof_money_cup_xbox2.big': ('dlc_maloof_money_cup', 'dlc_ots_maloof_money_cup',
+                                   'dlc_spot_battle_ol_maloof_money_cup', 'Maloof'),
+}
+# The last DLC's scene table and ICE database (scene_003 / ice_003) hold every base Skate 2 scene
+# plus every DLC's goal scenes (verified: base names are a subset).
+DLC_SCENE_PACK = ('maloof_money_cup_xbox2.big', 'data/scene/scene_003.bin', 'data/scene/ice_003.bin')
+A_FE_LOCATION = 0x6C814DB59F16EBD2                    # global data: the goal's map (fe_locations key)
+DLC_STREAMS = {0x320BD6ADBF316F59: 'DLC_Community_Center', 0x7FCE676E79B41E8E: 'DLC_Parkade',
+               0x88CEBBEA5193286D: 'DLC_School', 0x639D37AC3AA13914: 'DLC_MaloofMoneyCup',
+               0x9FA669CDDC8F5C6E: 'DLC_Rob_Fantasy_Plaza'}
+# The DLC Own the Spots ship no description (Skate 2 showed none) and no Reda line. Short lines in
+# the voice of Skate 3's own Own the Spot descriptions (ID_CHALLENGE_OTS_*_DESC), from each spot's
+# Skate 2 title and its intro flythrough.
+DLC_DESCRIPTIONS = {
+    'f_1x_41_ots_comm': 'Session the deck by the pool and kill it before anyone tells you to get out.',
+    'f_1x_42_ots_comm': 'Hubbas lining the walkway. Pick your line and own it.',
+    'f_1x_43_ots_comm': 'Plenty to hit under the canopy. Make the locals take notice.',
+    'f_1x_44_ots_comm': 'Rails everywhere you look. Hook up a line and own this spot.',
+    'f_1x_45_ots_comm': 'Wedges to hit and ledges to grind. Mix them up to own this spot.',
+    'f_1x_01_ots_parkaderoof_dlc': 'The top of the Parkade. Go claim the roof.',
+    'f_1x_02_ots_highhubba_dlc': 'The Hubba Hideout. Lock in and throw down something big to own it.',
+    'f_1x_03_ots_triplestair_dlc': 'The stairset on the way out. Huck it and own it.',
+    'f_1x_04_ots_funkyledge_dlc': 'This ledge has a mind of its own. Lock in and own it.',
+    'f_1x_05_ots_embcorner_dlc': 'The Clutch. Show this corner some love to own it.',
+    'f_1x_21_ots_sch_front_dlc': 'Right out front of Oliver Elementary. Show the schoolyard how it is done.',
+    'f_1x_22_ots_sch_fence_dlc': 'The schoolyard fence. Hit it with style to own this spot.',
+    'f_1x_23_ots_sch_lotledge_dlc': 'The ledge out by the lot. Lock in a grind and own it.',
+    'f_1x_24_ots_sch_halfpipe_dlc': "Nobody knows why there's a halfpipe at a school. Go big and own it anyway.",
+    'f_1x_25_ots_sch_bank_dlc': 'Lunch is over. Hit the bank with some speed and stomp something worth remembering.',
+    'f_2x_01_ots_rdfp': "Rob's plaza is wheelchair accessible, and so is your next banger. Own this spot.",
+    'f_2x_02_ots_rdfp': 'Ride right up to the edge of this corner and own it.',
+    'f_2x_03_ots_rdfp': 'Rails over the vents. Hit them with style to own this spot.',
+    'f_2x_04_ots_rdfp': "Bobby D's own streetsnake. Carve it up and own it.",
+    'f_2x_05_ots_rdfp': 'Go big and drop a load of tricks on this one to own it.',
+}
+DLC_DESCRIPTION_DEFAULT = 'Throw down your best and own this spot.'
 # Intro cutscenes (skate2_goal_intros.py): merged scene table and ICE database numbered above
 # every retail file (Play DLC = 006), Reda's lines registered like Maloof's (aud_bigfiles).
 SCENE_NUMBER = 50
@@ -116,6 +163,9 @@ AUDIO_COLLECTION = 'nsv_goals_audio'
 # nis 0, post 1, DLC 4 to 6; 3 is unused.
 AUDIO_SLOT = 3
 REDA = 40                                             # Skate 2 speaker id of Reda's cutscene lines
+EFFECT_SPEAKER = 99                                   # post-produced cutscene lines (effects, pro conversations)
+RENUMBER_FROM = 9000                                  # first number for a line renumbered off a Skate 3 one
+RESERVED_LINE = 7257                                  # the cutscene speech object special-cases this number
 A_AUD_FOLDER = 0x16CEC9E052A8B9BA                     # aud_bigfiles: English archive or DLC folder
 A_AUD_FRENCH = 0x08CD09BE8454C028                     # French archive (base banks only)
 A_AUD_GERMAN = 0x533AB8B141F52ECB                     # German archive (base banks only)
@@ -133,6 +183,12 @@ A_AUD_SLOT = 0x3C336B8972F26C0F                       # Int32 slot
 # Van world coordinates (x, y, z); facing is an (x, z) direction.
 TELEPORT_GROUP = 'nsv_teleports'
 TELEPORT_ARENA = 'DIST_Waterfr_[0xe727c0a5617e429c].rx2'
+# Goals whose start group is only in their own hull take the place of an unused test goal's global locator
+# group (it must have child records, as every working goal start does). Skate 2 source -> donor group.
+GUARDED_FILM_RADIUS = 60.0   # m from a no-skate zone patrol waypoint to a film's start: the film keeps its guards
+LOCATOR_DONORS = {
+    'm_6a_01_follow_spillway': 'corex_spotfilm01_challengelocator01',   # Old Town arena; corex films unused
+}
 A_TELEPORT_TRIGGER = 0xDA9330F647B19DF2               # TeleporterTrigger (tTriggerVolumeInstanceID)
 A_TELEPORT_EXIT = 0xE7D448870EC1A6E9                  # TeleportExitLocation (tWorldLocationID array)
 # Global data bool (name unknown; 'default' true, the 'teleports' and goal groups false). True makes
@@ -160,6 +216,41 @@ TELEPORTS = (
          exit_facing=(0.0, 1.0)),
 )
 TELEPORT_BOX = (1.5, 3.0)                             # trigger half width, height
+# Skate 2's own teleports (round 393), all on the BAM stream: the stadium interior (Skate 2's 'BigEvent' area, z
+# about -2000; the Locations menu's 'Stadium' spawns inside it) is part of New San Van's map. Each keeps Skate 2's
+# trigger volume, start locator (Location) and exit locator(s) (TeleportExitLocation; the ramp elevators list four:
+# Skate 3's own teleports all list one, so which one Skate 3 picks is for the game test). Enter Stadium's trigger
+# (00068E1E) is in the world (BAM cell cSim_500_1300): the hull its record names does not exist in Skate 2's data.
+# The Training Facility pair (m_08_01): Skate 2's interior is a separate world ('trainingfacility', the enter
+# teleport's exit World) installed as its own stream (tools/build_skate2_training_facility.py): the enter
+# teleport (trigger at the Old Town door) leads to that stream (to=), the exit teleport runs on it (stream=).
+# Their records name the Location on the ARRIVAL side (the enter teleport's inside the facility, the exit's at
+# the Old Town door); Skate 3 marks a teleport at its Location (AddLocationIndicator) and streams it in with
+# that locator group, so each takes the locator inside its own trigger volume (location=; the build checks that
+# every Location lies within TRIGGER_REACH of its trigger volume). Skate 2 names the enter record '_out' and
+# the exit record '_in'.
+TF_STREAM = 'DIST_TrainingFacility_Online'
+S2_TELEPORTS = (
+    ('nsv_tp_3b02_stadium_enter', 'c_3b_02_teleport_stadium_out', {}),
+    ('nsv_tp_3b01_stadium_exit', 'c_3b_01_teleport_stadium_in', {}),
+    ('nsv_tp_3b01_stadium_ramps', 'c_3b_01_teleport_stadium_ramps', {}),
+    # Both records name one Skate 2 hull holding both volumes; it ships once (hull=): two copies shared catalog
+    # cell 9C04E4AC796106AA, and after a Training Facility visit the stadium exit hull's global cell was asked
+    # for as 'd:\ata\content\missions\...' over and over (round 395, log 486).
+    ('nsv_tp_0801_tf_enter', 'm_08_01_teleport_trainingfacility_out',
+     dict(to=TF_STREAM, location='m_08_01_teleport_trainingfacility_in_locator02', hull='nsv_tp_0801_trainingfacility')),
+    # to='BAM': its exits are on New San Van's map; without it they would be read as on its own stream (round 394,
+    # log 484: the exit teleport stayed inside the Training Facility stream and dropped the skater into the void).
+    ('nsv_tp_0801_tf_exit', 'm_08_01_teleport_trainingfacility_in',
+     dict(stream=TF_STREAM, to='BAM', location='m_08_01_teleport_trainingfacility_out_locator02',
+          hull='nsv_tp_0801_trainingfacility')),
+)
+TRIGGER_REACH = 10.0                                  # m from a teleport's Location to its trigger volume
+A_EXIT_TITLES = 0x5DD5216D8B5F5B69                   # TeleportExitTitles (challenge_local_data, EA::Reflection::Text[])
+# The teleport state graph's popup for a teleport with several exits (wait_for_confirmation: Count > 1 ->
+# FrontEnd.ShowGenericAttributePopup('ID_TELEPORT_STADIUM_RAMPS_DESC', TeleportExitTitles)). Skate 3 keeps the
+# script but neither the text nor any record with TeleportExitTitles.
+EXIT_POPUP_LABEL = 'ID_TELEPORT_STADIUM_RAMPS_DESC'
 EXCLUDE = {
     'ots_test01': 'Skate 2 test goal (borrows test_spot_photo01 locators; no world data of its own)',
     'f_1a_25_ots_dlc01_load': 'Skate 2 DLC goal (Community Centre map); its locator and hull are not '
@@ -195,6 +286,7 @@ A_LOCAL_9DDC = 0x9DDC567540219ACC      # local main bool; Maloof keeps it on its
 A_LOCAL_C961 = 0xC961A236FC566532      # local main text (team indication message)
 A_LOCAL_5A37 = 0x5A3736171601C40C      # local main killed-it effect
 A_ACTIVATION = 0xD7332063BE5CC0EB      # objective trigger activation mode
+A_OBJ_DEF = 0xE13D9C326E4D98D5         # objective: tObjectiveDefinition (+0 Lua condition text)
 
 # Fixed sizes of non-array data blobs (each checked against its retail span in Source.entry_value).
 TYPE_SIZE = {
@@ -217,6 +309,10 @@ TYPE_LIST = list(TYPE_SIZE) + [f'Attrib::Gen::ClassRefSpec_{c}' for c in CLASS_R
     'Sk8::Challenge::eChallengeTypes', 'Sk8::HUD::eHUDComponent']
 T = {name: h64(name) for name in TYPE_LIST}
 TYPE_NAMES = {k: v for v, k in T.items()}
+# Unnamed race course types (sizes the same in every Skate 3 race vault; skate2_race_goals.COURSE_DEFAULTS):
+# challenge_race_heats AIPaths = 200 path-name pointers + mode word (1 = no filter) + word; gates RibbonInstance =
+# two {class, collection, cache} references.
+TYPE_SIZE.update({'#9467f48a66d76556': 808, '#4044cbb651821f93': 48})
 
 
 def align(n, a):
@@ -290,6 +386,22 @@ def eb0009_locators(arena):
             out.append(('R', _cstr(arena, o + struct.unpack_from('>I', arena, r + 0x60)[0]),
                         _cstr(arena, o + struct.unpack_from('>I', arena, r + 0x64)[0]),
                         struct.unpack_from('>16f', arena, r)))
+    return out
+
+
+def spawn_points(locs):
+    """Where Skate 3's location teleport (sub_828646E0, matrix by name hash) puts the skater for each locator
+    group of eb0009_locators: the group's first record ('<group>::<spawn>'), else the group itself. Log 490: the
+    Challenge Map teleports landed on Alphabet S.K.A.T.E.'s spawnpoint01 (2.2 m from its group), Waterfront
+    S.K.A.T.E.'s spawn_1 and Rob's rdfp_04 spawn01; Library S.K.A.T.E.'s group has no record and was used as is."""
+    first = {}
+    for k, n, _, m in locs:
+        if k == 'R' and '::' in n:
+            first.setdefault(n.split('::', 1)[0], [float(v) for v in m])
+    out = {}
+    for k, n, _, m in locs:
+        if k == 'G':
+            out.setdefault(n, first.get(n, [float(v) for v in m]))
     return out
 
 
@@ -368,6 +480,9 @@ class Source:
     def string(self, at):
         return _cstr(self.bin, at)
 
+    def entry_string(self, e):
+        return self.string(e.target)
+
     def span(self, at):
         return self.bounds[bisect.bisect_right(self.bounds, at)] - at
 
@@ -422,12 +537,37 @@ class Source:
             out.append((e.key, e.type, e.flags, value))
         if set_:
             raise KeyError(f'{self.label}: {cls}/{coll} lacks attributes {[hex(k) for k in set_]}')
+        # An added attribute the record already has would be a second entry under the same key, read after the
+        # first (round 394: the S.K.A.T.E. games' RequiredChallengeHull): set_ replaces, add only adds new keys.
+        present = {key for key, *_ in out}
+        if clash := [hex(a[0]) for a in add if a[0] in present]:
+            raise KeyError(f'{self.label}: {cls}/{coll} already has added attributes {clash}; use set_')
         out += list(add)
         layout = None
         if r.layout is not None:
             layout = self.blob(r.layout, min(8, self.span(r.layout)))
         name = cls if isinstance(cls, str) else CLASS_NAMES[cls]
         return Rec(name, new_coll, parent, out, layout, layout_types, f'{self.label}:{name}/{coll}')
+
+
+class VaultChain:
+    """A Skate 2 DLC package's vault in front of the base ChallengeCore (round 393: the DLC contests). The DLC's
+    groups inherit from base groups (dlc_contest_besttrick_skate1_classic <- contest_besttrick), so records
+    resolve in the DLC first, then the base; an entry's value and strings come from the vault holding it."""
+
+    def __init__(self, top, base):
+        self.top, self.base, self.label = top, base, top.label
+        self.records = {**base.records, **top.records}
+        self._owner = {id(e): v for v in (base, top) for r in v.records.values() for e in r.entries}
+
+    def owner(self, e):
+        return self._owner[id(e)]
+
+    def entry_value(self, e):
+        return self.owner(e).entry_value(e)
+
+    def entry_string(self, e):
+        return self.owner(e).string(e.target)
 
 
 def vault_pair(files, stem, label):
@@ -500,6 +640,57 @@ def intro_event(template, scene):
     return ('blob', Blob(template.raw, [(12, scene), (16, '')]))
 
 
+# Presentation events (IntroPresentationEvents and the other *PresentationEvents lists). Skate 2 stores each
+# as 12 bytes {type, string, string}, Skate 3 as 16 {type, string, string, 0}; both games' presentation
+# players add a list's events to one group in order and play them in turn (contest_shared: AddPresentationEvent
+# per event, then StartPresentation). The types the port carries mean the same in both games (Skate 3's
+# hom_indu_01 intro: {5 'HOM_indu_01_sp'}, {4 '5'}, {20 '', 'ID_CHALLENGE_HOM_INDU_01_TIP_01'}; Skate 2's
+# m_2a_01: {5 '09_Shut_Down_of_SanVan'}, {4 '0.5'}, {5 'photo_in_m_2a_01_security_jerks'}).
+EVENT_WAIT, EVENT_SCENE, EVENT_TIP = 4, 5, 20      # wait <seconds>; play scene <name>; show tip <icon>, <label>
+# Type 21 takes no strings in either game (Skate 2: 105 events, first in m_1a_01_goto_slappys_ollie's {21}, {4 '1'},
+# {19 '3.5' 'highlight_generic_left'}; Skate 3: 142, otl_indu_03_list_01). The two enums agree through 23: 19
+# {'3', 'highlight_generic_front'}, 20 {'', tip label} and 23 {completion label} carry the same strings in both
+# (Skate 3's goto_ind_01 shows Skate 2's 'ID_CHALLENGE_M_2C_05_GOTO_FIND_POOL_COMPLETE' with 23); they part
+# from 31 on (Skate 2's 33 {'permission_pool_gate', 'Open'} is Skate 3's 31 {'unlock_ind_01', 'Unlocked'}).
+# Round 393: the Maloof Pro Vert's second round starts with one.
+EVENT_NO_ARGS_21 = 21
+PORTED_EVENTS = (EVENT_WAIT, EVENT_SCENE, EVENT_TIP, EVENT_NO_ARGS_21)
+
+
+def presentation_events(blob, what=''):
+    """[(type, first string, second string)] of a Skate 2 presentation event list (None: no list). Raises on
+    an event type the port does not carry, so no event is ever dropped unseen."""
+    if blob is None:
+        return None
+    count, _, size = struct.unpack_from('>HHH', blob.raw)
+    if count and size != 12:
+        raise ValueError(f'{what}: Skate 2 presentation events of {size} bytes')
+    ptrs = dict(blob.ptrs)
+    out = []
+    for i in range(count):
+        at = 8 + 12 * i
+        kind = struct.unpack_from('>I', blob.raw, at)[0]
+        if kind not in PORTED_EVENTS:
+            raise ValueError(f'{what}: presentation event type {kind} is not ported')
+        out.append((kind, ptrs.get(at + 4, ''), ptrs.get(at + 8, '')))
+    return out
+
+
+def events_blob(events):
+    """Skate 3's 16-byte presentation event list holding events [(type, string, string)]."""
+    raw = struct.pack('>HHHH', len(events), len(events), 16, 0) + b''.join(
+        struct.pack('>4I', kind, 0, 0, 0) for kind, _, _ in events)
+    ptrs = []
+    for i, (_, first, second) in enumerate(events):
+        ptrs += [(8 + 16 * i + 4, first), (8 + 16 * i + 8, second)]
+    return ('blob', Blob(raw, ptrs))
+
+
+def event_scenes(events):
+    """The scenes an event list plays, in order."""
+    return [first for kind, first, _ in events or () if kind == EVENT_SCENE]
+
+
 def audio_record(collections):
     """aud_bigfiles record for the package's cutscene lines, shaped like Maloof's DLC record.
 
@@ -541,6 +732,11 @@ class Goal:
     notes: list = field(default_factory=list)
     intro: str = ''                                 # Skate 2 intro scene (IntroPresentationEvents)
     props_sources: list = field(default_factory=list)   # Skate 2 props hulls of the online twin
+    objective_lua: str = ''                         # Skate 2 objective _0 condition, IDs as strings
+    objective_volumes: list = field(default_factory=list)  # volume IDs that condition names
+    stream: str = 'BAM'                             # Skate 2 world stream the goal belongs to
+    dlc: str = ''                                   # DLC package archive ('' = base Skate 2)
+    missions: dict = field(default=None, repr=False)   # mission hull files of the goal's source
 
     @property
     def props(self):
@@ -570,6 +766,13 @@ def goal_name(source):
     longest is 29, so the full Skate 2 name (up to 39 characters with the prefix) is not used.
     """
     parts = source.split('_')
+    if parts[0] == 'f' and parts[1] in ('1x', '2x') and parts[3] == 'ots':
+        # DLC: f_1x_41_ots_comm -> nsv_ots_1x41_comm, f_1x_23_ots_sch_lotledge_dlc -> nsv_ots_1x23_sch_lotledge.
+        tail = parts[4:-1] if parts[-1].lower() == 'dlc' else parts[4:]
+        name = PREFIX + parts[1] + parts[2] + ''.join('_' + p for p in tail)
+        if len(name) > HULL_NAME_MAX:
+            raise ValueError(f'{name}: longer than {HULL_NAME_MAX} characters')
+        return name
     if parts[:2] != ['f', '1a'] or parts[3] != 'ots':
         raise ValueError(f'unexpected Skate 2 Own the Spot name {source}')
     name = PREFIX + '_'.join(parts[2:3] + parts[4:-1 if parts[-1] == 'sp' else None])
@@ -578,8 +781,12 @@ def goal_name(source):
     return name
 
 
-def s2_goals(s2, missions, misc):
-    """Every Skate 2 single-player Own the Spot goal and its world data, resolved."""
+def s2_goals(s2, missions, misc, group_name=S2_GROUP, online_group=S2_ONLINE_GROUP, dlc=''):
+    """Every Skate 2 single-player Own the Spot goal and its world data, resolved.
+
+    dlc: a DLC package (its vault s2, mission hulls, group names). Its Parkade and School goals have
+    no hull (their volumes are in the DLC world stream) and no DLC goal ships stream/boundary XML:
+    both are left empty here and supplied by build_package."""
     names = {}
     for (cls, coll), r in s2.records.items():
         for e in r.entries:
@@ -615,11 +822,11 @@ def s2_goals(s2, missions, misc):
             out.append(s2.string(t) if t is not None else '')
         return out
 
-    group = h64(S2_GROUP)
+    group = h64(group_name)
     online_by_volume = {}
     online_hulls = {}
     for (cls, coll), r in s2.records.items():
-        if cls != CH or not any(p.collection == h64(S2_ONLINE_GROUP) for p in chain(CH, r.parent)):
+        if cls != CH or not any(p.collection == h64(online_group) for p in chain(CH, r.parent)):
             continue
         for key in (h64('OTSScoringBoundary'), h64('ScoringBoundary'), h64('OTSTriggerBoundary')):
             e = attr(CH, coll, key, inherit=False)
@@ -642,7 +849,9 @@ def s2_goals(s2, missions, misc):
         hulls = sorted(set(string_array(hull_entry, 4, 0))) if hull_entry else []
         # Hull-less Skate 2 goals use the mission collection named after the goal.
         candidates = hulls or [source[:-3] if source.endswith('_sp') else source]
-        if len(candidates) != 1 or candidates[0] not in hulls_present:
+        if dlc and not hulls and candidates[0] not in hulls_present:
+            candidates = ['']                       # volumes live in the DLC world stream
+        elif len(candidates) != 1 or candidates[0] not in hulls_present:
             raise ValueError(f'{source}: unresolved mission hull {candidates}')
         location = s2.string(attr(GD, coll, h64('Location')).target)
         vis = attr(CH, coll, h64('VisualIndicators'))
@@ -664,17 +873,29 @@ def s2_goals(s2, missions, misc):
         # Prefer the online twin scoring in this goal's scoring volume, then the hull's own name.
         twins = sorted(set(online_by_volume.get(score[0], [])))
         goal.twins = twins
-        for name in twins + [goal.hull_source, goal.hull_source + '_ol']:
+        goal.missions, goal.dlc = missions, dlc
+        if dlc:
+            fe = attr(GD, coll, A_FE_LOCATION, inherit=False)
+            key = struct.unpack_from('>Q', s2.bin, fe.target + 8)[0] if fe and fe.target is not None else None
+            if key not in DLC_STREAMS:
+                raise ValueError(f'{source}: unknown DLC map {key}')
+            goal.stream = DLC_STREAMS[key]
+        for name in ([] if dlc else twins + [goal.hull_source, goal.hull_source + '_ol']):
             if f'data/stream/{name}.xml' in misc and f'data/boundary/{name}.xml' in misc:
                 goal.stream_source = name
                 break
         else:
-            raise ValueError(f'{source}: no stream/boundary XML (twins {twins})')
+            if not dlc:
+                raise ValueError(f'{source}: no stream/boundary XML (twins {twins})')
         # Props: the online twin requires a second hull with the spot's movable objects (the
         # Poop Deck sun lounger, the Lilypads benches...). The single-player record leaves it out
         # (the boat pool's lists its main hull twice where the twin names the props), so the
         # Poop Deck gap could not be cleared (log 345). Load the twin's props with the goal.
         props = {h for t in twins for h in online_hulls.get(t, []) if h.endswith(('_props', '_prop'))}
+        if props - hulls_present and dlc:
+            # The DLC online twins name hulls no package ships (reports/log268_skate2_dlc_goals.md).
+            goal.notes.append(f'online props hull(s) {sorted(props - hulls_present)} absent from the DLC package')
+            props &= hulls_present
         if props - hulls_present:
             raise ValueError(f'{source}: props hull(s) {sorted(props - hulls_present)} missing')
         goal.props_sources = sorted(props - set(PROPS_SKIP))
@@ -685,8 +906,40 @@ def s2_goals(s2, missions, misc):
                 struct.unpack_from('>I', s2.bin, intro.target + 8)[0] != 5:
             raise ValueError(f'{source}: unexpected intro presentation events')
         goal.intro = s2.string(s2.v.pointers[('bin', intro.target + 12)])
+        goal.objective_lua, goal.objective_volumes = objective_condition(s2, source)
         goals.append(goal)
     return goals, excluded
+
+
+def objective_condition(s2, source):
+    """The Skate 2 goal's own-it condition (objective <source>_0, tObjectiveDefinition +0), with every
+    ObjectiveTrigger.EnteredVolume ID written as a string the way Skate 3's objectives write them
+    (a Lua number cannot hold every 64-bit ID). The Skate 3 ots_dwtn_01_0 objective the records are cloned
+    from names Downtown's ots_dwtn_01 spot volume; kept, no Skate 2 line ever counted (log 360: the
+    h_<group>_Obj_0 condition never met)."""
+    import re
+    rec = s2.records.get((OBJ, h64(source + '_0')))
+    entry = next((e for e in rec.entries if e.key == A_OBJ_DEF), None) if rec else None
+    if entry is None:
+        raise ValueError(f'{source}: Skate 2 objective {source}_0 has no condition')
+    kind, blob = s2.entry_value(entry)
+    text = dict(blob.ptrs).get(0, '') if kind == 'blob' else ''
+    ids = [int(v) for v in re.findall(r'EnteredVolume\(\s*"?(\d+)"?\s*[,)]', text)]
+    if not ids or 'ObjectiveTrigger.EnteredVolume' not in text:
+        raise ValueError(f'{source}_0: unexpected condition {text!r}')
+
+    # Each call becomes "entered the spot during the line, or is in it": after a line resets, Skate 3's
+    # objective lists only the challenge boundaries again, so a spot volume the skater never leaves (Skate
+    # 2's Lilypads box covers every pad) stopped counting; only the pad on its edge scored (user, log 361).
+    # Some Skate 2 goals pass the ID alone; every Skate 3 objective passes a debug name too.
+    def both(m):
+        vid, name = m.group(1), m.group(2) or f'{source}|{int(m.group(1)):#018x}'
+        args = f'"{vid}", "{name}"'
+        return f'(ObjectiveTrigger.EnteredVolume({args}) or ObjectiveTrigger.IsInVolume({args}))'
+    text = re.sub(r'ObjectiveTrigger\.EnteredVolume\(\s*"?(\d+)"?\s*(?:,\s*"([^"]*)"\s*)?\)', both, text)
+    if re.search(r'Volume\(\s*\d', text) or text.count('IsInVolume') != len(ids):
+        raise ValueError(f'{source}_0: unexpected condition after rewriting {text!r}')
+    return text, ids
 
 
 # ---- records ------------------------------------------------------------------------------
@@ -749,7 +1002,7 @@ def build_records(main, framework, local_template, goals):
             A_OWN_GROUP: refspec_array([('challenge_objectives_group', n + '_0')]),
             h64('OTSTriggerBoundary'): trigger(*g.trigger),
             A_KILL_REWARD: reward(kill_reward),
-            A_HULLS: hull_array([n] + g.props),
+            A_HULLS: hull_array(([n] if g.hull_source else []) + g.props),
             h64('SetManualAndWalkAsConnector'): v_int(0),     # Skate 2 OTS: false
             h64('Title'): v_str(g.title),
             h64('World'): world_ref(WORLD_KEY)}, add=add))
@@ -760,7 +1013,8 @@ def build_records(main, framework, local_template, goals):
                 h64('PointRequirement'): v_int(points)}))
         bank.append(main.clone('challenge_objective', 'ots_dwtn_01', n, h64(TG), set_={h64('Name'): v_str(n)}))
         bank.append(main.clone('challenge_objective', 'ots_dwtn_01_0', n + '_0', h64(n),
-                               set_={h64('Name'): v_str(n + '_0')}))
+                               set_={h64('Name'): v_str(n + '_0'),
+                                     A_OBJ_DEF: objective_definition(main, g.objective_lua)}))
         set_local = {A_SCORE_VOLUME: trigger(*g.scoring), h64('OTSScoringBoundary'): trigger(*g.scoring),
                      h64('StartLocation'): v_str(g.location),
                      h64('IntroPresentationEvents'): intro_event(intro_template, g.intro)}
@@ -772,6 +1026,75 @@ def build_records(main, framework, local_template, goals):
         locals_[n] = local_template.clone('challenge_local_data', 'ots_dwtn_01', n, h64(TG),
                                           set_=set_local, drop=drop)
     return bank, fw, locals_
+
+
+A_DMO_RESET = 0x915C7BF8B06D5A58       # Sk8::Challenge::tDMOResetInfo: the boundaries whose movable objects reset
+
+
+def port_dmo_reset(main, s2, bank, goals):
+    """Skate 2's tDMOResetInfo onto each goal's global data (user, log 411: Projects Picnic's quarter pipe spun in
+    place against a tent leg, two ramps inside each other at round start). Skate 2 keeps it on 33 challenges
+    (every best trick and bowl contest, both demos, Navarrette's and Appleyard's challenges, Spillway, three
+    pool/cover photos, the spot films, Carroll and Koston's S.K.A.T.E., Fabio's race, two Hall of Meat goals):
+    one boundary volume per round whose movable objects (DMOs) the game resets. Skate 3 keeps the same type on
+    its own goals' global data (street_dwtn_01: its challenge boundary); the builders dropped the template's
+    (Downtown's boundary) and never carried Skate 2's, so no goal of the package reset its props. Same layout in
+    both games: count, capacity, element size 0x18; elements (flag, volume instance id)."""
+    names = {}
+    for (cls, coll), r in s2.records.items():
+        if cls != CH:
+            continue
+        e = next((e for e in r.entries if e.key == h64('Name') and e.target is not None), None)
+        if e is not None:
+            try:
+                names[s2.entry_value(e)[1]] = coll
+            except ValueError:
+                pass
+    template = next(e for e in main.record(GD, 'street_dwtn_01').entries if e.key == A_DMO_RESET)
+    gd = {r.coll: r for r in bank if r.cls == 'challenge_global_data'}
+    for g in goals:
+        coll = names.get(getattr(g, 'source', None))
+        rec = gd.get(g.name)
+        if coll is None or rec is None:
+            continue
+        value, r = None, s2.records[(CH, coll)]
+        while r is not None and value is None:
+            e = next((e for e in r.entries if e.key == A_DMO_RESET), None)
+            if e is not None and e.target is not None:
+                value = s2.entry_value(e)
+            r = s2.records.get((CH, r.parent)) if r.parent else None
+        if value is None:
+            continue
+        # Mode per element (+0): 0 resets the boundary's movable objects (sub_8255EA68: [556] vt+24), 1 and 2
+        # take them out (vt+36; 2 keeps them to restore at the end), 3 (GvR) none of those. Skate 2's and
+        # Skate 3's handlers are the same code (S2 824B0808/0970/0C30). Log 412 (user): with the contests'
+        # mode 1 ported, Projects Picnic's own props were gone too (every movable object in the boundary),
+        # though Skate 3's own mode-1 demo keeps its hull's 15. Until that difference is found only mode-0
+        # elements are ported (Slappy's and Spillway's follow-the-leaders, w_3b_01, Dill and Dyrdek's film,
+        # the cover photo).
+        raw, ptrs = bytes(value[1].raw), dict(value[1].ptrs)
+        count, _, size = struct.unpack_from('>HHH', raw)
+        keep = [i for i in range(count) if struct.unpack_from('>I', raw, 8 + size * i)[0] == 0]
+        if not keep:
+            continue
+        out, out_ptrs = bytearray(struct.pack('>HHHH', len(keep), len(keep), size, 0)), []
+        for j, i in enumerate(keep):
+            out += raw[8 + size * i:8 + size * (i + 1)]
+            out_ptrs += [(8 + size * j + (o - 8 - size * i), s) for o, s in ptrs.items()
+                         if 8 + size * i <= o < 8 + size * (i + 1)]
+        rec.entries = [x for x in rec.entries if x[0] != A_DMO_RESET] + [
+            (A_DMO_RESET, template.type, template.flags, ('blob', Blob(bytes(out), out_ptrs)))]
+        if isinstance(getattr(g, 'notes', None), list):
+            g.notes.append(f"Skate 2 DMO reset (mode 0) boundaries: {[s for _, s in out_ptrs if s]}")
+
+
+def objective_definition(main, lua):
+    """Skate 3's ots_dwtn_01_0 tObjectiveDefinition with its condition text (+0) replaced."""
+    entry = next(e for e in main.record('challenge_objective', 'ots_dwtn_01_0').entries if e.key == A_OBJ_DEF)
+    kind, blob = main.entry_value(entry)
+    if kind != 'blob' or 0 not in dict(blob.ptrs):
+        raise ValueError('ots_dwtn_01_0: unexpected objective definition')
+    return ('blob', Blob(blob.raw, [(o, lua if o == 0 else s) for o, s in blob.ptrs]))
 
 
 def write_vault(name, records, stamp):
@@ -860,7 +1183,7 @@ def shorten(text, cap):
     return text[:cuts[-1]] if cuts else text
 
 
-def goal_texts(goals, misc_boot, cap):
+def goal_texts(goals, misc_boot, cap, dlc_packs=None):
     """{language: {label: text}}: Skate 2's own title and Reda's spot intro line(s) as description.
 
     European languages from Skate 2's Global tables (English where a line is missing), cut at a
@@ -873,15 +1196,26 @@ def goal_texts(goals, misc_boot, cap):
         tables[lang] = read_label_table(misc_boot[path])
     texts = {lang: {} for lang in dlc.LANGUAGES}
     en = tables['English']
+    dlc_tables = {}
+    for archive, p in (dlc_packs or {}).items():
+        pack = p['lang_pack']
+        dlc_tables[archive] = {lang: read_label_table(p['languages'][
+            f'data/fe/languages/{lang.lower()}/LANGUAGE_{lang}_{pack}_skate2ng-dlc_{pack}.BIN'])
+            for lang in EUROPEAN}
     for g in goals:
         nis = [f'ID_NISSUBTITLE_F_1A_{g.nis_number:02d}_OTS_{k:02d}' for k in (1, 2)]
         for lang in EUROPEAN:
-            t = tables[lang]
+            t = dlc_tables[g.dlc][lang] if g.dlc else tables[lang]
+            t_en = dlc_tables[g.dlc]['English'] if g.dlc else en
 
             def text(label):
-                return t.get(dlc.label_id(label)) or en.get(dlc.label_id(label)) or b''
+                return t.get(dlc.label_id(label)) or t_en.get(dlc.label_id(label)) or b''
             title = text(g.title_label)
-            desc = shorten(b' '.join(text(label) for label in nis if text(label)), cap)
+            if g.dlc:
+                # No DLC goal has a description or a Reda line (DLC_DESCRIPTIONS, English everywhere).
+                desc = DLC_DESCRIPTIONS.get(g.source, DLC_DESCRIPTION_DEFAULT).encode('latin1')
+            else:
+                desc = shorten(b' '.join(text(label) for label in nis if text(label)), cap)
             if not title or not desc:
                 raise ValueError(f'{g.source}: missing {lang} text')
             if len(desc) > cap:
@@ -986,9 +1320,169 @@ def build_teleports(main, framework, s2_missions, arena_data, s2_boot):
                            title=labels['English'][title].decode('latin1'), hull=n, source_hull=t['source_hull'],
                            volume_id=f'{volume_id:016X}', trigger_box=[list(lo), list(hi)],
                            start_locator=t['start_locator'], start=list(t['start']),
-                           exit_locator=t['exit_locator'], exit=list(t['exit']), world=f'{WORLD_KEY:016X}'))
+                           exit_locator=t['exit_locator'], exit=list(t['exit']),
+                           exit_matrix=[float(v) for v in moves[t['exit_locator']]], world=f'{WORLD_KEY:016X}'))
     moved = teleports.move_locator_groups(arena_data, moves)
     return bank, fw, locals_, files, moved, labels, report
+
+
+def trigger_volume_box(xsf, volume_id):
+    """(lo, hi) of trigger volume volume_id in a hull's cSim_Global (the 0xF0-byte volume: id at +0xC8,
+    bounds at +0x50 / +0x60)."""
+    for _, _, (arena, _) in assets(xsf):
+        at = bytes(arena).find(struct.pack('>Q', volume_id))
+        if at >= 0xC8:
+            v = at - 0xC8
+            return (struct.unpack_from('>3f', arena, v + 0x50), struct.unpack_from('>3f', arena, v + 0x60))
+    raise ValueError(f'trigger volume {volume_id:016X} not in the hull')
+
+
+def box_distance(p, lo, hi):
+    return sum(max(lo[a] - p[a], 0.0, p[a] - hi[a]) ** 2 for a in range(3)) ** 0.5
+
+
+def build_s2_teleports(main, framework, s2, s2_missions, arenas, s2_boot):
+    """(bank, framework, {name: local}, files, texts, report, arena names) for S2_TELEPORTS: the shape of
+    build_teleports' markers (tele_dwtn_to_dwtnskpk), with Skate 2's own trigger, hull, locators and title."""
+    template_local = framework.record('challenge_local_data', 'teleports')
+    exit_entry = next(e for e in template_local.entries if e.key == A_TELEPORT_EXIT)
+    trigger_entry = next(e for e in template_local.entries if e.key == A_TELEPORT_TRIGGER)
+    exit_template = framework.entry_value(exit_entry)[1]
+    gd = {e.key: e for e in main.record(GD, 'ots_dwtn_01').entries}
+    english = read_label_table(s2_boot['data/fe/languages/english/LANGUAGE_English_Global_skate2ng.BIN'])
+    tables = {lang: read_label_table(s2_boot[f'data/fe/languages/{lang.lower()}/LANGUAGE_{lang}_Global_skate2ng.BIN'])
+              for lang in EUROPEAN}
+    homes, matrices = {}, {}
+    for a_name, (_, locs) in arenas.items():
+        for k, n, _, m in locs:
+            if k == 'G':
+                homes.setdefault(n, set()).add(a_name)
+                matrices[n] = [float(x) for x in m]
+
+    def text_of(label, source):
+        out = {}
+        for lang in EUROPEAN:
+            text = tables[lang].get(dlc.label_id(label)) or english.get(dlc.label_id(label))
+            if not text:
+                raise ValueError(f'{source}: {label} has no {lang} text')
+            out[lang] = text
+        return out
+
+    def add_text(label, by_lang):
+        for lang in EUROPEAN:
+            labels[lang][label] = by_lang[lang]
+        labels['Largest'][label] = max((by_lang[lang] for lang in EUROPEAN), key=len)
+        labels['Japanese'][label] = b''
+        labels['Labels'][label] = label.encode()
+    bank, fw_out, locals_, files, labels, report, needed = [], [], {}, [], {lang: {} for lang in dlc.LANGUAGES}, [], set()
+    shipped_hulls = set()
+    for n, source, opts in S2_TELEPORTS:
+        if not n.startswith('nsv_') or len(n) > HULL_NAME_MAX:
+            raise ValueError(f'{n}: teleport names follow the hull naming contract')
+        coll = h64(source)
+        ch = s2.records[(CH, coll)]
+        own = {e.key: e for e in ch.entries}
+        volume_id = struct.unpack_from('>Q', s2.bin, own[A_TELEPORT_TRIGGER].target + 8)[0]
+        ex = own[A_TELEPORT_EXIT]
+        count, _, stride = struct.unpack_from('>HHH', s2.bin, ex.target)
+        exits = []
+        for i in range(count):
+            at = ex.target + 8 + stride * i
+            names = [s2.string(s2.v.pointers[('bin', at + o)]) for o in range(0, stride, 4)
+                     if ('bin', at + o) in s2.v.pointers]
+            exits.append(next(x for x in names if x))
+        skate2_start = s2.string(next(e for e in s2.records[(GD, coll)].entries if e.key == h64('Location')).target)
+        start = opts.get('location', skate2_start)
+        hull, box = None, None
+        if A_HULLS in own:
+            # Skate 2's mission folders stop at 30 characters (m_08_01_teleport_trainingfacility ->
+            # .../m_08_01_teleport_trainingfacil/).
+            named = s2.string(s2.v.pointers[('bin', own[A_HULLS].target + 8)])[:30]
+            xsf = s2_missions.get(f'data/content/missions/{named}/cSim_Global.xsf')
+            if xsf is not None and volume_id in cell_contents(xsf)[1]:
+                hull = named
+                box = trigger_volume_box(xsf, volume_id)
+        for loc in [start] + exits:
+            if len(homes.get(loc, ())) != 1:
+                raise ValueError(f'{source}: locator {loc} in arenas {sorted(homes.get(loc, ()))}')
+            needed |= homes[loc]
+        if box is not None:
+            reach = box_distance(matrices[start][12:15], *box)
+            if reach > TRIGGER_REACH:
+                raise ValueError(f'{source}: Location {start} is {reach:.1f} m from its trigger volume '
+                                 f'{volume_id:016X} (set location= to the locator at the trigger)')
+        # The packaged hull: one per Skate 2 hull (hull= names one several records share), else the teleport's.
+        package_hull = opts.get('hull', n) if hull is not None else None
+        if package_hull is not None and (not package_hull.startswith('nsv_') or len(package_hull) > HULL_NAME_MAX):
+            raise ValueError(f'{package_hull}: hull names follow the hull naming contract')
+        if package_hull is not None and package_hull not in shipped_hulls:
+            shipped_hulls.add(package_hull)
+            prefix = f'data/content/missions/{hull}/'
+            for path in sorted(p for p in s2_missions if p.startswith(prefix)):
+                leaf = path[len(prefix):]
+                if leaf.lower().startswith(hull.lower() + '_'):
+                    leaf = package_hull + leaf[len(hull):]
+                files.append((f'data/content/missions/{package_hull}/{leaf}', s2_missions[path]))
+        title = f'ID_CHALLENGE_{n.upper()}_TITLE'
+        s2_title = s2.string(own[h64('Title')].target)
+        bank.append(main.clone('challenges', 'teleports', n, h64(TELEPORT_GROUP), set_={
+            h64('Name'): v_str(n), A_GLOBAL_REF: refspec('challenge_global_data', n),
+            A_LOCAL_REF: vaulted('challenge_local_data', n)}, drop={h64('StateGraph')}))
+        entries = [(h64('Location'), gd[h64('Location')].type, gd[h64('Location')].flags, v_str(start))]
+        if hull is not None:
+            entries.append((A_HULLS, gd[A_HULLS].type, gd[A_HULLS].flags, hull_array([package_hull])))
+        entries += [(h64('Title'), gd[h64('Title')].type, gd[h64('Title')].flags, v_str(title)),
+                    (h64('World'), gd[h64('World')].type, gd[h64('World')].flags, world_ref(WORLD_KEY))]
+        bank.append(Rec('challenge_global_data', n, h64(TELEPORT_GROUP), entries,
+                        source=f'Skate 2 teleport {source} (tele_dwtn_to_dwtnskpk shape)'))
+        # TeleportExitLocation: the template's 8-byte array header and 32-byte element (world key at +8, the
+        # locator name at +24) once per Skate 2 exit. The World stays New San Van's template key for every exit:
+        # an exit on another stream (to=) is a world change src/ makes (goals.txt to=/place=).
+        head, element = bytearray(exit_template.raw[:8]), exit_template.raw[8:40]
+        struct.pack_into('>HH', head, 0, len(exits), len(exits))
+        raw, ptrs = bytearray(head), []
+        for i, x in enumerate(exits):
+            e = bytearray(element)
+            struct.pack_into('>Q', e, 8, WORLD_KEY)
+            raw += e
+            ptrs.append((8 + 32 * i + 24, x))
+        debug = f'{opts.get("stream", "BAM")}|{source}_trigger|0x{volume_id:016x}'
+        local_entries = [
+            (A_TELEPORT_TRIGGER, trigger_entry.type, trigger_entry.flags, trigger(volume_id, debug)),
+            (A_TELEPORT_EXIT, exit_entry.type, exit_entry.flags, ('blob', Blob(bytes(raw), ptrs)))]
+        # The exits' names in the several-exit popup (Skate 2's TeleportExitTitles, an EA::Reflection::Text
+        # array on the record; Skate 3's schema has it in challenge_local_data, next to TeleportExitLocation).
+        exit_titles = []
+        if A_EXIT_TITLES in own:
+            et = own[A_EXIT_TITLES]
+            count, cap, stride = struct.unpack_from('>HHH', s2.bin, et.target)
+            if count != len(exits) or stride != 4:
+                raise ValueError(f'{source}: {count} exit titles of {stride} bytes for {len(exits)} exits')
+            exit_titles = [s2.string(s2.v.pointers[('bin', et.target + 8 + 4 * i)]) for i in range(count)]
+            head = bytearray(s2.bin[et.target:et.target + 8])
+            struct.pack_into('>HH', head, 0, count, count)
+            local_entries.append((A_EXIT_TITLES, et.type, et.flags, ('blob', Blob(
+                bytes(head) + bytes(4 * count), [(8 + 4 * i, x) for i, x in enumerate(exit_titles)]))))
+            for x in exit_titles + [EXIT_POPUP_LABEL]:
+                add_text(x, text_of(x, source))
+        elif len(exits) > 1:
+            raise ValueError(f'{source}: {len(exits)} exits and no TeleportExitTitles for the popup')
+        locals_[n] = Rec('challenge_local_data', n, h64(TELEPORT_GROUP), local_entries,
+                         source=f'Skate 2 teleport {source} (Danny Way DLC shape)')
+        add_text(title, text_of(s2_title, source))
+        notes = [] if hull else ['trigger volume in the world (BAM cells), no hull']
+        if start != skate2_start:
+            notes.append(f'Location {start}: the locator in its trigger volume (Skate 2 names {skate2_start}, '
+                         'the arrival side)')
+        report.append(dict(name=n, source=source, collection_key=f'{h64(n):016X}', title_label=title,
+                           title=labels['English'][title].decode('latin1'), hull=package_hull,
+                           source_hull=hull, volume_id=f'{volume_id:016X}',
+                           trigger_box=[list(box[0]), list(box[1])] if box else None,
+                           start_locator=start, skate2_location=skate2_start, exits=exits,
+                           exit_matrices={x: matrices[x] for x in exits}, exit_titles=exit_titles,
+                           stream=opts.get('stream', 'BAM'), to=opts.get('to'),
+                           world=f'{WORLD_KEY:016X}', notes=notes))
+    return bank, fw_out, locals_, files, labels, report, needed
 
 
 # ---- intro cutscenes ----------------------------------------------------------------------
@@ -1024,7 +1518,38 @@ def newest_scene_files(native, root):
     return best['scene'], best['ice']
 
 
-def build_intros(source, goals, newest, s2_boot):
+def native_cutscene_lines(native):
+    """{(speaker, line)} of Skate 3's own cutscene and effect lines (nis.big, post.big resident headers)."""
+    out = set()
+    for archive in ('audio/english/nis.big', 'audio/post.big'):
+        if not (native / archive).is_file():
+            continue
+        for inner in read_archive(native / archive, lambda n: n.endswith('resident.big')).values():
+            with mmap.mmap(-1, len(inner)) as m:
+                m.write(inner)
+                for e in entries(m):
+                    parts = e.name.rsplit('/', 1)[-1].split('_')
+                    if len(parts) > 2 and parts[0].isdigit() and parts[1].isdigit():
+                        out.add((int(parts[0]), int(parts[1])))
+    return frozenset(out)
+
+
+def native_recipes(native):
+    """{'<kind>/<name>'} (lower case) of every actor recipe Skate 3 ships (data/content/recipe/...)."""
+    found = set()
+
+    def take(n):
+        if n.startswith('data/content/recipe/') and n.endswith('.recipe'):
+            found.add(n[len('data/content/recipe/'):-len('.recipe')].lower())
+        return False
+    for big in ('livingworld.big', 'marquee.big', 'createacharacter.big', 'parkassets.big'):
+        if (native / 'content' / big).is_file():
+            read_archive(native / 'content' / big, take)
+    return frozenset(found)
+
+
+def build_intros(source, goals, newest, s2_boot, dlc_scene=None, dlc_packs=None, recipes=None,
+                 native_lines=frozenset(), native=None):
     """(files, {language: {label: text}}, manifest) for the goals' Skate 2 intro cutscenes.
 
     The merged scene table and ICE database keep every Skate 3 record and object byte for byte
@@ -1036,19 +1561,66 @@ def build_intros(source, goals, newest, s2_boot):
     """
     import re
     (scene_n, scene_origin, scene_data), (ice_n, ice_origin, ice_data) = newest
-    s2_scene = read_archive(source / 'big/miscboot.big',
-                            lambda n: n == 'data/scene/scene_000.bin')['data/scene/scene_000.bin']
-    s2_ice = read_archive(source / 'big/scene.big', lambda n: n == 'data/scene/ice_000.bin')['data/scene/ice_000.bin']
-    scene, ice, report = intros.merge(scene_data, ice_data, s2_scene, s2_ice, [g.intro for g in goals])
+    if dlc_scene is not None:
+        # The last DLC's tables: every base Skate 2 scene plus the DLC goals' (DLC_SCENE_PACK).
+        s2_scene, s2_ice = dlc_scene
+    else:
+        s2_scene = read_archive(source / 'big/miscboot.big',
+                                lambda n: n == 'data/scene/scene_000.bin')['data/scene/scene_000.bin']
+        s2_ice = read_archive(source / 'big/scene.big',
+                              lambda n: n == 'data/scene/ice_000.bin')['data/scene/ice_000.bin']
+    # Skate 3 still ships some Skate 2 scenes under the same name and id (the No Mugshots Please
+    # photo tutorial), with their animations stripped to 64-byte stubs: playing Skate 3's copy
+    # crashed (log 366). Such a scene is appended again as nsv_<name> (Skate 3's own record and
+    # object, a new id) whose animations are Skate 2's, shipped under nsv_ file names.
+    native_records, _ = intros.read_scene_table(scene_data)
+    native_by_name = {intros.scene_name(r): r for r in native_records}
+    renamed = {g.intro: intros.RENAMED_PREFIX + g.intro for g in goals
+               if g.dlc in ('photo', 'film', 'skate', 'race', 'ftl') and g.intro in native_by_name}
+    scene, ice, report = intros.merge(scene_data, ice_data, s2_scene, s2_ice, [g.intro for g in goals], renamed,
+                                      recipes)
+    for g in goals:
+        g.intro = renamed.get(g.intro, g.intro)
     files = [(SCENE_FILE, scene), (ICE_FILE, ice)]
 
-    anims = sorted({s for r in report.values() for a in r['assets'] for s in a
-                    if s.startswith('scene/anim/') and s.endswith('.abin')})
-    got = read_archive(source / 'big/scene.big', lambda n: n[5:] in anims) if anims else {}
+    # Every appended scene's animations ship under nsv_ names (skate2_goal_intros.port_asset), read
+    # from Skate 2 by their original paths; src/ routes the game's loose-file open of each to the
+    # package's loose copy (log 367: Skate 3 searches only its own scene.big for cutscene animations,
+    # so files inside a DLC archive were never found and the film intro's cast stood in bind pose).
+    sources, actors = {}, {}
+    for r in report.values():
+        sources.update(r.get('anim_sources', {}))
+        actors.update(r.get('anim_actors', {}))
+    anims = sorted(sources)
+    wanted = {sources[a] for a in anims}
+    got = read_archive(source / 'big/scene.big', lambda n: n[5:] in wanted) if anims else {}
+    for p in (dlc_packs or {}).values():
+        got.update({n: d for n, d in p['anims'].items() if n[5:] in wanted and n not in got})
+    # Animations a scene names outside scene/anim/ stay as Skate 2 ships them only while Skate 2 has no
+    # such file (11a_ProChallenge_Navarette's Reda); one it does have must be shipped like the others.
+    odd = {p for r in report.values() for p in r.get('odd_anims', [])}
+    shipped = read_archive_raw(source / 'big/scene.big', lambda n: n[5:] in odd) if odd else {}
+    if shipped:
+        raise ValueError(f'Skate 2 ships the cutscene animation(s) {sorted(shipped)} outside scene/anim/')
+    # Skater animations get Skate 3's helper bones appended (skate2_scene_anims: logs 370/371, the
+    # helper bone solver wrote past the pose buffer of Skate 2's helper-less skeleton and the scene's
+    # end crashed; the models' helper bones found no bone: pinched waists).
+    skeletons = scene_anims.templates({n.rsplit('/', 1)[-1]: intros.decode_payload(p) for n, p in read_archive_raw(
+        native / 'big/scene.big', lambda n: n.startswith('data/scene/anim/')).items()}) if anims else []
+    anim_notes = {}
     for a in anims:
-        if 'data/' + a not in got:
-            raise ValueError(f'Skate 2 cutscene animation {a} not found')
-        files.append(('data/' + a, got['data/' + a]))
+        anim = got.get('data/' + sources.get(a, a))
+        if anim is None:
+            raise ValueError(f'Skate 2 cutscene animation {sources.get(a, a)} not found')
+        if len(anim) <= 64:
+            raise ValueError(f'Skate 2 cutscene animation {sources.get(a, a)} is an empty stub')
+        character, role = actors.get(a, (None, None))
+        anim, note = scene_anims.port(anim, skeletons, role, character)
+        if note:
+            anim_notes[a] = note
+        files.append(('data/' + a, anim))
+    for r in report.values():
+        r['anim_skeletons'] = {a: anim_notes[a] for a in r.get('anim_sources', {}) if a in anim_notes}
 
     def resident(archive, name):
         inner = read_archive(source / archive, lambda n: n == name)[name]
@@ -1061,23 +1633,49 @@ def build_intros(source, goals, newest, s2_boot):
               for lang in EUROPEAN}
     texts = {lang: {} for lang in dlc.LANGUAGES}
     streams, headers, goal_lines = {}, [], {}
+    # A line's (speaker, number) must not name one of Skate 3's own cutscene lines: the lookup finds
+    # Skate 3's file (audit, round 297: Poop Deck Pool's effect 99/5089 is Skate 3's
+    # 99_5089_TUT-JORD-NIS_1). Such a line ships under a free number from RENUMBER_FROM (still the
+    # NIS branch, lines >= 5000) and the cutscene is handed that number.
+    taken = set(native_lines) | {(int(n.split('_')[0]), int(n.split('_')[1])) for _, bank in banks for n in bank
+                                 if re.fullmatch(r'\d+_\d+_.*\.snr', n)}
+    renumbered = {}
     for g in goals:
         lines = []
         for line, speaker in report[g.intro]['lines']:
-            # Speech: <speaker>_<line>_*.snr in nis.big; effects (no speaker word): 99_<line>_* in post.big.
-            nis_hits = [(banks[0][0], n) for n in banks[0][1] if speaker is not None and
-                        re.fullmatch(rf'{speaker}_{line}_.*\.snr', n)]
-            hits = nis_hits or [(banks[1][0], n) for n in banks[1][1] if re.fullmatch(rf'99_{line}_.*\.snr', n)]
+            # Speech: <speaker>_<line>_*.snr in nis.big. Effects (no speaker word): 99_<line>_* in post.big
+            # or nis.big (the pro film intros' conversations: nis.big 99_5024_TK_GH2, log 367).
+            if speaker is not None:
+                hits = [(banks[0][0], n) for n in banks[0][1] if re.fullmatch(rf'{speaker}_{line}_.*\.snr', n)]
+            else:
+                hits = [(a, n) for a, bank in banks for n in bank if re.fullmatch(rf'99_{line}_.*\.snr', n)]
+            if len(hits) != 1 and speaker is not None and g.dlc in ('photo', 'film', 'skate', 'race', 'ftl', 'contest'):
+                # Pro challenge intros leave the speaker channel empty: any speaker's line of that number.
+                hits = [(banks[0][0], n) for n in banks[0][1] if re.fullmatch(rf'\d+_{line}_.*\.snr', n)]
+                if len(hits) != 1:
+                    g.notes.append(f'intro line {line} not found in Skate 2 nis.big/post.big; left out')
+                    continue
             if len(hits) != 1:
                 raise ValueError(f'{g.intro}: line {line} (speaker {speaker}) matches {hits}')
             archive, snr = hits[0]
             speaker = int(snr.split('_', 1)[0])
-            upper = snr[:-4].upper()
+            number = line
+            if (speaker, line) in native_lines:
+                if (archive, snr) not in renumbered:
+                    free = RENUMBER_FROM
+                    while (speaker, free) in taken or free == RESERVED_LINE:
+                        free += 1
+                    taken.add((speaker, free))
+                    renumbered[(archive, snr)] = free
+                number = renumbered[(archive, snr)]
+            upper = f"{speaker}_{number}_{snr.split('_', 2)[2][:-4]}".upper()
             if upper not in streams:
                 streams[upper] = (archive, snr[:-4] + '.sns')
                 headers.append((f'./{upper}.snr', dict(banks)[archive][snr]))
-            lines.append(dict(line=line, speaker=speaker, file=f'{AUDIO_DIR}/{upper}.sns', source=f'{archive}:{snr[:-4]}.sns'))
-            if speaker == REDA:
+            seconds = round(intros.snr_seconds(dict(banks)[archive][snr]), 3)
+            lines.append(dict(line=number, speaker=speaker, file=f'{AUDIO_DIR}/{upper}.sns', seconds=seconds,
+                              source=f'{archive}:{snr[:-4]}.sns', **({'source_line': line} if number != line else {})))
+            if speaker == REDA and not g.dlc:
                 label = intros.subtitle_label(upper)
                 nis = [f'ID_NISSUBTITLE_F_1A_{g.nis_number:02d}_OTS_{k:02d}' for k in (1, 2)]
                 for lang in EUROPEAN:
@@ -1090,9 +1688,25 @@ def build_intros(source, goals, newest, s2_boot):
                 texts['Japanese'][label] = b''
                 texts['Labels'][label] = label.encode()
                 lines[-1]['subtitle_label'] = label
-        if not any(x['speaker'] == REDA for x in lines):
+        if not g.dlc and not any(x['speaker'] == REDA for x in lines):
             raise ValueError(f'{g.intro}: no line by Reda')
         goal_lines[g.name] = lines
+    # An intro shorter than its handed-over line ends mid-line and the goal starts over it (user, logs
+    # 374/378: Rock the Gap's 7.0 s fly-by against Reda's 11.7 s line; 'hold the last frame while the line
+    # finishes'). Such a scene is made as long as its line + 0.3 s; every track holds its last key past
+    # its own end (src/ sub_828EE8E8, sub_82C88198), so the camera rests on the fly-by's last frame.
+    scene_bytes, ice_bytes = files[0][1], files[1][1]
+    lengths = {}
+    for g in goals:
+        longest = max((x['seconds'] for x in goal_lines[g.name]), default=0.0)
+        sid = int(report[g.intro]['id'], 16)
+        length = intros.scene_length(scene_bytes, sid)
+        if longest > length + 0.25:      # effect lines match their scene to a frame; leave those
+            lengths[sid] = round(longest + 0.3, 3)
+            report[g.intro]['length'] = dict(scene=round(length, 3), line=longest, now=lengths[sid])
+    if lengths:
+        scene_bytes, ice_bytes = intros.set_scene_lengths(scene_bytes, ice_bytes, lengths)
+        files[0], files[1] = (SCENE_FILE, scene_bytes), (ICE_FILE, ice_bytes)
     bank_streams = []
     for archive in sorted({a for a, _ in streams.values()}):
         want = {n for a, n in streams.values() if a == archive}
@@ -1122,7 +1736,14 @@ def gather(source, native):
     s2 = vault_pair(s2db, 'data/db/ChallengeCore', 'skate2:ChallengeCore')
     teleport_hulls = tuple(f'/missions/{t["source_hull"]}/' for t in TELEPORTS)
     s2_missions = read_archive(source / 'content/missions.big',
-                               lambda n: '/missions/f_1a_' in n or any(h in n for h in teleport_hulls))
+                               lambda n: '/missions/f_1a_' in n or '/missions/m_' in n or
+                               '/missions/d_' in n or '/missions/w_' in n or '/missions/t_' in n or
+                               '/missions/r_' in n or '_props/' in n.lower() or
+                               # contests (skate2_contest_goals): c_*, the online ones, the best trick test
+                               # hull c_1a_05 plays in
+                               '/missions/c_' in n or '/missions/ol_bt_' in n.lower() or
+                               '/missions/ol_jam_' in n.lower() or '/missions/besttrick_' in n.lower() or
+                               any(h in n for h in teleport_hulls))
     s2_misc = read_archive(source / 'big/miscload.big',
                            lambda n: n.startswith(('data/stream/f_1a_', 'data/boundary/f_1a_')))
     s2_locators = read_archive(source / 'big/globallocators.big')
@@ -1134,20 +1755,318 @@ def gather(source, native):
     return s2, s2_missions, s2_misc, s2_locators, s2_boot, s3db, s3_boot
 
 
-def build_package(source, native, root=None):
+def find_dlc_package(dlc_source, name):
+    hits = sorted(Path(dlc_source).rglob(name))
+    if len(hits) != 1:
+        raise ValueError(f'expected exactly one {name} under {dlc_source}, found {len(hits)}')
+    return hits[0]
+
+
+def gather_dlc(dlc_source):
+    """Per DLC package: its vault, mission hulls, goal arenas, language tables and the world streams'
+    global cells (the Parkade and School goals' volumes and locators), read only."""
+    packs = {}
+    for archive, (vault, group, online, lang_pack) in DLC_PACKS.items():
+        files = read_archive(find_dlc_package(dlc_source, archive), lambda n: n.startswith((
+            f'data/db/{vault}.', 'data/content/missions/', 'data/content/global_locators/',
+            'data/fe/languages/', 'data/scene/anim/', 'data/content/aipaths/')) or (
+                n.startswith('data/content/world/stream/') and n.endswith('/cSim_Global.xsf')))
+        packs[archive] = dict(
+            vault=vault_pair(files, f'data/db/{vault}', f'dlc:{vault}'), group=group, online=online,
+            lang_pack=lang_pack,
+            missions={n: d for n, d in files.items() if n.startswith('data/content/missions/')
+                      and '/compressed/' not in n},
+            locators={n: d for n, d in files.items() if n.startswith('data/content/global_locators/')
+                      and n.endswith('.rx2')},
+            languages={n: d for n, d in files.items() if n.startswith('data/fe/languages/')},
+            anims={n: d for n, d in files.items() if n.startswith('data/scene/anim/')},
+            # The DLC contests' AI routes (AIPATH_Challenge_c_1x_02_besttrick ...; every package also ships
+            # the base routes, byte for byte).
+            routes={n: d for n, d in files.items() if n.startswith('data/content/aipaths/')},
+            streams={n.split('/')[4]: d for n, d in files.items() if n.endswith('/cSim_Global.xsf')
+                     and n.startswith('data/content/world/stream/')})
+    scene_archive, scene_name, ice_name = DLC_SCENE_PACK
+    scenes = read_archive(find_dlc_package(dlc_source, scene_archive), lambda n: n in (scene_name, ice_name))
+    return packs, scenes[scene_name], scenes[ice_name]
+
+
+def eb0019_boxes(arena):
+    """{trigger volume id: (min xyz, max xyz)} (AABB at +80 / +96 of each 0xF0 volume)."""
+    out = {}
+    for ent in dictionary(arena):
+        if ent['kind'] != 0xEB0019:
+            continue
+        o = ent['pointer']
+        _, _, count = struct.unpack_from('>III', arena, o)
+        for i in range(count):
+            v = o + 0x10 + 0xF0 * i
+            out[struct.unpack_from('>Q', arena, v + 0xC8)[0]] = (
+                struct.unpack_from('>3f', arena, v + 80), struct.unpack_from('>3f', arena, v + 96))
+    return out
+
+
+def eb0019_boxes_of(xsf):
+    out = {}
+    for _, _, (arena, _) in assets(xsf):
+        out.update(eb0019_boxes(arena))
+    return out
+
+
+def generated_stream_xml(points):
+    """Skate 2 goal stream tiles (200 m grid on odd hundreds, as its BAM goals ship them) around the
+    goal's challenge locator and volumes: a centre tile and its eight neighbours."""
+    xs, zs = [p[0] for p in points], [p[1] for p in points]
+    cx = 200 * round((sum(xs) / len(xs) - 100) / 200) + 100
+    cz = 200 * round((sum(zs) / len(zs) - 100) / 200) + 100
+    lines = ['<?xml version="1.0" encoding="us-ascii"?>', '<StreamTiles Count="1">', '  <StreamTile>',
+             f'    <Center>{cx}, {cz}</Center>']
+    lines += [f'    <Tile>{cx + dx}, {cz + dz}</Tile>' for dz in (-200, 0, 200) for dx in (-200, 0, 200)
+              if dx or dz]
+    lines += ['  </StreamTile>', '</StreamTiles>']
+    return ('\r\n'.join(lines) + '\r\n').encode('ascii')
+
+
+def generated_boundary_xml(points, margin=60.0):
+    """Challenge boundary: the box around the goal's locator and volumes, widened by margin."""
+    x0, x1 = min(p[0] for p in points) - margin, max(p[0] for p in points) + margin
+    z0, z1 = min(p[1] for p in points) - margin, max(p[1] for p in points) + margin
+    lines = ['<?xml version="1.0" encoding="us-ascii"?>', '<Boundary>']
+    lines += [f'  <Point>{x:.3f}, {z:.3f}</Point>' for x, z in ((x0, z0), (x1, z0), (x1, z1), (x0, z1))]
+    lines.append('</Boundary>')
+    return ('\r\n'.join(lines) + '\r\n').encode('ascii')
+
+
+def build_package(source, native, root=None, dlc_source=None):
     s2, s2_missions, s2_misc, s2_locators, s2_boot, s3db, s3_boot = gather(source, native)
     main = vault_pair(s3db, 'data/db/challengebanks/main', 'skate3:challengebanks/main')
     framework = vault_pair(s3db, 'data/db/challenge_local_data_framework', 'skate3:challenge_local_data_framework')
     local_template = vault_pair(s3db, 'data/db/challenge_local_data/ots_dwtn_01', 'skate3:ots_dwtn_01')
     collections = vault_pair(s3db, 'data/db/skatercollections', 'skate3:skatercollections')
     goals, excluded = s2_goals(s2, s2_missions, s2_misc)
+    dlc_packs, dlc_scene = {}, None
+    if dlc_source is not None:
+        dlc_packs, scene, ice = gather_dlc(dlc_source)
+        dlc_scene = (scene, ice)
+        for archive, p in dlc_packs.items():
+            more, skipped = s2_goals(p['vault'], p['missions'], {}, p['group'], p['online'], dlc=archive)
+            goals += more
+            excluded.update(skipped)
+    import skate2_photo_goals as photo
+    import skate2_film_goals as film
+    photos, photos_left_out = photo.s2_photos(s2, s2_missions)
+    films, films_left_out = film.s2_films(s2, s2_missions)
+    # Skate 2's anywhere team films (type 39; Skate 3's team film parts film_anyw_*): no hull, no locator.
+    import skate2_anywhere_films as anyw
+    afilms, afilms_left_out = anyw.s2_anywhere_films(s2)
+    # An anywhere film objective whose Skate 2 text label has no text (m_6p_13's objectives 2-5 name
+    # 'm_6p_13_film_pool_team_13_obj1', in no table) showed none in Skate 2: no text here either.
+    s2_english = read_label_table(s2_boot['data/fe/languages/english/LANGUAGE_English_Global_skate2ng.BIN'])
+    for x in afilms:
+        for i, label in enumerate(x.s2_objective_labels):
+            if label and dlc.label_id(label) not in s2_english:
+                x.s2_objective_labels[i] = ''
+                x.notes.append(f'objective {i} text label {label} has no Skate 2 text: no text')
+    import skate2_skate_goals as skate
+    skate_local = vault_pair(s3db, f'data/db/challenge_local_data/{skate.TEMPLATE}', f'skate3:{skate.TEMPLATE}')
+    # S.K.A.T.E. games Skate 2 bounds by data/boundary/<name>.xml alone (Alphabet, Classic) get a boundary
+    # volume from that polygon in an unused online hull with one box volume (round 392).
+    s2_boundaries = {n.split('/')[-1][:-4]: skate.boundary_polygon(d) for n, d in read_archive(
+        source / 'big/miscload.big', lambda n: n.startswith('data/boundary/t_') and n.endswith('.xml')).items()}
+    online = read_archive(source / 'content/missions.big', lambda n: '/missions/ol_' in n.lower())
+    donors = []
+    for hull in sorted({p.split('/')[3] for p in online if p.endswith('/cSim_Global.xsf')}):
+        if hull in {t['source_hull'] for t in TELEPORTS}:
+            continue
+        prefix = f'data/content/missions/{hull}/'
+        try:
+            if len(cell_contents(online[prefix + 'cSim_Global.xsf'])[1]) != 1:
+                continue
+            teleports.move_trigger_hull(online[prefix + 'cSim_Global.xsf'], (0, 0, 0), (1, 1, 1))
+        except Exception:
+            continue
+        donors.append((hull, {p: d for p, d in online.items() if p.startswith(prefix)}))
+    games, games_left_out = skate.s2_skates(s2, s2_missions, skate.local_keys(skate_local),
+                                            boundary_polygons=s2_boundaries, donors=donors)
+    import skate2_race_goals as race
+    races, races_left_out = race.s2_races(s2, s2_missions, 'race')
+    ftls, ftls_left_out = race.s2_races(s2, s2_missions, 'ftl')
+    # Skate 2's contests (best trick, bowl series and jams, demos), online-only ones included (user, 22 Nov:
+    # try the online content too).
+    import skate2_contest_goals as contest
+    contests, contests_left_out = [], {}
+    for kind in contest.KINDS:
+        kept, out = contest.s2_contests(s2, s2_missions, kind, online=True)
+        contests += kept
+        contests_left_out.update(out)
+    # Skate 3 inherited some Skate 2 mission hulls: a photo or film whose hull shares asset GUIDs or
+    # trigger volumes with Skate 3's own missions stays out (the collision check below refuses it).
+    s3m = read_archive(native / 'content/missions.big', lambda n: n.endswith('.xsf'))
+    s3_ids, s3_guid_hulls = set(), {}
+    for path, data in s3m.items():
+        for guid, _, (arena, _) in assets(data):
+            s3_ids.add(guid)
+            s3_guid_hulls.setdefault(guid, set()).add(path.split('/')[3])
+            s3_ids.update(eb0019_volumes(arena))
+
+    # Only a trigger volume ID shared with a Skate 3 mission keeps a goal out (its trigger messages are keyed
+    # by that ID). A shared asset GUID does not: Skate 3 reuses such GUIDs across its own missions with
+    # different content (310: 4D96CEE44CDCD6AA in street_indu_01_props_r2, street_univ_02_round_03_props and
+    # street_indu_02_props_r3), so GUIDs are hull-scoped; skatepark series 2/3 and Barbee's film only shared
+    # GUIDs and are noted instead.
+    s3_volumes = set()
+    for data in s3m.values():
+        for _, _, (arena, _) in assets(data):
+            s3_volumes.update(eb0019_volumes(arena))
+
+    # A presentation asset (cPres_Global: a props model, a banner) shared with one Skate 3 mission is the same
+    # model in both games, not a collision (22 Nov: the 2a best tricks, the branded jams and both demos shared
+    # only prop models with Skate 3's demo_indu_01 / vert_dwtn_01 / street_indu_03 props hulls).
+    def clashes(x):
+        shared = set()
+        for hull in x.hull_sources:
+            for path, data in x.missions.items():
+                if path.startswith(f'data/content/missions/{hull}/') and path.endswith('.xsf'):
+                    presentation = path.endswith('/cPres_Global.xsf')
+                    for guid, _, (arena, _) in assets(data):
+                        if s3_volumes & set(eb0019_volumes(arena)):
+                            return True
+                        if len(s3_guid_hulls.get(guid, ())) == 1 and not presentation:
+                            return True         # tied to one Skate 3 mission: a real collision
+                        if guid in s3_guid_hulls:
+                            shared.add(guid)
+        if shared:
+            x.notes.append(f'{len(shared)} asset GUID(s) also used by Skate 3 missions (hull-scoped, kept): '
+                           f'{sorted(f"{g:016X}" for g in shared)}')
+        return False
+    homes_index = {}
+    for path, data in s2_locators.items():
+        for k, n, _, _ in eb0009_locators(data):
+            if k == 'G':
+                homes_index.setdefault(n, set()).add(path)
+    # DLC map photos and films (their packages' own groups), each on its own stream.
+    DLC_PHOTO_ROOTS = ('dlc_spot_photo_skate1_classic',)
+    DLC_FILM_ROOTS = ('dlc_spot_film_skate1_classic', 'dlc_community_center_spotfilms', 'dlc_school_spotfilm',
+                      'dlc_spot_film_rob_fantasy_plaza', 'dlc_spot_films_rob_is_cameraman')
+    for archive, pk in dlc_packs.items():
+        more, why = photo.s2_photos(pk['vault'], pk['missions'], DLC_PHOTO_ROOTS, archive)
+        photos += more
+        photos_left_out.update(why)
+        more, why = film.s2_films(pk['vault'], pk['missions'], DLC_FILM_ROOTS, archive)
+        # Superseded duplicates of m_1x_24 / m_1x_21 (same titles, locators and hulls; the School
+        # unlock checks only m_1x_21..24): reports/log268_skate2_dlc_goals.md.
+        for dup in ('m_1x_03_spotfilm_triplethreat_dlc', 'm_1x_04_spotfilm_techline_dlc'):
+            if any(x.source == dup for x in more):
+                why[dup] = 'superseded duplicate of a DLC film with the same title and locators'
+        more = [x for x in more if x.source not in why]
+        films += more
+        films_left_out.update(why)
+        more, why = skate.s2_skates(pk['vault'], pk['missions'], skate.local_keys(skate_local),
+                                    ('dlc_skate_single_player_skate1_classic',), archive)
+        games += more
+        games_left_out.update(why)
+        # The DLC maps' contests (round 393): their groups inherit from base Skate 2's contest groups.
+        chain = VaultChain(pk['vault'], s2)
+        for kind in contest.KINDS:
+            more, why = contest.s2_contests(chain, pk['missions'], kind, package=archive,
+                                            roots=contest.DLC_ROOTS[kind])
+            contests += more
+            contests_left_out.update(why)
+        for path, data in pk['locators'].items():
+            for k, n, _, _ in eb0009_locators(data):
+                if k == 'G':
+                    homes_index.setdefault(n, set()).add(path)
+    # An objective text label with no text in the tables Skate 2 reads for the goal (its DLC package's, else the
+    # Global ones) showed none in Skate 2: none here either (as the anywhere films above; round 393: Hell On
+    # Wheels m_2x_02 names 'ID_DLC_CHALLENGE_M_2X_02_SPOTFILM_RDFP_02_OBJ1A', in no table).
+    pack_english = {archive: read_label_table(pk['languages'][
+        f"data/fe/languages/english/LANGUAGE_English_{pk['lang_pack']}_skate2ng-dlc_{pk['lang_pack']}.BIN"])
+        for archive, pk in dlc_packs.items()}
+    for x in photos + films:
+        english = pack_english[x.package] if x.package else s2_english
+        for i, label in enumerate(x.s2_objective_labels):
+            if label and dlc.label_id(label) not in english:
+                x.s2_objective_labels[i] = ''
+                x.notes.append(f'objective {i} text label {label} has no Skate 2 text: no text')
+    for kept, out in ((photos, photos_left_out), (films, films_left_out), (games, games_left_out),
+                      (races, races_left_out), (ftls, ftls_left_out), (contests, contests_left_out)):
+        for x in [x for x in kept if clashes(x)]:
+            kept.remove(x)
+            out[x.source] = 'its hull shares asset or volume IDs with a Skate 3 mission'
+        for x in list(kept):
+            homes = len(homes_index.get(x.location, ()))
+            if homes == 1:
+                continue
+            if homes > 1:
+                x.multi_home = True             # resolved once the arenas load: the copy nearest its hull
+                continue
+            donor = LOCATOR_DONORS.get(x.source)
+            if donor and len(homes_index.get(donor, ())) == 1:
+                x.donor = (x.location, donor)   # its hull's start group moves onto the donor (below)
+                x.location = donor
+                continue
+            kept.remove(x)
+            out[x.source] = f'challenge locator {x.location} in {homes} arenas'
+        for x in list(kept):
+            hull_names = {n for h in x.hull_sources for _, n, _, _ in cell_contents(
+                x.missions[f'data/content/missions/{h}/cSim_Global.xsf'])[0]}
+            lost = [n for n in getattr(x, 'locators', []) if n not in hull_names and n not in homes_index]
+            if lost:
+                kept.remove(x)
+                out[x.source] = f'locator(s) {lost} in no hull or arena'
     newest = newest_scene_files(native, root or native.parent.parent)
-    intro_files, intro_texts, intro_manifest = build_intros(source, goals, newest, s2_boot)
+    # Race and follow-the-leader intros (the FTL pro challenge intros) merge like the film intros.
+    # Contest rounds' cutscenes (besttrick_<contest>_<n>) merge the same way, one entry per round.
+    contest_scenes = contest.round_intros(contests)
+    # A photo intro list's other scenes (m_2a_01's story cutscene before its photo intro) merge the same way.
+    photo_extras = [e for p in photos for e in p.extra_intros]
+    intro_files, intro_texts, intro_manifest = build_intros(source, goals + photos + photo_extras + films + [x for x in games if x.intro] + [
+        x for x in races + ftls if x.intro] + contest_scenes, newest, s2_boot, dlc_scene,
+                                                            dlc_packs, native_recipes(native),
+                                                            native_cutscene_lines(native), native)
 
     # Locators: each goal's challenge locator lives in one Skate 2 global arena.
     arenas = {}
     for path, data in s2_locators.items():
         arenas[path.rsplit('/', 1)[1]] = (data, eb0009_locators(data))
+    for p in dlc_packs.values():
+        for path, data in p['locators'].items():
+            name = path.rsplit('/', 1)[1]
+            if name in arenas:
+                raise ValueError(f'DLC arena {name} shares a base arena name')
+            arenas[name] = (data, eb0009_locators(data))
+    # Challenge locators Skate 2 keeps in two arenas at different places (photo m_2d_01 Burnette signup:
+    # Urban Res / Waterfront 15 m apart; film m_4g_01 Johnson: Old Town / Waterfront 640 m apart): the copy
+    # nearest the goal's own hull locators is the goal's; every other copy moves onto it, so whichever
+    # arena the game finds first agrees. A start locator only in the goal's hull (FTL Spillway) moves an
+    # unused test goal's locator group (LOCATOR_DONORS) onto the hull's start group.
+    arena_moves, aligned = {}, set()
+    for x in photos + films + games + races + ftls + contests:
+        hull_locs = cell_contents(x.missions[f'data/content/missions/{x.hull_sources[0]}/cSim_Global.xsf'])[0]
+        if getattr(x, 'donor', None):
+            group, donor = x.donor
+            start = next((m for k, n, _, m in hull_locs if k == 'G' and n == group), None)
+            if start is None:
+                raise ValueError(f'{x.source}: start group {group} not in its hull')
+            a_name = next(iter(homes_index[donor])).rsplit('/', 1)[1]
+            arena_moves.setdefault(a_name, {})[donor] = start
+            x.notes.append(f'challenge locator {group} is only in its hull: unused locator {donor} ({a_name}) '
+                           'moved onto it')
+        elif getattr(x, 'multi_home', False):
+            copies = [(a, m) for a, (_, locs) in sorted(arenas.items())
+                      for k, n, _, m in locs if k == 'G' and n == x.location]
+            cx = sum(m[12] for *_, m in hull_locs) / len(hull_locs)
+            cz = sum(m[14] for *_, m in hull_locs) / len(hull_locs)
+            best = min(copies, key=lambda c: (c[1][12] - cx) ** 2 + (c[1][14] - cz) ** 2)
+            x.location_arena = best[0]
+            for a_name, m in copies:
+                if a_name != best[0]:
+                    arena_moves.setdefault(a_name, {})[x.location] = best[1]
+                    aligned.add(x.location)
+            x.notes.append(f'challenge locator {x.location} in {len(copies)} arenas: {best[0]} (nearest its hull) '
+                           'kept; the other copies moved onto it')
+    for a_name, moves in sorted(arena_moves.items()):
+        data = teleports.move_locator_groups(arenas[a_name][0], moves, childless_ok=aligned)
+        arenas[a_name] = (data, eb0009_locators(data))
     files, manifest_goals = [], []
     used_arenas = set()
     hull_cells = {}
@@ -1157,25 +2076,47 @@ def build_package(source, native, root=None):
             raise ValueError(f'{g.source}: challenge locator {g.location} in {homes}')
         g.locator_file = homes[0]
         used_arenas.add(homes[0])
-        prefix = f'data/content/missions/{g.hull_source}/'
-        cell = s2_missions[prefix + 'cSim_Global.xsf']
-        hull_cells[g.name] = cell_contents(cell)
-        for path in sorted(p for p in s2_missions if p.startswith(prefix)):
-            leaf = path[len(prefix):]
-            if leaf.startswith(g.hull_source + '_'):
-                leaf = g.name + leaf[len(g.hull_source):]
-            files.append((f'data/content/missions/{g.name}/{leaf}', s2_missions[path]))
-        groups = [x for x in hull_cells[g.name][0] if x[0] == 'G']
-        files.append((f'data/content/missions/{g.name}/{g.name}_Sim.loc', loc_xml(groups, True)))
-        files.append((f'data/stream/{g.name}.xml', s2_misc[f'data/stream/{g.stream_source}.xml']))
-        files.append((f'data/boundary/{g.name}.xml', s2_misc[f'data/boundary/{g.stream_source}.xml']))
+        missions = g.missions
+        if g.hull_source:
+            prefix = f'data/content/missions/{g.hull_source}/'
+            cell = missions[prefix + 'cSim_Global.xsf']
+            hull_cells[g.name] = cell_contents(cell)
+            boxes = eb0019_boxes_of(cell)
+            for path in sorted(p for p in missions if p.startswith(prefix)):
+                leaf = path[len(prefix):]
+                if leaf.lower().startswith(g.hull_source.lower() + '_'):
+                    leaf = g.name + leaf[len(g.hull_source):]
+                if leaf == f'{g.name}_Sim.loc':
+                    continue                    # DLC hulls ship one; the table below is written for all
+                files.append((f'data/content/missions/{g.name}/{leaf}', missions[path]))
+            groups = [x for x in hull_cells[g.name][0] if x[0] == 'G']
+            files.append((f'data/content/missions/{g.name}/{g.name}_Sim.loc', loc_xml(groups, True)))
+        else:
+            # Parkade / School: the goal's volumes and indicator locators are in the DLC world stream.
+            cell = dlc_packs[g.dlc]['streams'][g.stream]
+            hull_cells[g.name] = cell_contents(cell)
+            boxes = eb0019_boxes_of(cell)
+        if g.stream_source:
+            files.append((f'data/stream/{g.name}.xml', s2_misc[f'data/stream/{g.stream_source}.xml']))
+            files.append((f'data/boundary/{g.name}.xml', s2_misc[f'data/boundary/{g.stream_source}.xml']))
+        else:
+            # No DLC goal ships stream/boundary XML: tiles and a box around its locator and volumes.
+            loc = next(m for k, n, _, m in arenas[homes[0]][1] if k == 'G' and n == g.location)
+            points = [(loc[12], loc[14])]
+            for vid in [g.trigger[0], g.scoring[0]] + g.objective_volumes:
+                if vid in boxes:
+                    lo, hi = boxes[vid]
+                    points += [(lo[0], lo[2]), (hi[0], hi[2])]
+            files.append((f'data/stream/{g.name}.xml', generated_stream_xml(points)))
+            files.append((f'data/boundary/{g.name}.xml', generated_boundary_xml(points)))
+            g.notes.append('stream tiles and boundary generated (no Skate 2 XML for DLC goals)')
         for props, source_hull in zip(g.props, g.props_sources):
             props_prefix = f'data/content/missions/{source_hull}/'
-            for path in sorted(p for p in s2_missions if p.startswith(props_prefix)):
+            for path in sorted(p for p in missions if p.startswith(props_prefix)):
                 leaf = path[len(props_prefix):]
-                if leaf.startswith(source_hull + '_'):
+                if leaf.lower().startswith(source_hull.lower() + '_'):
                     leaf = props + leaf[len(source_hull):]
-                files.append((f'data/content/missions/{props}/{leaf}', s2_missions[path]))
+                files.append((f'data/content/missions/{props}/{leaf}', missions[path]))
             # No stream/boundary XML: both games key those by challenge, not by props hull.
         # Skate 2 spot volumes stay out of the records (Skate 3 OTS never sets them).
         missing = [v for v in g.spot_volumes if v not in hull_cells[g.name][1]]
@@ -1189,16 +2130,164 @@ def build_package(source, native, root=None):
         main, framework, s2_missions, arenas[TELEPORT_ARENA][0], s2_boot)
     arenas[TELEPORT_ARENA] = (moved_arena, eb0009_locators(moved_arena))
     files += tp_files
+    # Skate 2's own stadium teleports: their start/exit locators' arenas ship with the package.
+    s2tp_bank, s2tp_fw, s2tp_locals, s2tp_files, s2tp_texts, s2tp_report, s2tp_arenas = build_s2_teleports(
+        main, framework, s2, s2_missions, arenas, s2_boot)
+    files += s2tp_files
+    used_arenas |= s2tp_arenas
     for name in sorted(used_arenas):
         data, locs = arenas[name]
         files.append((f'{LOCATOR_DIR}/{name}', data))
         files.append((f'{LOCATOR_DIR}/{name[:-4]}.loc', loc_xml([x for x in locs if x[0] == 'G'], False)))
 
     bank, fw, locals_ = build_records(main, framework, local_template, goals)
-    bank += tp_bank
-    fw += tp_fw
+    # Skate 2's AI skater routes for the photos' and films' pros (Hit And Bounce's pros stood still:
+    # every film asked for the missing ch_film_dwtn_01, the photos for Downtown's ch_photo_dwtn_01).
+    s2_routes = read_archive(source / 'big/aipaths.big', lambda n: n.startswith(photo.ROUTE_DIR + '/'))
+    for archive, pk in dlc_packs.items():
+        for n, d in pk['routes'].items():
+            if s2_routes.setdefault(n, d) != d:
+                raise ValueError(f'{archive}: {n} differs from the base game route')
+    photo.assign_routes(photos + films, s2_routes)
+    files += [(photo.route_path(x), photo.skate3_route(x.route, photo.route_kind(x), x.route_index))
+              for x in photos + films if x.route_index]
+    files += race.assign_routes(races, s2_routes, 'race') + race.assign_routes(ftls, s2_routes, 'ftl')
+    for kind in contest.KINDS:
+        files += contest.assign_routes([x for x in contests if x.kind == kind], s2_routes, kind)
+    files += skate.assign_routes(games, s2_routes)      # S.K.A.T.E. AI paths (round 393)
+    photo_local =vault_pair(s3db, f'data/db/challenge_local_data/{photo.TEMPLATE}', f'skate3:{photo.TEMPLATE}')
+    ph_files, photo_cells, ph_arenas = photo.photo_files(photos + films + games + races + ftls + contests, arenas)
+    ai_characters = {k for c, k in collections.records if c == h64('ai_characters')}
+    known = s3_collections(s3db)
+    # The goal givers the New San Van package adds (build_nsv_dlc.GIVER_CHARACTERS, when this install has their
+    # model): their goals keep Skate 2's spawn lists. Rebuild the NSV package with the same root.
+    known |= dlc.giver_character_keys(root or native.parent.parent)
+    # Each goal's challenge/start locator (and its spawn children) from the global arenas, for its fixed
+    # camera (photo.fixed_camera; races, follow-the-leader and contests since round 372).
+    arena_named = {}
+    for _, (_, locs) in arenas.items():
+        for loc in locs:
+            arena_named.setdefault(loc[1], loc)
+    for x in photos + films + races + ftls + contests:
+        x.arena_locators = [v for n, v in arena_named.items() if n.split('::')[0] in (x.location, x.start_location)]
+    ph_bank, ph_fw, ph_locals = photo.build_photo_records(main, framework, photo_local, photos, ai_characters, known)
+    files += ph_files
+    for name in sorted(ph_arenas - used_arenas):
+        data, locs = arenas[name]
+        files.append((f'{LOCATOR_DIR}/{name}', data))
+        files.append((f'{LOCATOR_DIR}/{name[:-4]}.loc', loc_xml([x for x in locs if x[0] == 'G'], False)))
+    used_arenas |= ph_arenas
+    film_local = vault_pair(s3db, f'data/db/challenge_local_data/{film.TEMPLATE}', f'skate3:{film.TEMPLATE}')
+    # Films inside a guarded no-skate zone bring that zone's guards: a film's living-world management (63,
+    # inherited) clears the area at its start, zone guards included (log 393: Hit And Bounce, 'Don't get
+    # Busted!', had no guard; the dt_2 zone patrols 36 m from its start), while Skate 2 played it among the
+    # zone's guards and without other peds (user, 395: keeping every ped with management 0 was wrong). The
+    # film spawns the zone's own guards on the zone's patrol waypoints (its own spawns survive its cleanup).
+    import skate2_security_zones as zones_mod
+    zone_patrols = []
+    for z_name, z_blob, z_type, z_flags in zones_mod.s2_zones(s2):
+        elems = zones_mod.spawn_elements(z_blob)
+        pos = zones_mod.waypoint_positions(root or native.parent.parent, [w for _, w, _, _ in elems])
+        zone_patrols.append((z_name, z_blob, z_type, z_flags, list(pos.values())))
+    for f in films:
+        loc = arena_named.get(f.location)
+        if loc is None:
+            continue
+        x, z = loc[3][12], loc[3][14]
+        best = min(((min(((p[0] - x) ** 2 + (p[2] - z) ** 2) ** 0.5 for p in pts), name, blob, t, fl)
+                    for name, blob, t, fl, pts in zone_patrols if pts), default=None)
+        if best and best[0] <= GUARDED_FILM_RADIUS:
+            near, z_name, z_blob, z_type, z_flags = best
+            f.zone_guards = (z_type, z_flags, zones_mod.renamed_spawn(z_blob))
+            f.notes.append(f'inside no-skate zone {z_name} (patrol {near:.0f} m from its start): spawns its guards')
+    # New San Van's no-skate / high-alert paint (Skate 2 WorldPainter layer 6) at 1 m for src/: Skate 3's zone
+    # guard code (sub_826B8038) asks for it at each zone guard's position (skate3_world_loading.cpp).
+    no_skate_raster, raster_order, raster_in, raster_n = zones_mod.no_skate_raster(
+        root or native.parent.parent, [p for *_, pts in zone_patrols for p in pts])
+    fm_bank, fm_fw, fm_locals = film.build_film_records(main, framework, film_local, films, ai_characters, known)
+    afm_local = vault_pair(s3db, f'data/db/challenge_local_data/{anyw.TEMPLATE}', f'skate3:{anyw.TEMPLATE}')
+    af_bank, af_fw, af_locals = anyw.build_anywhere_film_records(main, framework, afm_local, afilms)
+    sk_bank, sk_fw, sk_locals = skate.build_skate_records(main, framework, skate_local, games, ai_characters)
+    # Skate 2's single-player Hall of Meat (anywhere bail goals on Skate 2's hall_of_meat_sp graph): LEFT OUT
+    # since round 390 (user). Skate 2 runs these 60 goals in the background (global data Global 2, like its
+    # go-to steps and teleports: no marker, no sign-up; completed by any qualifying bail); Skate 3 has no
+    # background Hall of Meat, and rounds 304-307 made them sign-up goals at markers Skate 2 never had.
+    # skate2_hom_goals stays for a later background port; Skate 3's own Hall of Meat is untouched.
+    import skate2_hom_goals as hom
+    s2_homs, homs_left_out = hom.s2_homs(s2)
+    homs_left_out.update({x.source: 'Skate 2 runs it in the background (Global 2: no marker, no sign-up); '
+                          'left out (round 390)' for x in s2_homs})
+    homs = []
+    # Skate 2's races and follow-the-leader goals (course records in each goal's local vault).
+    course_templates = []   # their records are copied (race course defaults): validate() step 4
+    for kind, kept in (('race', races), ('ftl', ftls)):
+        t = race.KINDS[kind]['template']
+        rc_local = vault_pair(s3db, f'data/db/challenge_local_data/{t}', f'skate3:{t}')
+        course_templates.append(rc_local)
+        rc_bank, rc_fw, rc_locals = race.build_race_records(
+            main, framework, rc_local, kept, kind, ai_characters, known,
+            scene_names={intros.scene_name(r) for r in intros.read_scene_table(dict(intro_files)[SCENE_FILE])[0]})
+        bank += rc_bank
+        fw += rc_fw
+        locals_.update(rc_locals)
+    # Skate 2's contests (rounds in each goal's local vault, with the template's round class chain).
+    renamed_scenes = {s.intro: s.intro for s in contest_scenes}
+    contest_groups = set()
+    for kind in contest.KINDS:
+        kept = [x for x in contests if x.kind == kind]
+        if not kept:
+            continue
+        t = contest.KINDS[kind]['template']
+        ct_local = vault_pair(s3db, f'data/db/challenge_local_data/{t}', f'skate3:{t}')
+        course_templates.append(ct_local)
+        ct_bank, ct_fw, ct_locals = contest.build_contest_records(
+            main, framework, ct_local, kept, kind, ai_characters, known,
+            scene_names={intros.scene_name(r) for r in intros.read_scene_table(dict(intro_files)[SCENE_FILE])[0]},
+            renamed_scenes=renamed_scenes, emitted=contest_groups)
+        bank += ct_bank
+        fw += ct_fw
+        locals_.update(ct_locals)
+    locals_.update(sk_locals)
+    bank += ph_bank + fm_bank + sk_bank + af_bank
+    fw += ph_fw + fm_fw + sk_fw + af_fw
+    locals_.update(ph_locals)
+    locals_.update(fm_locals)
+    locals_.update(af_locals)
+    bank += tp_bank + s2tp_bank
+    fw += tp_fw + s2tp_fw
     locals_.update(tp_locals)
+    locals_.update(s2tp_locals)
+    # Skate 2's no-skate zones: the guards of New San Van's guarded spots (Hit And Bounce's security).
+    import skate2_security_zones as zones
+    # Goals without a spot of their own (zones, Hall of Meat) take a Skate 2 named-place marker (F_/Z_
+    # global locators) as their Location; the arenas holding them ship with the package.
+    markers = {}
+    for a_name, (_, locs) in sorted(arenas.items()):
+        for k, n, _, m in locs:
+            if k == 'G' and (n.startswith('F_') or n.startswith('Z_')):
+                markers.setdefault(n, (a_name, m))
+    zone_locations = zones.zone_markers(s2, root or native.parent.parent, {n: m for n, (_, m) in markers.items()})
+    for marker in sorted(set(zone_locations.values()) | {x.marker for x in homs}):
+        a_name = markers[marker][0]
+        if a_name not in used_arenas:
+            data, locs = arenas[a_name]
+            files.append((f'{LOCATOR_DIR}/{a_name}', data))
+            files.append((f'{LOCATOR_DIR}/{a_name[:-4]}.loc', loc_xml([x for x in locs if x[0] == 'G'], False)))
+            used_arenas.add(a_name)
+    zone_bank, zone_fw, zone_locals, zone_rows = zones.build_zone_records(main, framework, s2, zone_locations)
+    # Zone guards and the goal givers both ship in the NSV records package (build_nsv_dlc).
+    lw_records = zones.prepared_guards(root or native.parent.parent) | \
+        dlc.giver_character_keys(root or native.parent.parent)
+    bank += zone_bank
+    fw += zone_fw
+    locals_.update(zone_locals)
     fw.append(audio_record(collections))
+    everything = goals + photos + films + games + races + ftls + contests + homs
+    port_dmo_reset(main, s2, bank, everything)
+    # The DLC maps' goals read theirs through their package's vault (round 393: the DLC contests).
+    for archive, pk in dlc_packs.items():
+        port_dmo_reset(main, VaultChain(pk['vault'], s2), bank,
+                       [x for x in everything if (getattr(x, 'package', '') or getattr(x, 'dlc', '')) == archive])
     bank_vlt, bank_bin = write_vault(BANK_VAULT, bank, STAMP_BANK)
     fw_vlt, fw_bin = write_vault(FRAMEWORK_VAULT, fw, STAMP_FRAMEWORK)
     endc = b'EndC' + struct.pack('>I', 16) + bytes(8)
@@ -1208,15 +2297,22 @@ def build_package(source, native, root=None):
           (f'data/db/challengebanks/{BANK_VAULT}.bin', bank_bin),
           (f'data/db/challengebanks/{BANK_VAULT}.opt', endc)]
     for name, rec in locals_.items():
-        vlt, binf = write_vault(name, [rec], STAMP_BANK)
+        vlt, binf = write_vault(name, rec if isinstance(rec, list) else [rec], STAMP_BANK)
         db += [(f'data/db/challenge_local_data/{name}.vlt', vlt), (f'data/db/challenge_local_data/{name}.bin', binf)]
     vaultlist = ('<?xml version="1.0" encoding="utf-8"?>\r\n<VaultList>\r\n'
                  f'  <VaultFile>{FRAMEWORK_VAULT}.vlt</VaultFile>\r\n'
                  f'  <VaultFile>challengebanks\\{BANK_VAULT}.vlt</VaultFile>\r\n</VaultList>').encode()
-    texts = goal_texts(goals, s2_boot, description_cap(s3_boot))
+    texts = goal_texts(goals, s2_boot, description_cap(s3_boot), dlc_packs)
     for lang, labels in intro_texts.items():
         texts[lang].update(labels)
+    for lang, labels in s2tp_texts.items():
+        texts[lang].update(labels)
     for lang, labels in tp_texts.items():
+        texts[lang].update(labels)
+    for lang, labels in photo.photo_texts(photos + films + games + races + ftls + contests + afilms, s2_boot,
+                                          dlc_packs).items():
+        texts[lang].update(labels)
+    for lang, labels in hom.hom_texts(homs, s2_boot).items():
         texts[lang].update(labels)
     lang_files = []
     for lang in dlc.LANGUAGES:
@@ -1236,7 +2332,8 @@ def build_package(source, native, root=None):
             source=g.source, name=g.name, collection_key=f'{h64(g.name):016X}',
             title_label=g.title, title=texts['English'][g.title].decode('latin1'),
             description_label=g.desc, description=texts['English'][g.desc].decode('latin1'),
-            skate2_title_label=g.title_label, skate2_hull=g.hull_source,
+            skate2_title_label=g.title_label, skate2_hull=g.hull_source, stream=g.stream,
+            skate2_dlc_package=g.dlc or None,
             props_hulls=[dict(name=p, skate2_hull=s) for p, s in zip(g.props, g.props_sources)],
             skate2_stream_boundary_xml=g.stream_source, skate2_online_twins=g.twins,
             own_it_points=g.own, killed_it_points=g.kill, rewards=list(g.rewards),
@@ -1244,8 +2341,9 @@ def build_package(source, native, root=None):
             location=dict(name=g.location, arena=g.locator_file, position=[round(x, 4) for x in loc[12:15]],
                           spawns=spawns),
             start_location=g.location, map_start_location=g.location,
+            # (Skate 2 DLC quirk: one Rob goal's indicator is its arena challenge locator.)
             visual_indicators=[dict(name=n, position=[round(x, 4) for x in next(
-                m for k, nn, _, m in cell_locs if nn == n)[12:15]]) for n in g.indicators],
+                m for k, nn, _, m in list(cell_locs) + list(gl) if nn == n)[12:15]]) for n in g.indicators],
             trigger_boundary=dict(id=f'{g.trigger[0]:016X}', debug=g.trigger[1]),
             scoring_boundary=dict(id=f'{g.scoring[0]:016X}', debug=g.scoring[1]),
             skate2_spot_volumes=[f'{v:016X}' for v in g.spot_volumes],
@@ -1254,6 +2352,14 @@ def build_package(source, native, root=None):
             files=sorted(p for p, _ in files if f'/{g.name}/' in p or p.endswith(f'/{g.name}.xml')
                          or p.endswith(f'/{g.name}.vlt') or p.endswith(f'/{g.name}.bin')),
             notes=g.notes))
+    # Where Skate 3's location teleport puts the skater at each packaged locator group (round 396: the Challenge
+    # Map lists every map's goals; starting one on another Skate 2 map reloads into that map there, goals.txt
+    # place=; round 398: the group's spawn point, not the group, where the giver stands).
+    placements = {}
+    for path, data in files:
+        if path.startswith(LOCATOR_DIR + '/') and path.endswith('.rx2'):
+            for nm, m in spawn_points(eb0009_locators(data)).items():
+                placements.setdefault(nm, m)
     manifest = dict(
         format='NSV_GOALS_MANIFEST_V1', package=dict(
             id=PACKAGE_ID.decode(), directory=PACKAGE_DIR, archive=f'{PACK}_00000000.big',
@@ -1266,21 +2372,97 @@ def build_package(source, native, root=None):
                     own_the_spots_key=f'{h64(TYPE_GROUP):016X}',
                     state_graph='challenge_stategraph/ownthespot_shared_mlui'),
         global_locator_arenas=[f'{LOCATOR_DIR}/{n}' for n in sorted(used_arenas)],
+        locator_placements=placements,
         excluded=excluded, goals=manifest_goals, intros=intro_manifest,
+        photos=dict(group=photo.GROUP, group_key=f'{h64(photo.GROUP):016X}', template=photo.TEMPLATE,
+                    goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
+                                title=texts['English'][x.title].decode('latin1'),
+                                description=texts['English'][x.desc].decode('latin1'),
+                                hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
+                                location=x.location, start_location=x.start_location, intro=x.intro,
+                                intro_events=[list(e) for e in x.intro_events],
+                                intro_extras={e.name: e.intro for e in x.extra_intros},
+                                killed_it_points=x.killed, rewards=list(x.rewards), stream=x.stream,
+                                skate2_dlc_package=x.package or None,
+                                boundary=f'{x.boundary[0]:016X}', indicators=x.indicators, camera=x.camera,
+                                ai_route=photo.route_name(x), sequence=len(x.sequence), notes=x.notes)
+                           for x in photos],
+                    left_out=photos_left_out),
+        films=dict(group=film.GROUP, group_key=f'{h64(film.GROUP):016X}', template=film.TEMPLATE,
+                   goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
+                               title=texts['English'][x.title].decode('latin1'),
+                               description=texts['English'][x.desc].decode('latin1'),
+                               hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
+                               location=x.location, start_location=x.start_location, intro=x.intro,
+                               parts=len(x.parts), killed_it_points=x.killed, rewards=list(x.rewards),
+                               stream=x.stream, skate2_dlc_package=x.package or None,
+                               boundary=f'{x.boundary[0]:016X}', camera=x.camera, ai_route=photo.route_name(x),
+                               notes=x.notes) for x in films],
+                   left_out=films_left_out),
+        anywhere_films=dict(group=anyw.GROUP, group_key=f'{h64(anyw.GROUP):016X}', template=anyw.TEMPLATE,
+                            goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
+                                        title=texts['English'][x.title].decode('latin1'),
+                                        description=texts['English'][x.desc].decode('latin1'),
+                                        parts=len(x.parts), killed_it_points=x.killed,
+                                        objectives=[dict(text=x.s2_objective_labels[i], value=x.objective_param(i),
+                                                         lua=lua) for i, (lua, _) in enumerate(x.parts)],
+                                        notes=x.notes) for x in afilms],
+                            left_out=afilms_left_out),
+        skate=dict(group=skate.GROUP, group_key=f'{h64(skate.GROUP):016X}', template=skate.TEMPLATE,
+                   goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
+                               title=texts['English'][x.title].decode('latin1'),
+                               description=texts['English'][x.desc].decode('latin1'),
+                               hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
+                               location=x.location, intro=x.intro, boundary=f'{x.boundary[0]:016X}',
+                               stream=x.stream, skate2_dlc_package=x.package or None,
+                               ai_route=f'ch_{skate.ROUTE_KIND}_dwtn_{x.route_index:02d}' if x.route_index else None,
+                               ai_paths=len(getattr(x, 'path_names', [])),
+                               notes=x.notes) for x in games],
+                   left_out=games_left_out),
         teleports=dict(group=TELEPORT_GROUP, group_key=f'{h64(TELEPORT_GROUP):016X}', arena=TELEPORT_ARENA,
-                       markers=tp_manifest),
+                       markers=tp_manifest, skate2=s2tp_report),
+        races=dict(group=race.KINDS['race']['group'], group_key=f"{h64(race.KINDS['race']['group']):016X}",
+                   template=race.KINDS['race']['template'], goals=[race_row(x, texts) for x in races],
+                   left_out=races_left_out),
+        ftl=dict(group=race.KINDS['ftl']['group'], group_key=f"{h64(race.KINDS['ftl']['group']):016X}",
+                 template=race.KINDS['ftl']['template'], goals=[race_row(x, texts) for x in ftls],
+                 left_out=ftls_left_out),
+        contests=dict(parent_groups=[dict(group=ours, group_key=f'{h64(ours):016X}', skate3=s3)
+                                     for s3, ours in dict.fromkeys(
+                                         pg for k, v in contest.KINDS.items() if any(x.kind == k for x in contests)
+                                         for pg in contest.parent_groups(main, v['s3_group']))],
+                      groups=[dict(kind=k, group=v['group'], group_key=f"{h64(v['group']):016X}",
+                                   template=v['template']) for k, v in contest.KINDS.items()
+                              if any(x.kind == k for x in contests)],
+                      goals=[contest.contest_row(x, texts) for x in contests], left_out=contests_left_out),
+        hom=dict(group=hom.GROUP, group_key=f'{h64(hom.GROUP):016X}', template=hom.TEMPLATE,
+                 goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}', path=x.path,
+                             title=texts['English'][x.title].decode('latin1'),
+                             objectives=[dict(skate2=o[0], value=dict(o[1].ptrs).get(16, ''),
+                                              lua=dict(o[1].ptrs).get(0, '')) for o in x.objectives],
+                             locations=x.locations, notes=x.notes) for x in homs],
+                 left_out=homs_left_out),
+        security_zones=dict(group=zones.GROUP, group_key=f'{h64(zones.GROUP):016X}', zones=zone_rows,
+                            no_skate_raster=dict(file='no_skate_areas.bin', bytes=len(no_skate_raster),
+                                                 child_order=raster_order,
+                                                 patrol_points_inside=f'{raster_in} of {raster_n}')),
         files=[dict(path=p, bytes=len(d), sha256=hashlib.sha256(d).hexdigest()) for p, d in files])
     context = dict(main=main, framework=framework, s3db=s3db, goals=goals, hull_cells=hull_cells,
+                   external_records=lw_records, course_templates=course_templates,
+                   photos=photos + films + games + races + ftls + contests, photo_cells=photo_cells, all_arenas=arenas,
                    arenas={n: arenas[n] for n in used_arenas}, texts=texts, bank=bank, fw=fw, locals=locals_,
-                   newest=newest, intros=intro_manifest, teleports=tp_manifest)
+                   newest=newest, intros=intro_manifest, teleports=tp_manifest, no_skate_raster=no_skate_raster)
     return files, manifest, context
 
 
 # ---- validation -----------------------------------------------------------------------------
-def s3_collections(s3db):
-    """{(class, collection)} over every Skate 3 vault in db.big."""
+def s3_collections(s3db, on_demand=True):
+    """{(class, collection)} over every Skate 3 vault in db.big (on_demand=False: without the per-goal
+    challenge_local_data/* vaults, which the game loads only with their own goal)."""
     known = set()
     for path in s3db:
+        if not on_demand and path.startswith('data/db/challenge_local_data/'):
+            continue
         if path.endswith('.vlt') and path[:-4] + '.bin' in s3db:
             try:
                 v = VaultReader(s3db[path], s3db[path[:-4] + '.bin'])
@@ -1326,13 +2508,15 @@ def validate(files, manifest, context):
     paths = [p for p, _ in files]
     data = dict(files)
     if len(set(paths)) != len(paths):
-        raise ValueError('duplicate package paths')
+        import collections
+        raise ValueError('duplicate package paths: ' + ', '.join(
+            p for p, n in collections.Counter(paths).items() if n > 1))
     findings = []
     # 1. Vaults read back, record for record.
     vaults = {}
     for stem, recs in [(f'data/db/challengebanks/{BANK_VAULT}', context['bank']),
                        (f'data/db/{FRAMEWORK_VAULT}', context['fw'])] + \
-            [(f'data/db/challenge_local_data/{n}', [r]) for n, r in context['locals'].items()]:
+            [(f'data/db/challenge_local_data/{n}', r if isinstance(r, list) else [r]) for n, r in context['locals'].items()]:
         v = VaultReader(data[stem + '.vlt'], data[stem + '.bin'])
         got = {(r.cls, r.collection): r for r in v.records()}
         if len(got) != len(recs):
@@ -1351,9 +2535,18 @@ def validate(files, manifest, context):
     # 2. Naming contract and key collisions with Skate 3's own collections.
     s3 = s3_collections(context['s3db'])
     new = set()
-    for _, recs in vaults.values():
+    # Race course class chains: every Skate 3 race vault carries its own copy under these names
+    # (skate2_race_goals.COURSE_DEFAULTS), so ours share their keys by design.
+    course_chain = {('challenge_race_heats', 'races'), ('challenge_race_legs', 'races'),
+                    ('challenge_race_gates', 'races'), ('challenge_race_gates', 'default')}
+    # Contest round class chains, likewise in every Skate 3 contest vault (skate2_contest_goals).
+    course_chain |= {('challenge_contest_round', c) for c in ('main', 'contests', 'street', 'vert', 'demos')}
+    for stem, (_, recs) in vaults.items():
         for rec in recs:
             key = (h64(rec.cls), h64(rec.coll))
+            if (rec.cls, rec.coll) in course_chain and stem.startswith('data/db/challenge_local_data/'):
+                new.add(key)
+                continue
             if rec.coll != 'default':
                 if not rec.coll.startswith('nsv_'):
                     raise ValueError(f'naming contract: {rec.cls}/{rec.coll}')
@@ -1362,20 +2555,67 @@ def validate(files, manifest, context):
             new.add(key)
     findings.append(f'{len(new)} collections, all added ones named nsv_*, no key collides with Skate 3')
 
-    # 3. Parents resolve at construction (base vaults, then vaultlist order, then on-demand locals).
-    loaded = set(s3)
-    for stem in [f'data/db/{FRAMEWORK_VAULT}', f'data/db/challengebanks/{BANK_VAULT}'] + \
-            [f'data/db/challenge_local_data/{n}' for n in context['locals']]:
+    # 3. Parents resolve at construction: the always-loaded vaults (Skate 3's base vaults, then ours in
+    # vaultlist order), then each on-demand local vault on its own - another goal's local vault (Skate 3's
+    # race_dwtn_01 included) is not loaded with it (log 401: our race heats parented to 'races', a
+    # collection only Skate 3's race vaults define, so every inherited heat field read nil).
+    loaded = set(s3_collections(context['s3db'], on_demand=False))
+    for stem in [f'data/db/{FRAMEWORK_VAULT}', f'data/db/challengebanks/{BANK_VAULT}']:
         v, _ = vaults[stem]
         for r in v.records():
             if r.parent and (r.cls, r.parent) not in loaded:
                 raise ValueError(f'{stem}: parent {r.parent:016X} of {r.collection:016X} is not loaded first')
             loaded.add((r.cls, r.collection))
+    for stem in [f'data/db/challenge_local_data/{n}' for n in context['locals']]:
+        v, _ = vaults[stem]
+        local_loaded = set(loaded)
+        for r in v.records():
+            if r.parent and (r.cls, r.parent) not in local_loaded:
+                raise ValueError(f'{stem}: parent {r.parent:016X} of {r.collection:016X} is not loaded first')
+            local_loaded.add((r.cls, r.collection))
+
+    # 3b. Each challenges record cloned from a Skate 3 one resolves what Skate 3's inherits from the groups
+    # above it (log 409: the street and vert contest groups, put straight under the root, lost the StateGraph
+    # challenge_stategraph/contest_shared of Skate 3's 'contests' group, and none of them became a challenge).
+    m = context['main']
+    ours = {h64(r.coll): r for r in context['bank'] if r.cls == 'challenges'}
+    own_keys = {h64('Name'), A_GLOBAL_REF, A_LOCAL_REF, A_CONTENT_ID}
+    label = f'{m.label}:challenges/'
+
+    def resolve(rec, key):
+        while rec is not None:
+            if isinstance(rec, Rec):
+                hit = next((v for k, _, _, v in rec.entries if k == key), None)
+            else:
+                hit = next((m.entry_value(e) for e in rec.entries if e.key == key), None)
+            if hit is not None or not rec.parent:
+                return hit
+            rec = ours.get(rec.parent) or m.records.get((CH, rec.parent))
+        return None
+
+    inherited = 0
+    for r in ours.values():
+        if not r.source.startswith(label):
+            continue
+        src = m.record(CH, r.source[len(label):])
+        set_here = {e.key for e in src.entries} | own_keys
+        p = m.records.get((CH, src.parent))
+        while p is not None:
+            for e in p.entries:
+                if e.key not in set_here:
+                    set_here.add(e.key)
+                    if resolve(r, e.key) != resolve(src, e.key):
+                        raise ValueError(f'challenges/{r.coll} does not inherit {e.key:016X} as Skate 3\'s '
+                                         f'{r.source[len(label):]} does (a Skate 3 group above it is missing)')
+                    inherited += 1
+            p = m.records.get((CH, p.parent)) if p.parent else None
+    findings.append(f'{len(ours)} challenges records inherit what their Skate 3 sources do ({inherited} '
+                    'inherited values compared, StateGraph included)')
 
     # 4. Every RefSpec in the new records resolves (or is inherited unchanged from its retail template).
     classes = {c for c, _ in s3 | new}
     template_refs = set()
-    for src in (context['main'], context['framework']):
+    for src in (context['main'], context['framework'], *context.get('course_templates', [])):
         for r in src.records.values():
             for e in r.entries:
                 if e.target is not None and e.target >= src.stre:
@@ -1394,7 +2634,7 @@ def validate(files, manifest, context):
                     continue          # (fe_locations class, world key, locator name): checked in step 8
                 refs = entry_refs(v.bin, e, _blob_len(v, e), classes)
                 for ref in refs:
-                    if ref in s3 or ref in new:
+                    if ref in s3 or ref in new or ref in context['external_records']:
                         continue
                     (retail_unresolved if ref in template_refs else unresolved).add(ref)
                 if tname == 'AttribSysUtils::tVaultedRefSpec':
@@ -1425,21 +2665,25 @@ def validate(files, manifest, context):
         cell_locs, volumes = context['hull_cells'][g.name]
         if g.location not in gl_groups:
             raise ValueError(f'{g.name}: locator {g.location} not packaged')
-        names = {n for _, n, _, _ in cell_locs}
+        names = {n for _, n, _, _ in cell_locs} | {n for _, n, _, _ in context['arenas'][g.locator_file][1]}
         for n in g.indicators:
             if n not in names:
-                raise ValueError(f'{g.name}: indicator locator {n} not in its hull')
+                raise ValueError(f'{g.name}: indicator locator {n} not in its hull or arena')
         for vid, _ in (g.trigger, g.scoring):
             if vid not in volumes:
                 raise ValueError(f'{g.name}: volume {vid:016X} not in its hull')
-        if f'data/content/missions/{g.name}/cSim_Global.xsf' not in data:
+        for vid in g.objective_volumes:
+            if vid not in volumes:
+                raise ValueError(f'{g.name}: objective condition volume {vid:016X} not in its hull')
+        if g.hull_source and f'data/content/missions/{g.name}/cSim_Global.xsf' not in data:
             raise ValueError(f'{g.name}: hull not packaged')
         for props in g.props:
             if len(props) > HULL_NAME_MAX or f'data/content/missions/{props}/cSim_Global.xsf' not in data:
                 raise ValueError(f'{g.name}: props hull {props} not packaged')
     n_props = sum(len(g.props) for g in context['goals'])
     findings.append(f'{len(context["goals"])} goals: challenge locators in {len(gl_groups)} packaged groups, '
-                    f'indicator locators and trigger/scoring volumes in each goal hull, {n_props} props hulls')
+                    f'indicator locators, trigger/scoring volumes and own-it condition volumes in each goal '
+                    f'hull, {n_props} props hulls')
 
     # 5b. Geometry: each challenge locator lies inside the goal's boundary polygon and stream tiles.
     for g in context['goals']:
@@ -1471,7 +2715,7 @@ def validate(files, manifest, context):
     # 7. Intro cutscenes: superset files, scenes, records, audio and subtitles.
     (_, _, native_scene), (_, _, native_ice) = context['newest']
     scene, ice = data[SCENE_FILE], data[ICE_FILE]
-    added = len(context['intros']['goals'])
+    added = len({x['scene'] for x in context['intros']['goals'].values()})
     intros.verify_superset(native_scene, native_ice, scene, ice, added)
     records, _ = intros.read_scene_table(scene)
     by_name = {intros.scene_name(r): r for r in records}
@@ -1545,6 +2789,9 @@ def validate(files, manifest, context):
     findings.append(f'{len(TELEPORTS)} teleport markers: trigger volumes in their hulls, start/exit locators moved '
                     f'in {TELEPORT_ARENA}, records name them; world dist_downtown resolves')
 
+    if context.get('photos'):
+        import skate2_photo_goals as photo
+        findings.append(photo.validate_photos(data, context['photos'], context['photo_cells'], context['all_arenas']))
     n = context['intros']
     findings.append(f'{added} intro scenes appended to {n["native_scene"]["origin"]} scene_'
                     f'{n["native_scene"]["number"]:03d} / ice_{n["native_ice"]["number"]:03d} with every native '
@@ -1584,23 +2831,32 @@ def catalog_ids(path, data):
 def collision_report(native, files):
     """Goal trigger volume ids, SFIL asset GUIDs and cell ids against Skate 3's own missions."""
     s3m = read_archive(native / 'content/missions.big', lambda n: n.endswith(('.xsf', '.xsm')))
-    s3_volumes, s3_guids, s3_cells = set(), set(), set()
+    s3_volumes, s3_cells = set(), set()
+    s3_guid_hulls = {}
     for path, data in s3m.items():
         s3_cells |= catalog_ids(path, data)
         if path.endswith('.xsf'):
             for guid, _, (arena, _) in assets(data):
-                s3_guids.add(guid)
+                s3_guid_hulls.setdefault(guid, set()).add(path.split('/')[3])
                 s3_volumes.update(eb0019_volumes(arena))
-    volumes, guids, cells = set(), set(), set()
+    volumes, guids, cells, presentation = set(), set(), set(), set()
     for path, data in files:
         cells |= catalog_ids(path, data)
         if path.endswith('.xsf'):
             for guid, _, (arena, _) in assets(data):
-                guids.add(guid)
+                (presentation if path.endswith('/cPres_Global.xsf') else guids).add(guid)
                 volumes.update(eb0019_volumes(arena))
-    return dict(volumes=sorted(volumes & s3_volumes), guids=sorted(guids & s3_guids),
+    # A GUID Skate 3 itself reuses across two or more of its missions is hull-scoped (see clashes() in
+    # build_package); only one tied to a single Skate 3 mission counts as a collision, and only in simulation
+    # data: a presentation asset (cPres_Global: a props model) is the same model in both games.
+    shared = guids & set(s3_guid_hulls)
+    pres_shared = (presentation - guids) & set(s3_guid_hulls)
+    return dict(volumes=sorted(volumes & s3_volumes),
+                guids=sorted(g for g in shared if len(s3_guid_hulls[g]) < 2),
+                hull_scoped=sorted(g for g in shared if len(s3_guid_hulls[g]) >= 2),
+                presentation=sorted(pres_shared),
                 cells=sorted((cells & s3_cells) - {0}),
-                counts=(len(volumes), len(s3_volumes), len(guids), len(s3_guids), len(cells), len(s3_cells)))
+                counts=(len(volumes), len(s3_volumes), len(guids), len(s3_guid_hulls), len(cells), len(s3_cells)))
 
 
 # ---- install --------------------------------------------------------------------------------
@@ -1632,25 +2888,148 @@ def install(root, files, manifest):
     manifest = dict(manifest, archive_bytes=len(archive),
                     archive_sha256=hashlib.sha256(archive).hexdigest())
     (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='ascii')
-    lines = ['NSV_GOALS_V1', str(len(manifest['goals'])),
-             f'root {h64(ROOT):016X} {ROOT}', f'group {h64(TYPE_GROUP):016X} {TYPE_GROUP}']
-    lines += [f"goal {g['collection_key']} {g['name']} {g['source']}" for g in manifest['goals']]
-    # Every other challenge collection of the package: src/ keeps all of them off other maps.
-    lines.append(f'group {h64(TELEPORT_GROUP):016X} {TELEPORT_GROUP}')
-    # exit=: the teleport's destination locator. Its World is Downtown's (NSV's template), so src/
-    # tells this in-city hop from a Skate 3 Locations pick in Downtown (which must reload) by name.
-    lines += [f"teleport {h64(t['name']):016X} {t['name']} exit={t['exit_locator']}" for t in TELEPORTS]
-    # intro <scene id> <goal> speaker= line=: Reda's line in each Skate 2 intro. Skate 3's cutscene player
-    # reads a scene's speech from ICE channels 138-140 at scene start (sub_82826C98); the Skate 2 intro
-    # objects leave them empty (log 356), so src/ hands it this line instead.
-    for name, intro in sorted(manifest['intros']['goals'].items()):
-        speech = [a for a in intro['audio'] if a['speaker'] == REDA]
-        if len(speech) != 1:
-            raise ValueError(f'{name}: expected one Reda line in its intro, got {len(speech)}')
-        lines.append(f"intro {intro['id']} {name} speaker={REDA} line={speech[0]['line']}")
-    (stage / 'goals.txt').write_text('\n'.join(lines) + '\n', encoding='ascii')
+    (stage / 'goals.txt').write_text(goals_txt(manifest), encoding='ascii')
+    (stage / 'volumes.txt').write_text(volumes_txt(files, manifest), encoding='ascii')
     (stage / MARKER).write_bytes(b'NSV Skate 2 Own the Spot goals package\n')
     return package, header, stage, archive
+
+
+def volumes_txt(files, manifest):
+    """volumes.txt for src/ (diagnostics, skate3_skate2_goals_log): every trigger volume of each goal's
+    packaged hulls, "<id> <goal> <role> min xyz max xyz" (AABB at +80/+96 of the 0xF0 volume)."""
+    import skate2_photo_goals as photo
+    hulls = {}
+    for g in manifest['goals']:
+        roles = {g['trigger_boundary']['id']: 'boundary', g['scoring_boundary']['id']: 'scoring',
+                 **{v: 'spot' for v in g['skate2_spot_volumes']}}
+        hulls[g['name']] = (g['name'], roles)
+    for section in ('photos', 'films', 'skate'):
+        for g in manifest.get(section, {}).get('goals', []):
+            for h in g['hulls']:
+                hulls[h['name']] = (g['name'], {g['boundary']: 'boundary'})
+    boxes, owner = {}, {}
+    data = {p: d for p, d in files if p.endswith('/cSim_Global.xsf') and p.startswith('data/content/missions/')}
+    for hull, (goal, roles) in hulls.items():
+        found, _ = photo.hull_geometry({p: d for p, d in data.items() if p.split('/')[3] == hull}, {hull})
+        for vid, box in found.items():
+            boxes[vid] = box
+            owner[vid] = (goal, roles.get(f'{vid:016X}', 'volume'))
+    lines = [f'{vid:016X} {owner[vid][0]} {owner[vid][1]} ' + ' '.join(f'{c:.2f}' for c in (*lo, *hi))
+             for vid, (lo, hi) in sorted(boxes.items())]
+    return '\n'.join(lines) + '\n'
+
+
+def race_row(x, texts):
+    """Manifest row of a Skate 2 race or follow-the-leader goal."""
+    import skate2_race_goals as race
+    return dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
+                title=texts['English'][x.title].decode('latin1'),
+                description=texts['English'][x.desc].decode('latin1'),
+                hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
+                location=x.location, start_location=x.start_location, stream=x.stream,
+                heats=[dict(time_limit=h['time'], start=h['start'], gates=[len(l) for l in h['legs']],
+                            split_triggers=[len(s) for s in h.get('splits', [])], include321=h.get('include321', False),
+                            cutscenes={race.NIS_LABELS[k]: dict(b.ptrs).get(0, '') for k, b in h.get('nis', {}).items()})
+                       for h in x.heats],
+                intro=x.intro,
+                finish=f'{x.boundary[0]:016X}', competitors=x.s2_competitors, skate2_route=x.s2_route,
+                ai_route=f"ch_{x.kind}_dwtn_{x.route_index:02d}" if x.route_index else None, camera=x.camera,
+                notes=x.notes)
+
+
+def goal_locators(x):
+    """The goal's own locators (Location, StartLocation, MapStartLocation), in that order."""
+    loc = x.get('location')
+    names = [loc['name'] if isinstance(loc, dict) else loc, x.get('start_location'), x.get('map_start_location')]
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def goals_txt(manifest):
+    """goals.txt for src/: every challenge collection of the package (src/ keeps them off other maps)."""
+    lines = ['NSV_GOALS_V1', str(len(manifest['goals'])),
+             f'root {h64(ROOT):016X} {ROOT}', f'group {h64(TYPE_GROUP):016X} {TYPE_GROUP}']
+
+    def playable(kind, x):
+        # stream=: the Skate 2 world stream the goal runs in (src/ keeps it off every other map; BAM
+        # default). locators=: the goal's own locators. The pause menu's Challenge Map starts a goal by
+        # teleporting to one of them; their World is Downtown's (NSV's template), so src/ tells this
+        # in-city hop from a Skate 3 pick in Downtown (which must reload) by name, like exit= below.
+        # place=<locator>@<16 floats>: where the location teleport puts the skater at each of those locators (its
+        # first spawn record, spawn_points; round 396: a Challenge Map start of a goal on another Skate 2 map
+        # reloads into that map there).
+        places = manifest.get('locator_placements', {})
+        return (f"{kind} {x['collection_key']} {x['name']} {x['source']}" +
+                (f" stream={x['stream']}" if x['stream'] != 'BAM' else '') +
+                f" locators={','.join(goal_locators(x))}" +
+                ''.join(f" place={n}@" + ','.join(f'{v:.9g}' for v in places[n])
+                        for n in goal_locators(x) if n in places))
+    lines += [playable('goal', g) for g in manifest['goals']]
+    lines.append(f'group {h64(TELEPORT_GROUP):016X} {TELEPORT_GROUP}')
+    for section, kind in (('photos', 'photo'), ('films', 'film'), ('skate', 'skate'), ('races', 'race'), ('ftl', 'ftl')):
+        part = manifest.get(section, {})
+        if part.get('goals'):
+            lines.append(f"group {part['group_key']} {part['group']}")
+            lines += [playable(kind, x) for x in part['goals']]
+    # Anywhere team films: no locators (filmed where the player is), listed like the other films.
+    part = manifest.get('anywhere_films', {})
+    if part.get('goals'):
+        lines.append(f"group {part['group_key']} {part['group']}")
+        lines += [f"film {x['collection_key']} {x['name']} {x['source']}" for x in part['goals']]
+    # contest: Skate 2's best trick, bowl series / jam and demo contests (one group per Skate 3 contest type).
+    part = manifest.get('contests', {})
+    for grp in part.get('parent_groups', []):          # nsv_goals_contests (Skate 3's 'contests')
+        lines.append(f"group {grp['group_key']} {grp['group']}")
+    for grp in part.get('groups', []):
+        lines.append(f"group {grp['group_key']} {grp['group']}")
+        lines += [playable('contest', x) for x in part['goals'] if x['kind'] == grp['kind']]
+    # exit=: the teleport's destination locator. Its World is Downtown's (NSV's template), so src/
+    # tells this in-city hop from a Skate 3 Locations pick in Downtown (which must reload) by name.
+    # place=<exit>@<16 floats>: where the exit puts the skater (round 393; src/ uses it for an exit on another
+    # stream, and where the game's own locator lookup lands elsewhere). stream=: the stream the teleport runs on
+    # (default BAM); to=: the stream its exits are on, when another (the Training Facility pair).
+    def place(locator, m):
+        return f'place={locator}@' + ','.join(f'{v:.9g}' for v in m)  # float32 exact
+    lines += [f"teleport {h64(t['name']):016X} {t['name']} exit={t['exit_locator']} "
+              + place(t['exit_locator'], t['exit_matrix']) for t in manifest['teleports']['markers']]
+    # Skate 2's own teleports (round 393): every exit (the ramp elevators have four).
+    lines += [f"teleport {x['collection_key']} {x['name']} " + ' '.join(f'exit={e}' for e in x['exits']) + ' '
+              + ' '.join(place(e, x['exit_matrices'][e]) for e in x['exits'])
+              + (f" stream={x['stream']}" if x['stream'] != 'BAM' else '') + (f" to={x['to']}" if x['to'] else '')
+              for x in manifest.get('teleports', {}).get('skate2', [])]
+    # hom: Skate 2's anywhere Hall of Meat goals (no locators: they start where the player is).
+    part = manifest.get('hom', {})
+    if part.get('goals'):
+        lines.append(f"group {part['group_key']} {part['group']}")
+        lines += [f"hom {x['collection_key']} {x['name']} {x['source']}" for x in part['goals']]
+    # zone: Skate 2's no-skate zones (security guards on patrol waypoints); not listed as goals.
+    zones = manifest.get('security_zones', {})
+    if zones.get('zones'):
+        lines.append(f"group {zones['group_key']} {zones['group']}")
+        lines += [f"zone {z['collection_key']} {z['name']} {z['source']}" for z in zones['zones']]
+    # intro <scene id> <goal> [speaker= line=] [effect=]: the lines of each Skate 2 intro. Skate 3's
+    # cutscene player reads a scene's speech from ICE channels 138-140 and its post-produced effect
+    # (speaker 99) from 141-142 at scene start (sub_82826C98); the Skate 2 intro objects leave both
+    # empty (logs 356, 367: 141=0 for every Skate 2 scene), so src/ hands it these lines instead. The
+    # pro film intros' conversations are effect lines (nis.big 99_5024_TK_GH2).
+    base_goals = {g['name'] for g in manifest['goals'] if not g.get('skate2_dlc_package')}
+    for name, intro in sorted(manifest['intros']['goals'].items()):
+        speech = [a for a in intro['audio'] if a['speaker'] != EFFECT_SPEAKER]
+        effect = [a for a in intro['audio'] if a['speaker'] == EFFECT_SPEAKER]
+        if name in base_goals and [a['speaker'] for a in speech] != [REDA]:
+            raise ValueError(f'{name}: expected one Reda line in its intro, got {speech}')
+        if len(speech) > 1 or len(effect) > 1:
+            raise ValueError(f'{name}: the cutscene player starts one speech and one effect line, got {intro["audio"]}')
+        if not speech and not effect:
+            continue
+        options = [f"speaker={speech[0]['speaker']} line={speech[0]['line']}"] if speech else []
+        options += [f"effect={effect[0]['line']}"] if effect else []
+        lines.append(f"intro {intro['id']} {name} {' '.join(options)}")
+    # s2scene <scene id> <scene>: every scene the package appends from Skate 2 (Skate 3 plays them with its own
+    # ICE code; src/ bridges the units that differ, e.g. a cutscene camera field of view in radians where
+    # Skate 3 reads degrees: log 406, Appleyard's intro).
+    scenes = {intro['id']: intro['scene'] for intro in manifest['intros']['goals'].values()}
+    lines += [f's2scene {sid} {scene}' for sid, scene in sorted(scenes.items())]
+    return '\n'.join(lines) + '\n'
 
 
 def uninstall(root):
@@ -1669,6 +3048,8 @@ def main():
     ap.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
     ap.add_argument('--source', type=Path, default=REPO.parent / 'Skate 2' / 'data')
     ap.add_argument('--native-data', type=Path, help='Skate 3 data directory (default: <root>/game/data)')
+    ap.add_argument('--dlc-source', type=Path, help='folder holding the Skate 2 DLC packages (searched '
+                    'recursively): adds the DLC map Own the Spots')
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--dry-run', action='store_true', help='build and validate without installing')
     args = ap.parse_args()
@@ -1678,7 +3059,7 @@ def main():
     native = args.native_data or args.root / 'game' / 'data'
     if not (args.source / 'db/db.big').is_file() or not (native / 'big/db.big').is_file():
         ap.error('original Skate 2 data and Skate 3 game data are required')
-    files, manifest, context = build_package(args.source, native, args.root)
+    files, manifest, context = build_package(args.source, native, args.root, args.dlc_source)
     findings = validate(files, manifest, context)
     clash = collision_report(native, files)
     for kind in ('volumes', 'guids', 'cells'):
@@ -1687,6 +3068,12 @@ def main():
     n = clash['counts']
     findings.append(f'no collision with Skate 3 missions: trigger volumes {n[0]} vs {n[1]}, '
                     f'SFIL asset GUIDs {n[2]} vs {n[3]}, catalog cell ids {n[4]} vs {n[5]}')
+    if clash['hull_scoped']:
+        findings.append(f"{len(clash['hull_scoped'])} asset GUID(s) also in several Skate 3 missions (hull-scoped): "
+                        + ', '.join(f'{v:016X}' for v in clash['hull_scoped']))
+    if clash['presentation']:
+        findings.append(f"{len(clash['presentation'])} presentation asset GUID(s) (props models) shared with Skate 3 "
+                        "missions: " + ', '.join(f'{v:016X}' for v in clash['presentation']))
     manifest['validation'] = findings
     for line in findings:
         print('check:', line)
@@ -1694,6 +3081,7 @@ def main():
         print(f'dry run: {len(files)} files, {len(manifest["goals"])} goals')
         return
     package, header, stage, archive = install(args.root, files, manifest)
+    (stage / 'no_skate_areas.bin').write_bytes(context['no_skate_raster'])
     print(f'installed {package.name}/{PACK}_00000000.big ({len(archive)} bytes, {len(files)} files, '
           f'{len(manifest["goals"])} goals); header {header.name}; staging {stage}')
 

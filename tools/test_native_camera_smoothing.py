@@ -37,6 +37,7 @@ struct RawCamSample { double t; float view[16]; float proj[16]; };
 std::mutex g_cam_samples_mutex;
 std::vector<RawCamSample> g_cam_samples;
 double g_smooth_play = 0.0;
+double g_camera_restart_t = -1.0;
 bool g_smooth_active = false;
 float g_smooth_err_ms = 0.0f, g_smooth_period_ms = 0.0f, g_smooth_age_ms = -1.0f;
 uint32_t g_smooth_events = 0;

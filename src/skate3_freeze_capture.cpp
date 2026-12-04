@@ -7,6 +7,7 @@
 
 #include "skate3_freeze_capture.h"
 #include "skate3_freeze_watchdog.h"
+#include "skate3_perf_recorder.h"
 #include "skate3_thread_snapshot.h"
 #include "skate3_world_loading.h"
 
@@ -40,6 +41,12 @@ REXCVAR_DEFINE_BOOL(skate3_paint_stall_capture, false, "Skate 3",
     "not painted a requested frame for one second, capture all thread stacks three times, "
     "500 ms apart, to logs/paint_stall_* text files (at most four per session). Needs "
     "presenter_paint_request_reissue_ms > 0. Windows only.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(skate3_paint_stall_capture_ms, 1000, "Skate 3",
+    "skate3_paint_stall_capture: how long the window must go without a paint before the stacks are "
+    "captured. Log 398's intro hitch was a run of ~500 ms paint gaps, under the one-second default.")
+    .range(300, 10000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace skate3::freeze_capture {
@@ -236,8 +243,10 @@ GameplayUpdate::~GameplayUpdate() {
   completed.fetch_add(1, std::memory_order_release);
 }
 
+// Any map (user, log 425: Skate 3's Carverton contest froze on a University map, where the New San Van
+// watchdog was not armed and Delete did nothing).
 void Request() {
-  if (Enabled() && skate3::world_loading::IsSkate2Gameplay()) {
+  if (Enabled()) {
     manual_requested.store(true);
     REXLOG_INFO("sim-freeze: manual capture requested (Delete)");
   }
@@ -262,7 +271,7 @@ void StartPaintStallWatch() {
         }
         const uint64_t stall_ms = REXCVAR_GET(skate3_paint_stall_capture)
                                       ? rex::ui::Presenter::UIPaintStallMs() : 0;
-        if (stall_ms < 1000) {
+        if (stall_ms < uint64_t(REXCVAR_GET(skate3_paint_stall_capture_ms))) {
           latched = false;
           continue;
         }
@@ -270,6 +279,11 @@ void StartPaintStallWatch() {
         latched = true;
         REXLOG_WARN("paint-stall: the window has not painted for {} ms; capturing thread stacks",
                     stall_ms);
+        // Log 399: the intro's ~500 ms paint gaps were GPU-bound (UI thread in vkAcquireNextImage,
+        // CPU threads half idle); stacks cannot show GPU time. The recorder's history around the
+        // stall holds per-100 ms GPU utilization/clocks, VRAM use vs budget and per-frame render
+        // phases. Its own drop detector watches the guest frame rate, which kept going.
+        skate3::perf_recorder::RequestCapture("window paint stall");
         capture = std::make_unique<Capture>(++captures, "window-paint-stalled", now,
                                             "paint_stall_");
       }
@@ -278,13 +292,16 @@ void StartPaintStallWatch() {
 #endif
 }
 
-void Poll(bool native_recent, bool menu_paused) {
+void Poll(bool native_recent, bool menu_paused, uint64_t guest_frames) {
 #if defined(_WIN32)
   struct State {
     Watchdog watchdog;
     std::unique_ptr<Capture> capture;
     unsigned captures = 0;
     int64_t next_progress_us = 0;
+    uint64_t last_guest_frames = 0;
+    int64_t last_guest_frame_us = 0;
+    bool frame_stall_latched = false;
   };
   // The existing recorder is detached. Do not destroy its state during static
   // teardown; Shutdown stops capture work before the application closes.
@@ -308,8 +325,26 @@ void Poll(bool native_recent, bool menu_paused) {
   const bool automatic = watchdog.Poll(now, last_completed_us.load(std::memory_order_acquire),
                                        completed.load(std::memory_order_acquire), eligible);
   const bool manual = manual_requested.exchange(false) && Enabled();
-  if (!capture && captures < 8 && (automatic || manual)) {
-    capture = std::make_unique<Capture>(++captures, manual ? "Delete" : "gameplay-update-stalled", now);
+  // Guest frame stall, any map (user, log 425: the picture froze at Skate 3's Carverton contest while the
+  // game thread kept updating; the render and GPU threads went silent). Loading screens and menus still
+  // present frames, so five seconds without one is a hang. Once per stall; re-armed by the next frame.
+  bool frame_stall = false;
+  if (guest_frames != state->last_guest_frames || state->last_guest_frame_us == 0) {
+    state->last_guest_frames = guest_frames;
+    state->last_guest_frame_us = now;
+    state->frame_stall_latched = false;
+  } else if (Enabled() && guest_frames != 0 && !menu_paused && !state->frame_stall_latched &&
+             now - state->last_guest_frame_us >= 5'000'000) {
+    state->frame_stall_latched = true;
+    frame_stall = true;
+    REXLOG_WARN("sim-freeze: no guest frame for {} ms (game update age {} ms); capturing thread stacks",
+                (now - state->last_guest_frame_us) / 1000, (now - last_completed_us.load()) / 1000);
+  }
+  if (!capture && captures < 8 && (automatic || manual || frame_stall)) {
+    capture = std::make_unique<Capture>(++captures,
+                                        manual ? "Delete" : frame_stall ? "guest-frames-stalled"
+                                                                        : "gameplay-update-stalled",
+                                        now, frame_stall ? "frame_stall_" : "nsv_freeze_");
   }
   if (capture && capture->Poll(now)) capture.reset();
 #endif

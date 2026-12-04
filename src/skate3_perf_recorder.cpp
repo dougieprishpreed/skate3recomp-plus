@@ -849,15 +849,21 @@ uint32_t ActivityTotal(Activity a) {
 
 bool RenderPaused() { return g_render_paused.load(std::memory_order_relaxed); }
 
-void RequestCapture() {
+std::atomic<const char*> g_capture_reason{"Home key"};
+
+void RequestCapture(const char* reason) {
   if (!REXCVAR_GET(skate3_perf_recorder)) {
-    REXLOG_WARN("perf-capture: Home pressed, but the performance recorder is off "
-                "(skate3_perf_recorder = false): nothing will be written");
+    REXLOG_WARN("perf-capture: {} capture requested, but the performance recorder is off "
+                "(skate3_perf_recorder = false): nothing will be written", reason);
     return;
   }
   const int64_t now = NowUs();
-  g_manual_press_us.store(now, std::memory_order_release);
-  REXLOG_WARN("perf-capture: capture requested (Home); writing in ~6 s");
+  int64_t pending = 0;
+  if (!g_manual_press_us.compare_exchange_strong(pending, now, std::memory_order_acq_rel)) {
+    return;  // one capture window at a time
+  }
+  g_capture_reason.store(reason, std::memory_order_release);
+  REXLOG_WARN("perf-capture: capture requested ({}); writing in ~6 s", reason);
   // audio_output_tap_seconds > 0: the same key saves the last seconds of the
   // game's mixed audio right away (what was heard just before the press).
   {
@@ -1972,7 +1978,7 @@ void SamplerLoop() {
     g_ticks.Push(t);
     const int64_t c4 = NowUs();
     skate3::freeze_capture::Poll(now - g_last_native_us.load(std::memory_order_relaxed) < 1'000'000,
-                                 t.render_paused != 0);
+                                 t.render_paused != 0, guest1);
     cost_threads_us += double(c1 - c0);
     cost_proc_us += double(c2 - c1) + double(c4 - c3);
     cost_gpu_us += double(c3 - c2);
@@ -2065,7 +2071,7 @@ void SamplerLoop() {
           min_fps = std::min(min_fps, float(tk.guest_frames * 1e6 / tk.len_us));
         }
       }
-      WriteCapture("Home key", press, Window{press, press + kManualCaptureUs},
+      WriteCapture(g_capture_reason.load(std::memory_order_acquire), press, Window{press, press + kManualCaptureUs},
                    Window{press - 20'000'000, press}, ref, min_fps);
     }
   }

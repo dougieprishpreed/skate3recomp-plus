@@ -1,11 +1,24 @@
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <cstdint>
 #include <string>
 
 namespace rex::filesystem { class VirtualFileSystem; }
+struct PPCContext;
 namespace skate3::world_loading {
+// cLivingWorldPresEntity::Update exit (sub_827C1188, sim thread): goal-giver trace pairing
+// (skate3_skate2_goal_giver_trace); no-op unless a created giver is being watched.
+void GiverPresTick(PPCContext& ctx, uint8_t* base, uint32_t pres);
+// The face-animated characters' draw pass (sub_827BD258, src/skate3_face_draw_pass.cpp): guest address of a table
+// of 8 face pose buffer pointers for this presentation manager, or 0 when Skate 3's three apply.
+uint32_t FaceAnimatedPoseTable(uint8_t* base, uint32_t manager);
+// After that draw pass: checks the pose buffers' guards, logs and clears an overrun.
+void FaceAnimatedPoseCheck(uint8_t* base);
+// Before Install: the user data root holding the career saves
+// (<XUID>/454108E6/00000001/ALIAS_SKATER/SKATER.P), for New San Van resume.
+void SetCareerSaveRoot(const std::filesystem::path& user_data_root);
 void Install(rex::filesystem::VirtualFileSystem* vfs, const std::filesystem::path& app_root);
 void RequestLoad();
 // Locations-menu New San Van pick: the world key to hand the retail teleport
@@ -16,9 +29,61 @@ bool ArmMenuSpawn(uint8_t* base, const std::string& label, const std::string& st
                   uint64_t& world_key);
 // Before the retail location teleport: leaving New San Van must reload; the
 // goals package's own teleports (destination locator listed in goals.txt)
-// stay in the city.
-void BeforeRetailTeleport(uint8_t* base, uint64_t world, const std::string& locator);
+// stay in the city. Returns the world key the teleport should name (a goal start inside New San Van names the
+// loaded template district so the game does not reload).
+uint64_t BeforeRetailTeleport(uint8_t* base, uint64_t world, const std::string& locator);
+// A goals-package teleport exit (goals.txt place=): 0 = not one (or not in New San Van), 1 = on the loaded
+// stream, 2 = on another Skate 2 stream (the Training Facility pair; the caller reloads into `stream` through
+// ArmMenuSpawn). teleport = its nsv_ name, matrix = the exit locator's matrix (rows; row 3 = position).
+int PackageTeleportExit(const std::string& locator, std::string& teleport, std::string& stream,
+                        std::array<float, 16>& matrix);
+// A Challenge Map start of a goals-package goal on another Skate 2 stream than the loaded one (round 396): true with
+// the goal's nsv_ name, its stream and the start locator's matrix (goals.txt place=); the caller reloads into that
+// stream through ArmMenuSpawn.
+bool PackageGoalStartElsewhere(const std::string& locator, std::string& goal, std::string& stream,
+                               std::array<float, 16>& matrix);
 bool IsSkate2Gameplay();
+// New San Van goal start black screen (round 371, skate3_skate2_goal_start_black): true while the native frame
+// shows black under its 2D UI instead of the world: from an in-city goal start until its sign-up screen is up
+// (ui_up: 2D UI drawn without the popup blur), and from gameplay resuming after the sign-up until the renderer
+// draws the intro's first published scene (scene_generation: FrameScene::generation being drawn). Render
+// thread, once per frame.
+bool GoalStartBlack(uint64_t scene_generation, bool ui_up);
+// Guest render thread, at each published scene (BuildFrameScene): ends the wait for the intro's first frame.
+void GoalStartScenePublished(uint64_t generation);
+// The living-world population gates (manager +0xA8 high byte: 0x20 ped spawning, 0x10 ped census, 0x08
+// vehicles), 0x100 when no population manager was seen; for diagnostics.
+uint32_t PopulationGatesForLog(uint8_t* base);
+// Ped spawning since the last call (census samples and targets, selections, ped factory), for the 15 s line.
+std::string PedSpawnWindowForLog();
+// Inside a ped spawn request (sub_826B8038) on this thread, its living-world record lookup (which 0,
+// sub_8254ED30) or census slot (which 1, sub_8269A6E8) reports whether it found one; no-op otherwise.
+void NotePedRequestLookup(int which, bool found);
+// New San Van's Skate 2 no-skate paint (goals package no_skate_areas.bin, 1 m): 0 none, 1 NoSkateZone_Area,
+// 2 NoSkateZone_Buffer, 3 HighAlert_Area, 4 HighAlert_Buffer at world (x, z).
+int NoSkateAreaAt(float x, float z);
+// Skate 2's per-area colour grading (mods/skate2/area-looks-v1/area_looks.bin, tools/build_skate2_area_looks.py):
+// the colour cube Skate 2 paints at world (x, z) (WorldPainter layer 0x13; unpainted = the class default
+// cc_financial), or -1 outside New San Van's painted tiles. Each cube is 32^3 RGBA8 in the postfx uber's LUT
+// layout (x = green, y = red flipped, z = blue).
+int AreaColourCubeAt(float x, float z);
+int AreaColourCubeCount();
+const uint8_t* AreaColourCube(int index);
+const char* AreaColourCubeName(int index);
+// Skate 2's other per-area render layers (same file): fog (material_fog: rgba, exponent, start, strength,
+// end), sky (material_sky: tint rgb, saturation, pre-tone multiplier, sun glow scale, 0), exposure (auto-
+// exposure tuning: target, min, max, rate) and bloom (the five post_fx floats), each crossfaded over
+// fade_seconds as the camera at world (x, z) crosses into another painted area. Returns false (and
+// publishes no exposure) when off, outside New San Van, without data or before every layer has a value.
+struct AreaLookValues {
+  float fog[8];
+  float sky[7];
+  float exposure[4];
+  float bloom[5];
+};
+bool UpdateAreaLooks(float x, float z, bool enabled, double fade_seconds, bool log, AreaLookValues* out);
+// The exposure UpdateAreaLooks published last (the auto-exposure pin holds the world at it), 0 = none.
+float AreaLookExposure();
 // Native shadow lifetime: changes for EVERY configured map, including a
 // reload of the same district. Bit 0 identifies the loaded Skate 2 world
 // before the gameplay flag is enabled; upper bits are a monotonic serial.

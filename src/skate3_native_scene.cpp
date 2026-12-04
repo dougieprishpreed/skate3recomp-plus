@@ -15,6 +15,8 @@
 #include "native/skate3_native_cull_probe.h"
 #include "skate3_perf_recorder.h"
 #include "skate3_world_loading.h"
+#include "skate3_write_watch.h"
+#include "skate3_nsv_menu.h"
 
 #include "generated/skate3_init.h"
 
@@ -45,6 +47,7 @@
 #include <rex/chrono/guest_tick_trace.h>
 #include <rex/cvar.h>
 #include "native/skate3_native_performance.h"
+#include <rex/graphics/app_readback.h>
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/kernel/guest_presence.h>
 #include <rex/logging.h>
@@ -109,6 +112,7 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_texture_probe, false, "Skate 3",
 #include "native/skate3_native_guest_read.h"
 #include "native/skate3_native_lw.h"
 #include "native/skate3_native_palette.h"
+#include "native/skate3_native_retention.h"
 // Offline-compiled SPIR-V for the native shaders (compiled from the HLSL
 // sources with DXC): the Vulkan RHI backend consumes these blobs; the D3D12
 // backend runtime-compiles the embedded HLSL as before.
@@ -126,6 +130,11 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_texture_probe, false, "Skate 3",
 #endif
 
 REXCVAR_DECLARE(std::string, skate3_native_render_snapshot_dir);
+REXCVAR_DECLARE(bool, skate3_native_render_photo_compose_trace);
+REXCVAR_DECLARE(bool, skate3_skate2_area_looks);
+REXCVAR_DECLARE(double, skate3_skate2_area_looks_fade_seconds);
+REXCVAR_DECLARE(bool, skate3_skate2_area_looks_log);
+REXCVAR_DECLARE(bool, skate3_skate2_goals_log);
 
 REXCVAR_DEFINE_BOOL(skate3_native_skinned_pair_log, false, "Skate 3",
                     "Diagnostic: every 30 s, how many skinned draws sharing a mesh (traffic cars, pedestrians, "
@@ -457,6 +466,16 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_splines, true, "Skate 3",
                     "marker beams; spline_darken/spline_default shaders) inside the "
                     "native scene pass")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_crowds, true, "Skate 3",
+                    "Draw the contest crowds: the game's crowd impostor billboards (crowdimposter_default) "
+                    "inside the native scene pass, textured from the crowd atlas the game renders each frame "
+                    "(read back to guest memory for the native decoder)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_particles, true, "Skate 3",
+                    "Draw the game's particle effects (dirt, grass, leaves, pebbles, dust poofs, manhole "
+                    "steam, camera flashes: the lionREC particle pass) inside the native scene pass, as the "
+                    "game draws them right after the contest crowd")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_selection_outline, true, "Skate 3",
                     "Replay the park-editor / object-mover selected-object outline: the "
                     "game stencil-marks the selected object after the sky and a postfx "
@@ -564,7 +583,17 @@ REXCVAR_DEFINE_BOOL(
     "CPU-composes the framed card into the card texture at the grab (the "
     "burst makes its inputs real), and the native 2D replay samples that "
     "same texture; the display screen renders fully native. Turn ON as a "
-    "safety hatch if the display screen misrenders natively.")
+    "safety hatch if the display screen misrenders natively. BROKEN since "
+    "the native 2D path (logs 388-389: the window stops painting while "
+    "yielded); keep off.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(
+    skate3_native_render_scene_photo_nsv_native_shot, false, "Skate 3",
+    "New San Van photo goals: keep the game's own re-render of the shot out of "
+    "the screenshot target until the grab has read the native image (the "
+    "emulated New San Van render has false colours). OFF by default (log 392): "
+    "the magazine cover's layers are composed in that same target before the "
+    "grab returns, so the cover came out as the bare photo.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(
     skate3_native_render_scene_photo_native, true, "Skate 3",
@@ -1169,6 +1198,22 @@ REXCVAR_DEFINE_INT32(skate3_native_render_scene_mesh_store_mb, 1024, "Skate 3",
                      "behavior as the texture-store budget.")
     .range(256, 16384)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_dropout_trace, false, "Skate 3",
+                    "Diagnostics: log static world items that drop out of the scene while their bounds are "
+                    "still inside the rendered view (the brief see-through flashes at the screen edge on fast "
+                    "camera turns) and nothing took their place (moved and replaced items are only counted), "
+                    "with why, where on screen in the rendered and the game's view, its size, and how far the "
+                    "rendered camera trailed the game's. Up to 4 lines a frame and 24 per 5 seconds, plus a "
+                    "5-second summary with the retention counts.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_retain_retimed, true, "Skate 3",
+                    "Keep a static item the game stopped drawing inside its own view (its occlusion volumes "
+                    "and screen-size test run from its newer camera) until the smoothed camera, which trails "
+                    "the game's by ~42 ms, reaches the frame that dropped it. Items that moved (the same mesh "
+                    "re-submitted nearby) or were replaced (a new mesh over the same spot: LOD switch) still "
+                    "drop at once, and a moving item's old copy is no longer kept at the screen edge. "
+                    "OFF = drop at once (before round 367).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_retain_offscreen, true, "Skate 3",
                     "Keep recently seen static items in the scene while the game "
                     "view-culls them: the re-timed (smoothed) render camera trails "
@@ -1186,6 +1231,11 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_stretch_guard, true, "Skate 3",
                     "skinned mesh's GPU-resident decode with the final palette "
                     "every frame; wider than bind size = the 1-frame mangled-"
                     "ribbon flash; skip the item's draws (blink)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_caster_trace, false, "Skate 3",
+                    "Log the character pieces and their shadow-caster status (native caster pass vs the game's own "
+                    "shadow pass) whenever that set changes, first 48 changes (diagnosis of self-shadow differences: "
+                    "round 385, hat brims shading faces in the character select)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_stretch_guard_dump, false, "Skate 3",
                     "On a stretch veto, dump the full bone palette and probe "
@@ -1349,6 +1399,11 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_character_log, false, "Skate 3",
                     "(native-stamp), cloth dirt and decals (native-cloth), first "
                     "sightings of each dynamic material (native-material-seen)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_rescue_log, false, "Skate 3",
+                    "Log rescued dropped garments whose served palette fails the dense coherence "
+                    "test (PublishedPaletteSane): mesh, rows served, measured spread vs bind size. "
+                    "Diagnoses stretched cloth that costs GPU fill (Hit And Bounce intro, logs 398-400)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_postfx_log, false, "Skate 3",
                     "Log the game's post-effect chain: per-episode pass rows and "
                     "fetches, draw order and character copies (native-pfx-*), and "
@@ -1420,6 +1475,25 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_ring, false, "Skate 3",
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_dyn_gap_fill, true, "Skate 3",
                     "Re-publish character/cloth/skinned items for up to two "
                     "missed publish frames (high-frame-rate body flicker)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// A gap fill re-draws the last published copy, so a ped or skater whose draw
+// was missed held its pose for 1-2 frames and then jumped ahead (user, logs
+// 350/357: peds and AI skaters twitch or skip frames). The game packs every
+// live character's pose each sim tick whether or not its draw was captured;
+// serve that to the filled copy. Cars keep their own LW palette path.
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_fill_serve, true, "Skate 3",
+                    "Gap-filled characters (peds, skaters) draw this tick's packed pose "
+                    "instead of holding the last published one")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// A level-of-detail switch replaces every drawn part of a ped or skater with
+// another set of contexts while the old set stays live for a while. The gap
+// fills then drew the old parts on top of the new ones for 2-4 frames (log 358
+// Ctrl+Insert captures: an AI skater twitching at its switch, a ped's old body
+// flashing in its flat no-lighting look over the new one).
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_fill_skip_switch, true, "Skate 3",
+                    "Gap fills skip a ped or skater for 4 frames after it shows a part it did not "
+                    "draw in the last 16 frames (a level-of-detail switch), so its old parts are "
+                    "not drawn over the new ones")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_skate2_worker_item_cores, true, "Skate 3",
                     "Reuse validated static item cores from New San Van decode workers");
@@ -3780,6 +3854,8 @@ bool ToggleSceneEnabled() {
       std::lock_guard<std::mutex> lock(g_2d_mutex);
       g_scene_2d.clear();
       g_scene_spline.clear();
+      g_scene_crowd.clear();
+      g_scene_particles.clear();
     }
     // Warm up before taking over: after a long emulated stretch the decode
     // caches can be cold/stale, and the takeover frame would pay the whole
@@ -4066,6 +4142,10 @@ bool PhotoCardVisible() {
                              .count();
   return now_ns - seen < 250'000'000;
 }
+
+// PerfClock ns of the latest photo grab request (OnPhotoGrabRequest), -1 = none: the compose trace starts its
+// recording there, before the shot and card-compose frames render.
+int64_t PhotoGrabRequestNs() { return g_photo_grab_request_ns.load(std::memory_order_relaxed); }
 
 // Debug-path classification, cached per shader object (guest render thread
 // only, like the blur classifier). -1 = not a photo postfx shader.
@@ -4533,19 +4613,51 @@ void OnSetScissor(uint8_t* base, uint32_t rect_ptr) {
 // highlight. Reading c17 here tinted the legacy-path hair with its
 // highlight color (light hair in place of the chosen color). Used as
 // captured.
+// Hair colour per character (draw context << 32 | mesh), remembered from every successful capture.
+// Draw paths that cannot capture it (the ropa identity-store world, rescue copies, a bank whose c16 is
+// not this draw's) left tint[3] = 0 and the grayscale hair texture drew grey: user, log 404, the
+// female player's hair in the race start cutscene. ServeRememberedHairTints fills those in.
+std::mutex g_hair_tint_mutex;
+std::unordered_map<uint64_t, std::array<float, 3>> g_hair_tint;
+// The same colours by hair mesh alone. User (round 380): intros and outros other than Mountain Mayhem still drew
+// the player's hair grey. Logs 463-465: there the player's hair (mesh 40D300E0, character.hair_ropa) gets a new
+// draw context per scene (40D28840, 40D28AC0) and every draw goes through the ropa identity-store path, which
+// cannot capture a tint, so no (context, mesh) entry ever exists for it; gameplay captures that mesh's colour
+// under its own context. When the exact key misses, the colour last captured for the mesh is served.
+std::unordered_map<uint32_t, std::array<float, 3>> g_hair_tint_by_mesh;
+// Why the last capture of a hair item (draw context << 32 | mesh) kept no tint, for the cutscene hair
+// trace (user, log 406: the race start cutscene's player hair, mesh 4052FB20, never captured one).
+struct HairCaptureMiss {
+  const char* reason = nullptr;
+  float rgb[3] = {};
+  uint32_t ps = 0;
+};
+std::unordered_map<uint64_t, HairCaptureMiss> g_hair_capture_miss;
+
+void NoteHairCaptureMiss(const DrawItem& item, const char* reason, uint32_t ps, const float* rgb) {
+  std::lock_guard lock(g_hair_tint_mutex);
+  HairCaptureMiss& miss = g_hair_capture_miss[(uint64_t(item.ctx) << 32) | item.mesh];
+  miss.reason = reason;
+  miss.ps = ps;
+  for (int i = 0; i < 3; ++i) miss.rgb[i] = rgb ? rgb[i] : 0.0f;
+}
+
 void CaptureHairTint(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
   // Shadow-pass hair draws stage no PS constants (see CaptureCharLighting).
   if (vs_bank != 0 && BankIsOrtho(base, vs_bank)) {
+    NoteHairCaptureMiss(item, "orthographic (shadow pass) bank", 0, nullptr);
     return;
   }
   const uint32_t ps = g_ps_bank.load(std::memory_order_relaxed);
   if (ps == 0) {
+    NoteHairCaptureMiss(item, "no pixel shader constant bank", 0, nullptr);
     return;
   }
   float rgb[3];
   for (int i = 0; i < 3; ++i) {
     rgb[i] = LoadGuestF32(base, ps + (16 * 4 + i) * 4);
     if (!(rgb[i] >= 0.0f && rgb[i] <= 4.0f)) {
+      NoteHairCaptureMiss(item, "c16 outside 0..4", ps, rgb);
       return;  // implausible bank contents; keep the previous/no tint
     }
   }
@@ -4553,6 +4665,79 @@ void CaptureHairTint(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
     item.tint[i] = rgb[i];
   }
   item.tint[3] = 1.0f;
+  std::lock_guard lock(g_hair_tint_mutex);
+  g_hair_tint[(uint64_t(item.ctx) << 32) | item.mesh] = {rgb[0], rgb[1], rgb[2]};
+  g_hair_tint_by_mesh[item.mesh] = {rgb[0], rgb[1], rgb[2]};
+  g_hair_capture_miss.erase((uint64_t(item.ctx) << 32) | item.mesh);
+}
+
+// Hair items of the cutscene being traced (TraceCutsceneCamera), once each: their family, draw path and
+// tint as drawn (user, log 405: still grey after the remembered tint). Cleared at each scene start.
+std::unordered_set<uint64_t> g_hair_traced;
+std::atomic<bool> g_hair_trace_reset{false};
+
+void ServeRememberedHairTints(FrameScene& scene, bool trace) {
+  std::lock_guard lock(g_hair_tint_mutex);
+  if (g_hair_trace_reset.exchange(false, std::memory_order_relaxed)) {
+    g_hair_traced.clear();
+  }
+  for (DrawItem& item : scene.items) {
+    // User, log 423: the Skate 3 contest win scene (6DF3D317) showed its crowd extras in plain red tops and
+    // blue trousers, the colours of the livingworld_stamp masks the shader recolours with c22 (red mask) and
+    // c23 (blue mask). Traced cutscenes list each such part once: the family its rows validated as (0 =
+    // capture refused: legacy shading, the bare masks), where the rows came from, and both recolour tints.
+    if (trace && item.char_family == 3 && g_hair_traced.size() < 96 &&
+        g_hair_traced.insert(((uint64_t(item.ctx) << 32) | item.mesh) | (1ull << 63)).second) {
+      const float* r = item.char_rows;
+      REXLOG_INFO("native-scene: cutscene stamp part mesh={:08X} ctx={:08X} material='{}' skinned={} rows family "
+                  "{:.0f} (source {}), red-mask tint ({:.3f}, {:.3f}, {:.3f}) apply {:.0f}, blue-mask tint ({:.3f}, "
+                  "{:.3f}, {:.3f}), alpha {:.3f}",
+                  item.mesh, item.ctx, item.material_name, item.skinned, r[14 * 4 + 1], item.rows_src, r[12 * 4],
+                  r[12 * 4 + 1], r[12 * 4 + 2], r[12 * 4 + 3], r[13 * 4], r[13 * 4 + 1], r[13 * 4 + 2], r[14 * 4]);
+    }
+    const bool hair_family = item.char_family == 4 || item.char_family == 5;
+    if (!item.hair && !hair_family) {
+      continue;
+    }
+    const uint64_t key = (uint64_t(item.ctx) << 32) | item.mesh;
+    const bool captured = item.tint[3] != 0.0f;
+    const auto exact = captured || !item.hair ? g_hair_tint.end() : g_hair_tint.find(key);
+    const auto by_mesh = captured || !item.hair || exact != g_hair_tint.end() ? g_hair_tint_by_mesh.end()
+                                                                               : g_hair_tint_by_mesh.find(item.mesh);
+    const std::array<float, 3>* remembered = exact != g_hair_tint.end()          ? &exact->second
+                                             : by_mesh != g_hair_tint_by_mesh.end() ? &by_mesh->second
+                                                                                    : nullptr;
+    if (trace && g_hair_traced.size() < 48 && g_hair_traced.insert(key).second) {
+      std::string miss;
+      if (!captured && item.hair) {
+        const auto m = g_hair_capture_miss.find(key);
+        miss = m == g_hair_capture_miss.end()
+                   ? std::string("; capture never ran for this item")
+                   : fmt::format("; last capture refused: {} (ps bank {:08X}, c16 {:.3f} {:.3f} {:.3f})",
+                                 m->second.reason, m->second.ps, m->second.rgb[0], m->second.rgb[1],
+                                 m->second.rgb[2]);
+      }
+      REXLOG_INFO("native-scene: cutscene hair mesh={:08X} ctx={:08X} vb={:08X} material='{}' hair={} fam={} "
+                  "ropa={} skinned={} tint {} ({:.3f}, {:.3f}, {:.3f}) remembered={}{}",
+                  item.mesh, item.ctx, item.vb_addr, item.material_name, item.hair, item.char_family, item.ropa,
+                  item.skinned, captured ? "captured" : "none", item.tint[0], item.tint[1], item.tint[2],
+                  exact != g_hair_tint.end() ? "yes" : remembered ? "by mesh" : "no", miss);
+    }
+    if (captured || !remembered) {
+      continue;
+    }
+    for (int i = 0; i < 3; ++i) {
+      item.tint[i] = (*remembered)[i];
+    }
+    item.tint[3] = 1.0f;
+    static std::unordered_set<uint64_t> s_logged;
+    if (REXCVAR_GET(skate3_native_render_scene_character_log) && s_logged.size() < 32 &&
+        s_logged.insert(key).second) {
+      REXLOG_INFO("native-scene: hair mesh={:08X} ctx={:08X} drawn without its own tint capture; "
+                  "remembered colour ({:.3f}, {:.3f}, {:.3f}) used",
+                  item.mesh, item.ctx, (*remembered)[0], (*remembered)[1], (*remembered)[2]);
+    }
+  }
 }
 
 // visualindicator_defaultPS rows (constant table, out/research/log084/
@@ -4878,6 +5063,12 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
       fam = 1;
     } else if (fam == 2 && rows_valid(2, 1, light, &expo, key)) {
       plus = 1;
+    } else if (fam == 3 && rows_valid(3, 1, light, &expo, key)) {
+      // livingworld_stamp_nisPS (cutscene peds and crowd extras; user, logs 423/426: the contest win
+      // scene's extras in plain red tops and blue trousers, the bare stamp masks of a refused capture):
+      // g_CSMSelfBiasNIS at c9 moves every later row down by one (light c10, m_params c15-c21, i_params
+      // c22, colorize c23/c24); the world-shadow floor stays g_CSMSelfBias.w c8 (ucode, s3_fpo).
+      plus = 1;
     } else {
       static std::atomic<uint32_t> rej_log{0};
       const uint32_t n = rej_log.fetch_add(1, std::memory_order_relaxed);
@@ -4999,17 +5190,29 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
       d[2 * 4 + 2] = 1.0f;
     }
   } else if (fam == 3) {
-    const float amb = row(19u, 3);
+    const float amb = row(19u + plus, 3);
     if (!(amb >= 0.0f && amb < 16.0f)) return;
     d[2 * 4 + 0] = amb * 0.1f;
     d[2 * 4 + 1] = amb * 0.175f;
     d[2 * 4 + 2] = amb * 0.3f;
+    float tint_sum = 0.0f;
     for (int c = 0; c < 3; ++c) {
-      d[12 * 4 + c] = std::clamp(row(22u, uint32_t(c)), 0.0f, 4.0f);
-      d[13 * 4 + c] = std::clamp(row(23u, uint32_t(c)), 0.0f, 4.0f);
+      d[12 * 4 + c] = std::clamp(row(22u + plus, uint32_t(c)), 0.0f, 4.0f);
+      d[13 * 4 + c] = std::clamp(row(23u + plus, uint32_t(c)), 0.0f, 4.0f);
+      tint_sum += d[12 * 4 + c] + d[13 * 4 + c];
+    }
+    // A playable ped (round 383c): the marquee character path sets no i_colorize tints, so both arrive zero and
+    // the masked clothing renders black. Living-world peds always carry the spawner's palette pick; serve the
+    // package's palette colours for the ped's diffuse texture (mods/skate2/ped_tints.txt) in that case only.
+    float ped_red[4], ped_blue[4];
+    if (tint_sum == 0.0f && skate3::nsv_menu::PedTint(item.diffuse_guid, ped_red, ped_blue)) {
+      for (int c = 0; c < 3; ++c) {
+        d[12 * 4 + c] = std::clamp(ped_red[c], 0.0f, 4.0f);
+        d[13 * 4 + c] = std::clamp(ped_blue[c], 0.0f, 4.0f);
+      }
     }
     d[12 * 4 + 3] = 1.0f;
-    d[14 * 4 + 0] = std::clamp(row(21u, 0), 0.0f, 1.0f);
+    d[14 * 4 + 0] = std::clamp(row(21u + plus, 0), 0.0f, 1.0f);
     // livingworld_stamp_defaultPS (ucode out/research/log084/s3_disasm;
     // Skate 2 livingworld_stamp.fx): material multiplier m_params[0].y
     // (c14.y) in [0].w, world-shadow floor g_CSMSelfBias.w (c8.w) in
@@ -5017,17 +5220,18 @@ void CaptureCharLighting(uint8_t* base, DrawItem& item, uint32_t vs_bank) {
     // [16] rim spec c17 + power, [17] rim light c20 + key fresnel power
     // c15.w, [14].w rim fresnel power c14.z. The rim/spec rows are
     // all-or-nothing behind range gates ([15].w stays 0 and the PS skips
-    // the rim and spec terms).
-    const float mult = row(14u, 1);
+    // the rim and spec terms). plus = 1: the cutscene compile (livingworld_stamp_nisPS), every row one
+    // lower except the floor c8.w.
+    const float mult = row(14u + plus, 1);
     d[3] = mult > 0.25f && mult < 4.0f ? mult : 1.0f;
     const float floor_w = row(8u, 3);
     d[14 * 4 + 2] = floor_w >= 0.0f && floor_w <= 1.0f ? floor_w : 0.0f;
-    const float kfres = row(15u, 3);
-    const float rfres = row(14u, 2);
+    const float kfres = row(15u + plus, 3);
+    const float rfres = row(14u + plus, 2);
     float sr[12];
     bool spec_ok = kfres >= 0.0f && kfres < 512.0f && rfres >= 0.0f && rfres < 512.0f;
     for (int r = 0; r < 3 && spec_ok; ++r) {
-      const uint32_t src = r == 0 ? 16u : (r == 1 ? 17u : 20u);
+      const uint32_t src = (r == 0 ? 16u : (r == 1 ? 17u : 20u)) + plus;
       for (int c = 0; c < 4; ++c) {
         sr[r * 4 + c] = row(src, uint32_t(c));
       }
@@ -6016,11 +6220,16 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
   return uint32_t(index + 1);
 }
 
+// The game's particle pass (sub_82D9BEA0, hooked at the end of this file) is running on this thread: its
+// DrawVertices are the lionREC quad lists (CaptureParticleDraw).
+static thread_local bool t_particle_pass = false;
+
 uint32_t CaptureClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6,
                           uint32_t r7, uint32_t* out_key) {
   (void)r4;
   (void)r7;
-  if (!SceneEnabled() || r6 != 0x80000000u ||
+  // The particle pass has its own capture (CaptureParticleDraw); this untextured quad path stays off it.
+  if (!SceneEnabled() || r6 != 0x80000000u || t_particle_pass ||
       !REXCVAR_GET(skate3_native_render_scene_quadlists)) {
     return 0;
   }
@@ -6138,6 +6347,282 @@ uint32_t ClassifySplineShader(uint8_t* base, uint32_t obj) {
   return kind;
 }
 
+// Contest crowd impostors (user, logs 420-423: no crowd at any contest, New San Van or Skate 3; the game
+// built them: 'impostors 140, targets 5', ~5,000-9,000 crowd draws a second). Skate 3 draws a large crowd
+// in two stages: the "Crowd Target Render" draws up to six crowd characters (character_skin_crowdPS,
+// defaultcharacter_crowdPS, defaulthair_crowdPS, livingworld_stamp_crowdPS) into an impostor atlas through
+// render-to-texture resolves, then the "Crowd Imposter Render" draws every member as one 4-vertex quad with
+// crowdimposter_defaultVS/PS sampling that atlas. The native scene had no path for either. The first
+// stage keeps running on the emulated GPU; its resolves into the atlas are read back to guest memory
+// (rex/graphics/app_readback.h, slots 0/1 = atlas and coverage), where the native decoder reads them.
+// The billboards are captured here with the guest VS evaluated on the CPU (crowdimposter_defaultVS
+// ucode: world = V * (T * p) with rows c9-c12 / c5-c8, uv = (dot(uv, c13.xy) + c13.w, dot(uv, c14.xy) +
+// c14.w), fog f = sat(|world - c4| * c15.x + c15.y) ^ c15.z, rgb = f * c16.rgb, a = 1 + f * c16.w) and
+// drawn in the scene pass by crowd.hlsl.
+bool IsCrowdImpostorShader(uint8_t* base, uint32_t obj) {
+  if (obj < 0x10000) return false;
+  static std::mutex mu;
+  static std::unordered_map<uint32_t, bool> cache;
+  static uint64_t identity = ~uint64_t(0);
+  std::lock_guard<std::mutex> lock(mu);
+  const uint64_t world = skate3::world_loading::RenderWorldIdentity();
+  if (world != identity) {  // shader objects are reused across map loads
+    cache.clear();
+    identity = world;
+  }
+  if (const auto it = cache.find(obj); it != cache.end()) return it->second;
+  char path[97] = {};
+  bool crowd = false;
+  if (GuestTryCopy(path, base + obj + 0x54, 96)) {
+    path[96] = '\0';
+    crowd = std::strstr(path, "crowdimposter_default") != nullptr;
+  }
+  if (cache.size() < 4096) cache.emplace(obj, crowd);
+  return crowd;
+}
+
+std::atomic<uint64_t> g_crowd_refused{0};  // captures dropped (unreadable / unexpected vertex layout)
+
+// Guest physical byte range of a 2D texture fetch (base address, 32x32-tile padded, bytes per texel from
+// the format in fetch word 1): the readback window only has to contain the atlas resolves. Log 433: 8 bytes
+// a texel for the 1152x640 8888 atlas reached past it into the next buffer (0x04BE1000), where the main
+// scene pass resolves (learned as an app pass, then dropped by the 256-draw guard).
+void CrowdTextureRange(const uint32_t fetch[6], uint32_t& start, uint32_t& length) {
+  start = fetch[1] & 0xFFFFF000u;
+  const uint32_t w = (fetch[2] & 0x1FFFu) + 1, h = ((fetch[2] >> 13) & 0x1FFFu) + 1;
+  uint32_t bytes = 4;
+  switch (fetch[1] & 0x3Fu) {  // xenos::TextureFormat
+    case 2:   // k_8
+      bytes = 1;
+      break;
+    case 26:  // k_16_16_16_16
+    case 32:  // k_16_16_16_16_FLOAT
+    case 37:  // k_32_32_FLOAT
+      bytes = 8;
+      break;
+    case 35:  // k_32_32_32_32_FLOAT
+      bytes = 16;
+      break;
+    default:
+      break;
+  }
+  length = ((fetch[0] & 3u) == 2 && start != 0) ? ((w + 31u) & ~31u) * ((h + 31u) & ~31u) * bytes : 0;
+}
+
+void CaptureCrowdDraw(uint8_t* base, uint32_t vs_bank, uint32_t start_vertex) {
+  const uint32_t vb_obj = g_cur_streams[0][0].load(std::memory_order_relaxed);
+  const uint32_t offset = g_cur_streams[0][1].load(std::memory_order_relaxed);
+  const uint32_t stride = g_cur_streams[0][2].load(std::memory_order_relaxed);
+  const uint32_t ps_bank = g_ps_bank.load(std::memory_order_relaxed);
+  const uint32_t device = g_device.load(std::memory_order_relaxed);
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log);
+  const auto refuse = [&](const char* why, const uint8_t* raw, uint32_t bytes) {
+    if (g_crowd_refused.fetch_add(1, std::memory_order_relaxed) < 8 && log) {
+      std::string hex;
+      for (uint32_t i = 0; i < bytes && i < 80; ++i) hex += fmt::format("{:02X}", raw ? raw[i] : 0);
+      REXLOG_WARN("native-scene: crowd impostor draw not captured ({}): vb {:08X} offset {} stride {} start {} "
+                  "bytes {}",
+                  why, vb_obj, offset, stride, start_vertex, hex);
+    }
+  };
+  if (vs_bank < 0x10000 || ps_bank < 0x10000 || device < 0x10000 || !GuestReadableApprox(base, vb_obj)) {
+    refuse("no stream / banks", nullptr, 0);
+    return;
+  }
+  // The impostor quad's vertex declaration: float3 position, float2 texcoord (crowdimposter_defaultVS
+  // VS_IN; its two vfetches are patched from the declaration at bind time, so the stride is not in the
+  // shader). Log 426: the stream source recorded for these draws says stride 1, offset 0, start 0: every
+  // member draws the same unit quad from one small buffer (vb +0x18 base, +0x20 bytes) and is placed by
+  // its VS rows. The stride is the one whose four corners read as a quad (texcoords in 0..1, a real
+  // area): the buffer's size over four first (one quad), then the stream's, then the usual strides.
+  const uint32_t vb_base = REX_LOAD_U32(vb_obj + 0x18) & 0xFFFFFFFCu;
+  const uint32_t vb_bytes = REX_LOAD_U32(vb_obj + 0x20);
+  uint8_t raw[4 * 64];
+  float p[4][3], t[4][2];
+  uint32_t used_stride = 0;
+  const uint32_t candidates[6] = {vb_bytes % 4 == 0 ? vb_bytes / 4 : 0, stride, 20, 24, 28, 32};
+  for (const uint32_t s : candidates) {
+    if (s < 20 || s > 64 || (vb_bytes != 0 && offset + (start_vertex + 4) * s > vb_bytes)) continue;
+    const uint32_t data = vb_base + offset + start_vertex * s;
+    if (data < 0x10000 || !GuestTryCopy(raw, base + data, size_t(4) * s)) continue;
+    const auto be_float = [&](uint32_t at) {
+      uint32_t v = (uint32_t(raw[at]) << 24) | (uint32_t(raw[at + 1]) << 16) | (uint32_t(raw[at + 2]) << 8) |
+                   raw[at + 3];
+      float f;
+      std::memcpy(&f, &v, 4);
+      return f;
+    };
+    bool ok = true;
+    for (int v = 0; v < 4 && ok; ++v) {
+      for (int k = 0; k < 3; ++k) {
+        p[v][k] = be_float(v * s + k * 4);
+        ok = ok && std::isfinite(p[v][k]) && std::fabs(p[v][k]) <= 1e5f;
+      }
+      for (int k = 0; k < 2; ++k) {
+        t[v][k] = be_float(v * s + 12 + k * 4);
+        ok = ok && std::isfinite(t[v][k]) && t[v][k] >= -0.01f && t[v][k] <= 1.01f;
+      }
+    }
+    // A real quad: the texcoords span an area (not four copies of one corner).
+    float umin = 2, umax = -2, vmin = 2, vmax = -2;
+    for (int v = 0; v < 4 && ok; ++v) {
+      umin = std::min(umin, t[v][0]);
+      umax = std::max(umax, t[v][0]);
+      vmin = std::min(vmin, t[v][1]);
+      vmax = std::max(vmax, t[v][1]);
+    }
+    if (ok && umax - umin > 0.5f && vmax - vmin > 0.5f) {
+      used_stride = s;
+      break;
+    }
+  }
+  if (used_stride == 0) {
+    uint8_t dump[128] = {};
+    const bool readable = vb_base >= 0x10000 && GuestTryCopy(dump, base + vb_base, sizeof(dump));
+    refuse(fmt::format("no quad layout (vb base {:08X}, {} bytes)", vb_base, vb_bytes).c_str(),
+           readable ? dump : nullptr, readable ? 128 : 0);
+    return;
+  }
+  static std::atomic<bool> layout_logged{false};
+  if (log && !layout_logged.exchange(true))
+    REXLOG_INFO("native-scene: crowd impostor quad: stride {} (stream said {}, buffer {} bytes at {:08X}), "
+                "corners uv ({:.2f},{:.2f}) ({:.2f},{:.2f}) ({:.2f},{:.2f}) ({:.2f},{:.2f})",
+                used_stride, stride, vb_bytes, vb_base, t[0][0], t[0][1], t[1][0], t[1][1], t[2][0], t[2][1],
+                t[3][0], t[3][1]);
+  float c[17][4];
+  for (int r = 0; r < 17; ++r)
+    for (int i = 0; i < 4; ++i) c[r][i] = LoadGuestF32(base, vs_bank + uint32_t(r * 4 + i) * 4);
+  const auto dot4 = [](const float* row, const float* v) {
+    return row[0] * v[0] + row[1] * v[1] + row[2] * v[2] + row[3] * v[3];
+  };
+  CrowdDraw d;
+  float corner[4][10];
+  float cu = 0.0f, cv = 0.0f;
+  for (int v = 0; v < 4; ++v) {
+    const float p4[4] = {p[v][0], p[v][1], p[v][2], 1.0f};
+    const float m[4] = {dot4(c[9], p4), dot4(c[10], p4), dot4(c[11], p4), dot4(c[12], p4)};
+    const float w[4] = {dot4(c[5], m), dot4(c[6], m), dot4(c[7], m), dot4(c[8], m)};
+    const float dx = w[0] - c[4][0], dy = w[1] - c[4][1], dz = w[2] - c[4][2];
+    float f = std::clamp(std::sqrt(dx * dx + dy * dy + dz * dz) * c[15][0] + c[15][1], 0.0f, 1.0f);
+    f = f > 0.0f ? std::pow(f, c[15][2]) : 0.0f;
+    const float u = t[v][0] * c[13][0] + t[v][1] * c[13][1] + c[13][3];
+    const float vv = t[v][0] * c[14][0] + t[v][1] * c[14][1] + c[14][3];
+    const float out[10] = {w[0], w[1], w[2], 1.0f, u, vv, f * c[16][0], f * c[16][1], f * c[16][2],
+                           1.0f + f * c[16][3]};
+    for (float x : out)
+      if (!std::isfinite(x)) return refuse("transform", raw, 4 * used_stride);
+    std::memcpy(corner[v], out, sizeof(out));
+    cu += t[v][0] * 0.25f;
+    cv += t[v][1] * 0.25f;
+  }
+  // Two triangles in the quad's outline order (sorted around its texture centre), whatever the draw's
+  // primitive type.
+  int order[4] = {0, 1, 2, 3};
+  std::sort(order, order + 4, [&](int a, int b) {
+    return std::atan2(t[a][1] - cv, t[a][0] - cu) < std::atan2(t[b][1] - cv, t[b][0] - cu);
+  });
+  const int tri[6] = {order[0], order[1], order[2], order[0], order[2], order[3]};
+  for (int i = 0; i < 6; ++i) std::memcpy(d.verts + i * 10, corner[tri[i]], sizeof(corner[0]));
+  for (int i = 0; i < 4; ++i) {
+    d.colorize_red[i] = LoadGuestF32(base, ps_bank + uint32_t(0 * 4 + i) * 4);
+    d.colorize_blue[i] = LoadGuestF32(base, ps_bank + uint32_t(1 * 4 + i) * 4);
+  }
+  for (int i = 0; i < 6; ++i) {
+    d.diffuse_fetch[i] = REX_LOAD_U32(device + 0x480 + 3 * 24 + i * 4);
+    d.stencil_fetch[i] = REX_LOAD_U32(device + 0x480 + 4 * 24 + i * 4);
+  }
+  uint32_t start = 0, length = 0;
+  CrowdTextureRange(d.diffuse_fetch, start, length);
+  rex::graphics::SetAppResolveReadbackRange(0, start, length);
+  CrowdTextureRange(d.stencil_fetch, start, length);
+  rex::graphics::SetAppResolveReadbackRange(1, start, length);
+  g_draws_crowd.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_2d_mutex);
+  if (g_frame_crowd.size() < 1024) g_frame_crowd.push_back(d);
+  g_frame_crowd_guest_frame = rex::graphics::GuestSwapsIssued();  // this frame (see CrowdFrame)
+}
+
+// Particle effects. Both games run the same particle system ("lion": ParticleManager, cParticleEffect with
+// cLeafEffect / cPebbleEffect / cWaterEffect, built by sub_82D9B640 for effect types 2 / 5 / 8; the 19
+// data/particles/*.lef effects in miscload.big are byte-identical in Skate 2 and Skate 3; textures in
+// data/content/textures/particletextures.rx2: steam, dust, pebble, grass, leaf, fluff, cameraflash, water).
+// sub_82D9BEA0 draws them once per frame, right after the crowd impostors: for each of its 15 effect types
+// with live particles, SetStreamSource(0, that type's ping-pong vertex buffer), its texture on fetch slot 0,
+// then DrawVertices(D3DPT_QUADLIST 13, 0, 4 * particles) with the lionREC material. The vertex declaration
+// (sub_82D9BC38): +0 FLOAT3 world position, +12 D3DCOLOR, +16 FLOAT2 uv; stride 24 (the stream source says
+// stride 1, as for the crowd: the declaration carries it). The emulated frame draws them; the native scene
+// had no path (the quad-list capture, skate3_native_render_scene_quadlists, drew them untextured).
+std::atomic<uint64_t> g_particle_refused{0};
+
+void CaptureParticleDraw(uint8_t* base, uint32_t start_vertex, uint32_t vertex_count) {
+  const uint32_t vb_obj = g_cur_streams[0][0].load(std::memory_order_relaxed);
+  const uint32_t offset = g_cur_streams[0][1].load(std::memory_order_relaxed);
+  const uint32_t device = g_device.load(std::memory_order_relaxed);
+  const bool log = REXCVAR_GET(skate3_skate2_goals_log);
+  constexpr uint32_t kStride = 24;
+  constexpr uint32_t kMaxVertices = 4 * 4096;
+  const auto refuse = [&](const char* why) {
+    if (g_particle_refused.fetch_add(1, std::memory_order_relaxed) < 8 && log)
+      REXLOG_WARN("native-scene: particle draw not captured ({}): vb {:08X} offset {} start {} vertices {}", why,
+                  vb_obj, offset, start_vertex, vertex_count);
+  };
+  if (device < 0x10000 || !GuestReadableApprox(base, vb_obj)) return refuse("no stream / device");
+  if (vertex_count < 4 || vertex_count % 4 != 0 || vertex_count > kMaxVertices) return refuse("vertex count");
+  const uint32_t vb_base = REX_LOAD_U32(vb_obj + 0x18) & 0xFFFFFFFCu;
+  const uint32_t vb_bytes = REX_LOAD_U32(vb_obj + 0x20);
+  const uint32_t first = offset + start_vertex * kStride, bytes = vertex_count * kStride;
+  if (vb_base < 0x10000 || (vb_bytes != 0 && first + bytes > vb_bytes)) return refuse("outside its buffer");
+  thread_local std::vector<uint8_t> raw;
+  raw.resize(bytes);
+  if (!GuestTryCopy(raw.data(), base + vb_base + first, bytes)) return refuse("unreadable");
+  const auto be32 = [&](uint32_t at) {
+    return (uint32_t(raw[at]) << 24) | (uint32_t(raw[at + 1]) << 16) | (uint32_t(raw[at + 2]) << 8) |
+           raw[at + 3];
+  };
+  const auto bef = [&](uint32_t at) { return std::bit_cast<float>(be32(at)); };
+  ParticleBatch batch;
+  for (int i = 0; i < 6; ++i) batch.fetch[i] = REX_LOAD_U32(device + 0x480 + 0 * 24 + i * 4);
+  thread_local std::vector<float> out;
+  out.clear();
+  uint32_t skipped = 0;
+  for (uint32_t q = 0; q < vertex_count / 4; ++q) {
+    float v[4][10];
+    bool ok = true;
+    for (int k = 0; k < 4 && ok; ++k) {
+      const uint32_t at = (q * 4 + k) * kStride;
+      const uint32_t c = be32(at + 12);  // D3DCOLOR 0xAARRGGBB
+      const float vals[10] = {bef(at), bef(at + 4), bef(at + 8), 1.0f, bef(at + 16), bef(at + 20),
+                              float((c >> 16) & 0xFF) / 255.0f, float((c >> 8) & 0xFF) / 255.0f,
+                              float(c & 0xFF) / 255.0f, float(c >> 24) / 255.0f};
+      for (int i = 0; i < 10 && ok; ++i) ok = std::isfinite(vals[i]) && std::fabs(vals[i]) <= 1e5f;
+      std::memcpy(v[k], vals, sizeof(vals));
+    }
+    if (!ok) {
+      ++skipped;
+      continue;
+    }
+    for (const int k : {0, 1, 2, 0, 2, 3}) out.insert(out.end(), v[k], v[k] + 10);
+  }
+  if (out.empty()) return refuse("no finite particle");
+  static std::atomic<bool> logged{false};
+  if (log && !logged.exchange(true)) {
+    const float* p = out.data();
+    REXLOG_INFO("native-scene: particle pass captured: {} particles ({} skipped), first at ({:.2f}, {:.2f}, "
+                "{:.2f}) uv ({:.2f}, {:.2f}) colour {:08X}, camera ({:.2f}, {:.2f}, {:.2f}), texture fetch "
+                "{:08X} {:08X} {:08X}",
+                out.size() / 60, skipped, p[0], p[1], p[2], p[4], p[5], be32(12), g_fog_cam[0], g_fog_cam[1],
+                g_fog_cam[2], batch.fetch[0], batch.fetch[1], batch.fetch[2]);
+  }
+  g_draws_particles.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_2d_mutex);
+  // One frame's worth (the native pass draws them from a 1 MB ring region shared with splines and crowds).
+  if (g_frame_particles.verts.size() + out.size() > size_t(16384) * 10) return;
+  batch.first = uint32_t(g_frame_particles.verts.size() / 10);
+  batch.count = uint32_t(out.size() / 10);
+  g_frame_particles.verts.insert(g_frame_particles.verts.end(), out.begin(), out.end());
+  g_frame_particles.batches.push_back(batch);
+}
+
 }  // namespace
 
 void OnSetIndices(uint32_t ib_obj) { g_cur_ib.store(ib_obj, std::memory_order_relaxed); }
@@ -6166,17 +6651,172 @@ static void ReportSkinnedPairing() {
   if (due == 0) return;  // First call starts the window.
   const uint64_t draws = g_skinned_pair_draws.exchange(0), lw = g_skinned_pair_moved_lw.exchange(0),
                  cached = g_skinned_pair_moved_cached.exchange(0), refused = g_skinned_pair_refused.exchange(0),
-                 cached_fifo = g_skinned_pair_cached_fifo.exchange(0);
+                 cached_fifo = g_skinned_pair_cached_fifo.exchange(0), fills = g_char_fills.exchange(0),
+                 fills_served = g_char_fills_served.exchange(0),
+                 fills_switched = g_char_fills_switched.exchange(0);
   REXLOG_INFO("native-scene: skinned pairing last 30 s: {} draws, out of submit order {} (car tick position) + {} "
               "(cached pose: peds, skaters), skipped {} (cars), kept in submit order {} (peds, skaters: "
-              "no cached pose matched)",
-              draws, lw, cached, refused, cached_fifo);
+              "no cached pose matched); character gap fills {} ({} drew this tick's pose), {} skipped "
+              "after a part-set switch",
+              draws, lw, cached, refused, cached_fifo, fills, fills_served, fills_switched);
+}
+
+// Part-set switches (skate3_native_render_scene_fill_skip_switch). Once per
+// built scene, before the gap fills: every drawn character part (not a fill)
+// renews its context's last-drawn frame; a part not drawn in the last 16
+// frames marks its owner as switching. For 4 frames from then the owner's
+// vanished parts are not filled. A missed capture of a whole character (the
+// case the fills exist for) brings its parts back within 2-3 frames, so it
+// never counts as a switch.
+namespace {
+struct FillSwitchTracker {
+  uint64_t frame = 0;
+  std::unordered_map<uint32_t, uint64_t> drawn;   // ctx -> last frame drawn (not a fill)
+  std::unordered_map<uint32_t, uint64_t> switch_; // owner entity -> frame a new part appeared
+};
+FillSwitchTracker g_fill_switch;  // Scene builder thread only.
+
+bool CharacterPart(const DrawItem& item) {
+  return item.ctx != 0 && (item.ropa || item.char_family != 0 || (item.skinned && !item.bones.empty()));
+}
+}  // namespace
+
+static void TrackPartSetSwitches(const FrameScene& scene) {
+  FillSwitchTracker& t = g_fill_switch;
+  ++t.frame;
+  if (t.drawn.size() > 8192) t.drawn.clear();
+  if (t.switch_.size() > 2048) t.switch_.clear();
+  for (const DrawItem& item : scene.items) {
+    if (!CharacterPart(item) || item.gap_filled || item.dbg_src == 9) continue;
+    uint64_t& last = t.drawn[item.ctx];
+    const bool appeared = last == 0 || t.frame - last > 16;
+    last = t.frame;
+    if (!appeared) continue;
+    skate3::native_entity::CtxInfo ident;
+    if (skate3::native_entity::LookupCtx(item.ctx, &ident) && ident.entity != 0) t.switch_[ident.entity] = t.frame;
+  }
+  for (auto it = t.drawn.begin(); it != t.drawn.end();) {
+    if (t.frame - it->second > 64) it = t.drawn.erase(it);
+    else ++it;
+  }
+  for (auto it = t.switch_.begin(); it != t.switch_.end();) {
+    if (t.frame - it->second > 64) it = t.switch_.erase(it);
+    else ++it;
+  }
+}
+
+// True when a gap fill of this owner's part must be skipped this frame.
+static bool FillOwnerSwitching(uint32_t owner) {
+  if (owner == 0 || !REXCVAR_GET(skate3_native_render_scene_fill_skip_switch)) return false;
+  const auto it = g_fill_switch.switch_.find(owner);
+  if (it == g_fill_switch.switch_.end() || g_fill_switch.frame - it->second > 4) return false;
+  g_char_fills_switched.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+// The copy just appended to the scene is a gap fill (no capture for its ctx
+// this frame). Peds and skaters get this tick's packed pose when the game
+// packed one (skate3_native_render_scene_fill_serve); cars keep their LW
+// palette substitution later in the publish.
+static void ServeCharacterFill(uint8_t* base, FrameScene& scene) {
+  DrawItem& item = scene.items.back();
+  item.gap_filled = true;
+  if (!item.skinned || item.ropa || item.retained || item.char_family == 0 || item.char_family == 6 ||
+      item.char_family == 7) {
+    return;
+  }
+  g_char_fills.fetch_add(1, std::memory_order_relaxed);
+  if (!REXCVAR_GET(skate3_native_render_scene_fill_serve)) return;
+  const uint32_t served = skate3::native_palette::ServeAuthoritativePalettes(base, scene, scene.items.size() - 1);
+  if (served != 0) {
+    g_pal_served_frame += served;
+    g_char_fills_served.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+// Contest large crowd draws (goals log; user, log 415: Monster Open's six crowd volumes resolve and place 193
+// members, every node reaching state 4, and no crowd shows). Skate 3 draws a large crowd as impostors: crowd
+// characters into impostor targets ("Crowd Target Render": character_skin_crowdPS, defaultcharacter_crowdPS,
+// defaulthair_crowdPS) and billboards from them ("Crowd Imposter Render": crowdimposter_defaultVS/PS); the
+// native scene has no path for either. In New San Van gameplay: one line per shader pair the first time it
+// draws (draw function and arguments, 2D phase flags, native scene on or off: F5 switches it), then once a
+// second the crowd draw count while any ran, at most 64 lines.
+static void TraceCrowdDraw(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t r6, uint32_t r7,
+                           uint32_t flags2d) {
+  if (!REXCVAR_GET(skate3_skate2_goals_log)) return;  // any map: Skate 3's own contest crowds compare
+  const uint32_t vs = g_cur_vs_obj.load(std::memory_order_relaxed);
+  const uint32_t ps = g_cur_ps_obj.load(std::memory_order_relaxed);
+  static std::mutex mutex;
+  static std::unordered_map<uint32_t, std::string> names;  // shader object -> debug path ("" none)
+  static std::unordered_set<uint64_t> pairs;
+  static uint64_t identity = ~uint64_t(0);
+  static uint32_t count = 0;
+  static int64_t window_ms = 0;
+  static std::atomic<uint32_t> lines{0};
+  static uint32_t character_lines = 0;  // per world (round 355 crowd character trace)
+  const auto name_of = [&](uint32_t obj) -> const std::string& {
+    auto it = names.find(obj);
+    if (it != names.end()) return it->second;
+    char text[120] = {};
+    if (obj >= 0x10000 && GuestReadableApprox(base, obj) && GuestTryCopy(text, base + obj + 0x54, 119))
+      text[119] = '\0';
+    else
+      text[0] = '\0';
+    return names.emplace(obj, std::string(text)).first->second;
+  };
+  std::lock_guard<std::mutex> lock(mutex);
+  const uint64_t world = skate3::world_loading::RenderWorldIdentity();
+  if (world != identity) {  // shader objects are reused by map loads
+    names.clear();
+    pairs.clear();
+    identity = world;
+    character_lines = 0;
+  }
+  const std::string& vs_name = name_of(vs);
+  const std::string& ps_name = name_of(ps);
+  const bool crowd = vs_name.find("crowd") != std::string::npos || ps_name.find("crowd") != std::string::npos;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  if (count && now - window_ms >= 1000) {
+    if (lines.fetch_add(1, std::memory_order_relaxed) < 64)
+      REXLOG_INFO("skate2-goals: crowd draws in the last {} ms: {} (native scene {})", now - window_ms, count,
+                  SceneEnabled() ? "on" : "off");
+    count = 0;
+  }
+  if (!crowd) return;
+  if (count++ == 0) window_ms = now;
+  // Round 355: New San Van's crowd target render left the atlas empty while University's drew its
+  // characters. The first 6 crowd character draws (not the impostor billboards) of each world: index count
+  // and the vertex constants c0..c7, to compare the two.
+  if (vs_name.find("crowdimposter") == std::string::npos && ps_name.find("crowdimposter") == std::string::npos &&
+      character_lines < 6) {
+    ++character_lines;
+    const uint32_t bank = g_vs_bank.load(std::memory_order_relaxed);
+    std::string rows;
+    for (uint32_t r = 0; r < 8 && bank >= 0x10000; ++r)
+      rows += fmt::format(" c{}=({:.3g},{:.3g},{:.3g},{:.3g})", r, LoadGuestF32(base, bank + r * 16),
+                          LoadGuestF32(base, bank + r * 16 + 4), LoadGuestF32(base, bank + r * 16 + 8),
+                          LoadGuestF32(base, bank + r * 16 + 12));
+    REXLOG_INFO("skate2-goals: crowd character draw '{}' func {} count {:08X}:{}", vs_name.empty() ? ps_name : vs_name,
+                func, r6, rows);
+  }
+  if (pairs.insert((uint64_t(vs) << 32) | ps).second && lines.fetch_add(1, std::memory_order_relaxed) < 64)
+    REXLOG_INFO("skate2-goals: crowd draw vs {:08X} '{}' ps {:08X} '{}': func {} args {:08X} {:08X} {:08X} "
+                "{:08X}, 2D flags {:02X}, native scene {}",
+                vs, vs_name, ps, ps_name, func, r4, r5, r6, r7, flags2d, SceneEnabled() ? "on" : "off");
 }
 
 void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t r6,
                 uint32_t r7) {
   g_draw_seq.fetch_add(1, std::memory_order_relaxed);
   const uint32_t flags2d = Phase2dFlags();
+  TraceCrowdDraw(base, func, r4, r5, r6, r7, flags2d);
+  // The particle pass's quad lists (DrawVertices: r4 start vertex, r5 vertex count).
+  if (func == 1 && t_particle_pass && SceneEnabled() && REXCVAR_GET(skate3_native_render_scene_particles)) {
+    GuestReadRecoveryScope guest_read_recovery(base);
+    CaptureParticleDraw(base, r4, r5);
+  }
   if (flags2d != 0) {
     g_draws_2d.fetch_add(1, std::memory_order_relaxed);
   }
@@ -7084,6 +7724,14 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
       g_draws_2d_other.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  // Contest crowd impostors (see CaptureCrowdDraw): DrawVertices(prim, start r4, count r5 = 4). The game's
+  // shader labels can sit on either object (log 425: 'crowdimposter_defaultPS.updb' named the VS object,
+  // the PS object had none; the spline capture classifies both the same way).
+  if (func == 1 && flags2d == 0 && r5 == 4 && SceneEnabled() && REXCVAR_GET(skate3_native_render_scene_crowds) &&
+      (IsCrowdImpostorShader(base, g_cur_ps_obj.load(std::memory_order_relaxed)) ||
+       IsCrowdImpostorShader(base, g_cur_vs_obj.load(std::memory_order_relaxed)))) {
+    CaptureCrowdDraw(base, bank, r4);
+  }
   // In-world neon spline capture (see SplineDraw): a DrawVertices strip of
   // 12-byte float3 params on the spline shaders, bound VB object carrying
   // the payload fetch block (+0x18 base | flags, +0x20 size).
@@ -7770,6 +8418,14 @@ struct CamPose {
 // all the sim stepping on the skater ("he definitively judders now").
 double g_smooth_play = 0.0;
 bool g_smooth_active = false;
+// Time of the newest camera sample the smoothing restarted on (snap: first sample, stale history, teleport,
+// cut). User, log 423 Ctrl+Insert capture (Mountain Mayhem, twice): the contest put the skater back at the
+// start, 45 m away; the camera restarted on the new spot at once (ring_jump) while the skater's history,
+// reset one frame later, held its pre-jump pose until playback reached the jump: three frames of the skater
+// drawn 47 m off to the side of a camera that already showed the new place. A hold only stands for poses the
+// camera's playback has not passed yet; after a camera restart newer than the held pose there is nothing to
+// stay in phase with.
+double g_camera_restart_t = -1.0;
 // Perf recorder telemetry (GetSmoothingTelemetry): the play clock's distance
 // from its lag target after this frame's update and the camera tick estimate.
 float g_smooth_err_ms = 0.0f;
@@ -7804,15 +8460,36 @@ CamPose g_smooth_pose;
 // guest frame). Recently seen statics stay retained here and are re-appended
 // while the RAW guest frustum can NOT see them (i.e. the cull was
 // view-driven). An item the guest frustum CAN see but did not submit was
-// really removed (LOD switch, despawn, streaming) and drops immediately;
-// retaining those would z-fight the replacement LOD. Statics only: dynamic
-// poses go stale the moment they stop being captured. Guest render thread
-// only (BuildFrameScene); flips request a clear via the atomic.
+// either replaced (a LOD switch: a new mesh over the same spot; moved: the
+// same mesh re-submitted nearby under a new key) and drops immediately, or
+// the game's own culler hid it from its newer camera (its occlusion volumes
+// and screen-size test, log190): it stays until the rendered pose reaches
+// the camera time of the first frame without it (round 367, the Sewerside
+// edge flash; skate3_native_render_scene_retain_retimed). Statics only:
+// dynamic poses go stale the moment they stop being captured. Guest render
+// thread only (BuildFrameScene); flips request a clear via the atomic.
 struct RetainedItem {
   DrawItem item;
   uint64_t last_seen = 0;  // g_guest_frame of the last live submission
+  double gone_tick = 0.0;  // camera time of the first frame without it (0 = submitted this frame)
 };
 std::unordered_map<uint64_t, RetainedItem> g_retained_items;
+// Policy (moved / replaced / hidden-in-view / time-to-live): native/skate3_native_retention.h,
+// tested by tools/test_native_retention.py.
+RetainShape RetainShapeOf(const DrawItem& it) {
+  return RetainShape::FromBounds(it.mesh, it.bbox_min, it.bbox_max, it.world);
+}
+// Retention counters for the dropout trace (guest render thread).
+struct RetainTraceCounts {
+  uint64_t retimed = 0;       // copies drawn because the rendered pose predates the game's drop
+  uint64_t moved = 0;         // dropped at once: moved
+  uint64_t replaced = 0;      // dropped at once: replaced
+  uint64_t ghosts = 0;        // of the moved, copies the frustum rule would have drawn
+  uint64_t retime_over = 0;   // retimed items dropped once the rendered pose passed the drop
+};
+RetainTraceCounts g_retain_trace;
+// With the dropout trace on: this frame's retention drops (key -> why, camera time the game dropped it).
+std::unordered_map<uint64_t, std::pair<const char*, double>> g_retain_erased;
 // Dynamic sibling for traffic VEHICLES (char families 6/7): a vehicle
 // passing CLOSE leaves the guest frustum while the trailing rendered pose
 // still shows it; its captures stop and it tore down in view (and the
@@ -8729,6 +9406,7 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
   const auto snap = [&](const CamPose& p, const float raw_view[16], uint32_t reason) {
     // First sample / stale history / teleport / hard cut: restart the ring.
     g_smooth_events |= reason;
+    g_camera_restart_t = p.t;
     s_ring[0] = p;
     s_newest = 0;
     s_count = 1;
@@ -9734,7 +10412,7 @@ void InterpolateDynamicItems(uint8_t* base, FrameScene& scene, double now) {
               (!skinned || latest.b.size() == item.bones.size()) &&
               h.motion_ctx == item.ctx && h.motion_owner == item.lw_entity &&
               scene.world_identity != 0 && h.motion_world == scene.world_identity &&
-              !item.retained && !item.caster_bank;
+              !item.retained && !item.caster_bank && !(g_camera_restart_t > latest.t);
           h.has_held = keep_pre;
           if (keep_pre) {
             h.held = latest;
@@ -9809,8 +10487,8 @@ void InterpolateDynamicItems(uint8_t* base, FrameScene& scene, double now) {
                         std::clamp((h.period - 0.018) / 0.004, 0.0, 1.0) *
                         std::clamp(g_smooth_scale, 0.0, 1.0);
     const double play_e = g_smooth_play - lead;
-    if (h.has_held && (h.count == 0 || play_e >= h.held_until)) {
-      h.has_held = false;  // playback reached the jump
+    if (h.has_held && (h.count == 0 || play_e >= h.held_until || g_camera_restart_t > h.held.t)) {
+      h.has_held = false;  // playback reached the jump, or the camera restarted past the held pose
     }
     if (h.count == 0 || now - h.ring[h.newest].t > 0.1) {
       // Nothing recent: the entity is not changing (its raw pose is its
@@ -10621,6 +11299,71 @@ void Publish2dDraws(uint8_t* base) {
     }
     published.push_back(std::move(d));
   }
+  // Magazine cover screen: the game submits the 504x640 card quad (the composed cover) LAST at z 0.0 and every
+  // other element of that screen (masthead, labels, icons) at z 0.5, keeping them in front with the depth
+  // test; this replay has no depth, so the card covered them (users 384-393: the masthead never showed; the
+  // cover's own compose, logs 392-393 readback dumps, is the frame art + photo + skull + name without one).
+  // When the card quad is in the frame, replay back to front by z (stable: equal z keeps submission order).
+  {
+    const auto quad_z = [](const Draw2d& p) {
+      float z = 0.0f;
+      if (p.stride == 28 && p.verts.size() >= 12) {
+        std::memcpy(&z, p.verts.data() + 8, 4);
+      }
+      return z;
+    };
+    const bool card_screen = std::any_of(published.begin(), published.end(), [](const Draw2d& p) {
+      return (p.fetch[2] & 0x03FFFFFFu) == 0x004FE1F7u && p.src_stride == 24;
+    });
+    if (card_screen) {
+      std::stable_sort(published.begin(), published.end(),
+                       [&](const Draw2d& a, const Draw2d& b) { return quad_z(a) < quad_z(b); });
+    }
+  }
+  // Magazine cover layering (users 384-389: the masthead/title lies under the photo on both maps). While the
+  // photo display card is up, the frame's 2D list in replay order: bracket flags, texture base/size/format,
+  // extent in APT space, c8 colour (photo compose trace switch; at card-up and twice more 2 s apart).
+  if (REXCVAR_GET(skate3_native_render_photo_compose_trace)) {
+    static int64_t s_card_dump_ns = 0;
+    static int s_card_dumps = 0;
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               PerfClock::now().time_since_epoch())
+                               .count();
+    const int64_t seen = g_photo_card_seen_ns.load(std::memory_order_relaxed);
+    const bool card_now = seen >= 0 && now_ns - seen < 50'000'000;
+    if (!card_now && seen >= 0 && now_ns - seen > 1'000'000'000) {
+      s_card_dumps = 0;
+    }
+    if (card_now && s_card_dumps < 3 && (s_card_dumps == 0 || now_ns - s_card_dump_ns > 2'000'000'000)) {
+      ++s_card_dumps;
+      s_card_dump_ns = now_ns;
+      REXLOG_INFO("photo-card: 2D list {} of 3 at the card screen: {} draws", s_card_dumps, published.size());
+      uint32_t i = 0;
+      for (const Draw2d& p : published) {
+        if (i >= 96) break;
+        float mn[2] = {1e9f, 1e9f}, mx[2] = {-1e9f, -1e9f};
+        for (uint32_t v = 0; v < p.count && p.stride == 28; ++v) {
+          float pos[4];
+          std::memcpy(pos, p.verts.data() + size_t(v) * p.stride, 16);
+          for (int c = 0; c < 2; ++c) {
+            const float t = pos[0] * p.consts[16 + c] + pos[1] * p.consts[20 + c] + pos[2] * p.consts[24 + c] +
+                            pos[3] * p.consts[28 + c];
+            mn[c] = std::min(mn[c], t);
+            mx[c] = std::max(mx[c], t);
+          }
+        }
+        const uint32_t w = (p.fetch[2] & 0x1FFFu) + 1, h = ((p.fetch[2] >> 13) & 0x1FFFu) + 1;
+        REXLOG_INFO(
+            "photo-card: #{} flags={:02x} stride={} prim={} n={} tex={:08X} {}x{} fmt={} "
+            "box=({:.0f},{:.0f})-({:.0f},{:.0f}) z={:.3f} c8=({:.2f},{:.2f},{:.2f},{:.2f})",
+            i, p.flags, p.src_stride, p.prim, p.count, p.fetch[1] & ~0xFFFu, p.fetch[0] ? w : 0,
+            p.fetch[0] ? h : 0, p.fetch[1] & 0x3Fu, mn[0], mn[1], mx[0], mx[1],
+            p.verts.size() >= 12 ? *reinterpret_cast<const float*>(p.verts.data() + 8) : 0.0f, p.consts[32],
+            p.consts[33], p.consts[34], p.consts[35]);
+        ++i;
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(g_2d_mutex);
   g_scene_2d = std::move(published);
   ++g_scene_2d_generation;
@@ -10725,6 +11468,24 @@ void PublishSplineDraws(uint8_t* base) {
   }
   std::lock_guard<std::mutex> lock(g_2d_mutex);
   g_scene_spline = std::move(published);
+  // The frame's crowd impostors (CaptureCrowdDraw: already world space). The atlas readback stays armed
+  // while a crowd draws and is released 120 published frames after the last one.
+  static uint32_t frames_without_crowd = 0;
+  if (!g_frame_crowd.empty()) {
+    frames_without_crowd = 0;
+  } else if (frames_without_crowd < 120 && ++frames_without_crowd == 120) {
+    rex::graphics::SetAppResolveReadbackRange(0, 0, 0);
+    rex::graphics::SetAppResolveReadbackRange(1, 0, 0);
+  }
+  if (!g_frame_crowd.empty()) {
+    CrowdFrame& kept = g_crowd_history[g_frame_crowd_guest_frame % kCrowdHistory];
+    kept.guest_frame = g_frame_crowd_guest_frame;
+    kept.draws = g_frame_crowd;
+  }
+  g_scene_crowd.swap(g_frame_crowd);
+  g_frame_crowd.clear();
+  std::swap(g_scene_particles, g_frame_particles);
+  g_frame_particles.clear();
 }
 
 void GetCapturedSunDir(float out[3]) {
@@ -11083,7 +11844,17 @@ void DumpNsvSubmissions(uint8_t* base, const SubmitRecord* records, size_t count
                        marker, rows, meshes.size(), count, path);
   else REXLOG_WARN("native-submissions: could not write {}", path);
 }
+// Cutscene camera trace (TraceCutsceneCamera): frames left and the scene being traced.
+constexpr int32_t kCameraTraceFrames = 90;
+std::atomic<int32_t> g_camera_trace_frames{0};
+std::atomic<uint32_t> g_camera_trace_scene{0};
 }  // namespace
+
+void TraceCutsceneCamera(uint32_t scene_id) {
+  g_hair_trace_reset.store(true, std::memory_order_relaxed);
+  g_camera_trace_scene.store(scene_id, std::memory_order_relaxed);
+  g_camera_trace_frames.store(kCameraTraceFrames, std::memory_order_relaxed);
+}
 
 void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   const uint64_t world_identity = skate3::world_loading::RenderWorldIdentity();
@@ -11241,6 +12012,13 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   };
   if (count == 0) {
     trace_capture("no-records", 0, 0);
+    if (REXCVAR_GET(skate3_skate2_goals_log) &&
+        g_camera_trace_frames.load(std::memory_order_relaxed) == kCameraTraceFrames) {
+      static std::atomic<uint32_t> s_no_records{0};
+      if (s_no_records.fetch_add(1, std::memory_order_relaxed) % 15 == 0)
+        REXLOG_INFO("native-scene: intro {:08X} unpublished frame: no records",
+                    g_camera_trace_scene.load(std::memory_order_relaxed));
+    }
     return;
   }
 
@@ -11250,6 +12028,47 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   // appear in several of the view's sort lists).
   uint32_t view = 0;
   uint32_t viewcam = 0;
+  // Intro view trace (goals log; user, log 416: Projects Picnic's challenge-level intro showed the player, held,
+  // for its first 7 s, then its fly-by: the camera trace armed at the scene start logged its first published
+  // frame only at +7.2 s, where the same scene as round one's intro published from +0.9 s). While the trace
+  // waits for that first frame (at most 600 frames, every 15th): each view record's camera position, its
+  // projection w and aspect, and whether it was picked; the exit (no records / view / items) follows.
+  static int32_t s_unpublished = 0;
+  const bool trace_views = REXCVAR_GET(skate3_skate2_goals_log) &&
+                           g_camera_trace_frames.load(std::memory_order_relaxed) == kCameraTraceFrames &&
+                           s_unpublished < 600 && s_unpublished++ % 15 == 0;
+  if (g_camera_trace_frames.load(std::memory_order_relaxed) != kCameraTraceFrames) s_unpublished = 0;
+  std::string view_trace;
+  for (size_t i = 0; trace_views && i < count; ++i) {
+    const SubmitRecord& r = records[i];
+    if (r.kind != 1 || r.c == 0) continue;
+    const uint32_t cam = REX_LOAD_U32(r.c + kViewCameraFromView);
+    if (!GuestReadableApprox(base, cam)) {
+      view_trace += fmt::format(" [view {:08X}: camera {:08X} unreadable]", r.c, cam);
+      continue;
+    }
+    float v[16];
+    for (int k = 0; k < 16; ++k) v[k] = LoadGuestF32(base, cam + uint32_t(k) * 4);
+    float pos[3];
+    for (int j = 0; j < 3; ++j) pos[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+    const float m00 = LoadGuestF32(base, cam + 0x60), m11 = LoadGuestF32(base, cam + 0x60 + 5 * 4);
+    view_trace += fmt::format(" [view {:08X} cam {:08X} pos ({:.1f}, {:.1f}, {:.1f}) w {:.2f} aspect {:.2f}]", r.c,
+                              cam, pos[0], pos[1], pos[2], LoadGuestF32(base, cam + 0x60 + 11 * 4),
+                              std::fabs(m00) > 1e-6f ? std::fabs(m11 / m00) : 0.0f);
+  }
+  struct ViewTraceExit {
+    bool on;
+    const std::string& views;
+    size_t records;
+    const char* exit = "built";
+    size_t items = 0;
+    ~ViewTraceExit() {
+      if (on)
+        REXLOG_INFO("native-scene: intro {:08X} unpublished frame: {} records, exit {} ({} items); views:{}",
+                    g_camera_trace_scene.load(std::memory_order_relaxed), records, exit, items,
+                    views.empty() ? std::string(" none") : views);
+    }
+  } view_exit{trace_views, view_trace, count};
   for (size_t i = 0; i < count; ++i) {
     const SubmitRecord& r = records[i];
     if (r.kind != 1 || r.c == 0) {
@@ -11290,6 +12109,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
   }
   if (view == 0) {
     trace_capture("no-perspective-view", 0, 0);
+    view_exit.exit = "no screen-shaped perspective view";
     return;
   }
 
@@ -11813,15 +12633,39 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
               cand->vb_obj, n, ln);
         }
         if (n != 0) {
-          scene.items.push_back(*cand);
-          DrawItem& resolved = scene.items.back();
+          DrawItem resolved = *cand;
           resolved.skinned = true;
           resolved.bones.assign(rows, rows + size_t(n) * 12);
           resolved.pending = false;
           resolved.caster_bank = false;
           resolved.dbg_src = 4;
-          if (resolved.ctx != 0) {
-            dyn_slot.try_emplace(resolved.ctx, scene.items.size() - 1);
+          // Diagnosis (logs 398-400): the Hit And Bounce intro turns GPU-bound
+          // while the player's cutscene garments are drawn through this path.
+          // A palette that does not cover the garment's bones skins its
+          // vertices to junk: long stretched triangles, much fill, no extra
+          // draws. Logged per mesh when the verdict changes (and every 600th).
+          if (REXCVAR_GET(skate3_native_render_scene_rescue_log)) {
+            float spread = 0.0f;
+            const bool sane = PublishedPaletteSane(base, resolved, &spread);
+            static std::mutex s_rescue_mutex;
+            static std::unordered_map<uint32_t, int> s_rescue_verdict;
+            static uint32_t s_rescue_lines = 0;
+            std::lock_guard<std::mutex> lock(s_rescue_mutex);
+            int& verdict = s_rescue_verdict[resolved.mesh];
+            const int now = sane ? 1 : 2;
+            static uint32_t s_rescue_seen = 0;
+            if ((verdict != now || (++s_rescue_seen % 600) == 0) && s_rescue_lines < 200) {
+              ++s_rescue_lines;
+              REXLOG_INFO("native-scene: rescued garment mesh={:08X} ctx={:08X} rows={} palette {} "
+                          "(spread {:.2f} m, bind {:.2f} m) frame={}",
+                          resolved.mesh, resolved.ctx, n, sane ? "coherent" : "INCOHERENT", spread,
+                          BindDiag(resolved), g_guest_frame);
+            }
+            verdict = now;
+          }
+          scene.items.push_back(std::move(resolved));
+          if (scene.items.back().ctx != 0) {
+            dyn_slot.try_emplace(scene.items.back().ctx, scene.items.size() - 1);
           }
           g_ropa_rescued.fetch_add(1, std::memory_order_relaxed);
         }
@@ -11844,6 +12688,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       }
       g_ropa_rescued.fetch_add(1, std::memory_order_relaxed);
     }
+    TrackPartSetSwitches(scene);
     // LW gap fill (see g_lw_last_items): republish live entities' items
     // whose ctx skipped this frame's records entirely, the class the
     // pending rescues cannot see (no capture happened at all).
@@ -11862,8 +12707,16 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
           it = g_lw_last_items.erase(it);
           continue;
         }
+        {
+          skate3::native_entity::CtxInfo owner;
+          if (skate3::native_entity::LookupCtx(it->first, &owner) && FillOwnerSwitching(owner.entity)) {
+            it = g_lw_last_items.erase(it);  // the old part set of a switched character
+            continue;
+          }
+        }
         scene.items.push_back(r.item);
         scene.items.back().dbg_src = 9;  // gap fill (refresh below skips it)
+        ServeCharacterFill(base, scene);
         g_lw_gap_filled.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<uint32_t> s_fill_logged{0};
         const uint32_t ln = s_fill_logged.fetch_add(1, std::memory_order_relaxed);
@@ -11881,7 +12734,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         // before the smoothing block); LW membership is enforced at FILL
         // time by the store lookup; non-LW entries simply expire unused.
         if (item.char_family == 0 || item.ctx == 0 || item.ropa ||
-            item.pending || item.caster_bank || item.dbg_src == 9 ||
+            item.pending || item.caster_bank || item.dbg_src == 9 || item.gap_filled ||
             !item.skinned || item.bones.empty() || item.draws.empty()) {
           continue;
         }
@@ -11912,6 +12765,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       uint32_t lw_entity = 0;
       skate3::native_lw::LookupLwCtx(item.ctx, &lw_alpha_unused, &lw_entity);
       const uint64_t key = (uint64_t(item.mesh) << 32) | item.ctx;
+      const bool entfam_on = lw_entity != 0 && skate3::world_loading::IsSkate2Gameplay();
+      const uint64_t entfam_key = (uint64_t(lw_entity) << 8) | (item.char_family & 0xFFu);
       if (item.char_rows[14 * 4 + 1] > 0.0f) {
         if (g_char_rows_cache_inst.size() > 8192) {
           g_char_rows_cache_inst.clear();
@@ -11919,6 +12774,10 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         CharRowsInst& ci = g_char_rows_cache_inst[key];
         std::memcpy(ci.rows.data(), item.char_rows, sizeof(item.char_rows));
         ci.entity = lw_entity;
+        if (entfam_on) {
+          if (g_char_rows_cache_entfam.size() > 4096) g_char_rows_cache_entfam.clear();
+          std::memcpy(g_char_rows_cache_entfam[entfam_key].data(), item.char_rows, sizeof(item.char_rows));
+        }
         if (item.ropa) {
           skate3::native_entity::CtxInfo ident;
           if (skate3::native_entity::LookupCtx(item.ctx, &ident)) {
@@ -11966,6 +12825,17 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
               }
               g_char_rows_ent_served.fetch_add(1, std::memory_order_relaxed);
             }
+          }
+        } else if (entfam_on) {
+          // New San Van ped part without its own rows or cache entry (see g_char_rows_cache_entfam).
+          const auto fit = g_char_rows_cache_entfam.find(entfam_key);
+          if (fit != g_char_rows_cache_entfam.end()) {
+            std::memcpy(item.char_rows, fit->second.data(), sizeof(item.char_rows));
+            item.rows_src = 6;
+            const uint64_t n = g_char_rows_entfam_served.fetch_add(1, std::memory_order_relaxed);
+            if (n < 8 || (n & 4095u) == 0)
+              REXLOG_INFO("native-scene: ped part mesh={:08X} ctx={:08X} family {} lit with its ped's other "
+                          "part rows (entity {:08X}, n={})", item.mesh, item.ctx, item.char_family, lw_entity, n);
           }
         }
       }
@@ -12112,11 +12982,12 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         skate3::native_entity::CtxInfo live;
         if (!skate3::native_entity::LookupCtx(t.item.ctx, &live) ||
             !live.view_live || live.entity != t.owner) continue;
-        if (gap <= 2) {
+        if (gap <= 2 && !FillOwnerSwitching(t.owner)) {
           // t.frame stays at the last REAL publish, so the fill self-limits
           // to two frames and the telemetry above still sees the true gap
           // when the stream resumes.
           scene.items.push_back(t.item);
+          ServeCharacterFill(base, scene);
           static std::atomic<uint64_t> s_gap_filled{0};
           const uint64_t n = s_gap_filled.fetch_add(1, std::memory_order_relaxed);
           if (n < 8 || (n & 1023u) == 0) {
@@ -12138,7 +13009,9 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
 
   }
   trace_capture(scene.items.empty() ? "empty-scene" : "scene-built", view, scene.items.size());
+  view_exit.items = scene.items.size();
   if (scene.items.empty()) {
+    view_exit.exit = "empty scene";
     return;
   }
   // Selected-object outline: flag items matching this frame's post-sky
@@ -12730,6 +13603,37 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
 
+  // Hair items whose draw path could not capture the hair colour (see g_hair_tint).
+  ServeRememberedHairTints(scene, g_camera_trace_frames.load(std::memory_order_relaxed) > 0);
+
+  // Cutscene camera trace (TraceCutsceneCamera, armed at each scene start with
+  // the goals log): the guest's camera and the drawn (smoothed) one for the
+  // first 1.5 s, every frame for 12 frames then every 6th. User, log 403: the
+  // Slappy and Appleyard intros opened sideways / inside an object.
+  if (const int32_t left = g_camera_trace_frames.load(std::memory_order_relaxed); left > 0) {
+    g_camera_trace_frames.store(left - 1, std::memory_order_relaxed);
+    const int32_t n = kCameraTraceFrames - left;
+    if (n == 0) {
+      // skate3_debug_cutscene_proj_watch: who writes the projection's m11 (log 405, Appleyard).
+      skate3::write_watch::WatchGuestWord(viewcam + 0x60 + 5 * 4, "cutscene projection m11");
+    }
+    if (n < 12 || n % 6 == 0) {
+      float guest_pos[3];
+      for (int j = 0; j < 3; ++j) {
+        guest_pos[j] = -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
+                         cam_view[14] * cam_view[j * 4 + 2]);
+      }
+      REXLOG_INFO(
+          "native-scene: cutscene {:08X} camera frame {}: guest pos ({:.2f}, {:.2f}, {:.2f}) forward "
+          "({:.2f}, {:.2f}, {:.2f}) up ({:.2f}, {:.2f}, {:.2f}); drawn pos ({:.2f}, {:.2f}, {:.2f}){} "
+          "viewcam {:08X} proj m00 {:.3f} m11 {:.3f}",
+          g_camera_trace_scene.load(std::memory_order_relaxed), n, guest_pos[0], guest_pos[1],
+          guest_pos[2], cam_view[2], cam_view[6], cam_view[10], cam_view[1], cam_view[5], cam_view[9],
+          scene.cam_pos[0], scene.cam_pos[1], scene.cam_pos[2], retime_entities ? " smoothed" : "",
+          viewcam, LoadGuestF32(base, viewcam + 0x60), LoadGuestF32(base, viewcam + 0x60 + 5 * 4));
+    }
+  }
+
   // Even with camera smoothing off, disabling entity retiming clears its
   // histories. A later re-enable cannot inherit poses from before the toggle.
   if (retime_entities || !REXCVAR_GET(skate3_native_render_scene_smooth_entities) ||
@@ -12781,6 +13685,10 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     std::unordered_set<uint64_t> submitted;
     const size_t published = scene.items.size();
     if (!nsv_items) submitted.reserve(published);
+    // Statics the game started drawing this frame (new keys, or back after a gap): what a dropped item
+    // may have moved to or been replaced by.
+    static std::vector<RetainShape> s_arrivals;
+    s_arrivals.clear();
     for (size_t i = 0; i < published; ++i) {
       const DrawItem& it = scene.items[i];
       if (it.skinned || it.cloth_quads || it.ropa || it.pending ||
@@ -12794,7 +13702,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         continue;  // growth backstop
       }
       auto [slot, inserted] = g_retained_items.try_emplace(key);
+      if (inserted || slot->second.last_seen + 1 < now) {
+        s_arrivals.push_back(RetainShapeOf(it));
+      }
       slot->second.last_seen = now;
+      slot->second.gone_tick = 0.0;
       // Copy the item core on first sight and whenever its payload identity
       // or transform moved on; a retained copy with a stale fingerprint
       // skips at draw (see draw_item's retained gate) and would re-tear.
@@ -12805,11 +13717,25 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         slot->second.item.selected = false;
       }
     }
-    // TTL bounds how long a never-resubmitted entry lives (streaming reuses
-    // arena addresses; the render side additionally fingerprint-gates
-    // retained draws). ~90 guest frames = 0.6-1.5 s across fps caps,
-    // far beyond the smoothing lag it needs to cover.
-    constexpr uint64_t kRetainTtlFrames = 90;
+    // TTL (kRetainTtlFrames) bounds how long a never-resubmitted entry lives
+    // (streaming reuses arena addresses; the render side additionally
+    // fingerprint-gates retained draws). ~90 guest frames = 0.6-1.5 s across
+    // fps caps, far beyond the smoothing lag it needs to cover.
+    SortRetainArrivals(s_arrivals);
+    // Retimed drop (skate3_native_render_scene_retain_retimed): the rendered pose is the camera at
+    // g_smooth_play, ~42 ms (2.5 frames at 60) behind the game's. A static the game stopped drawing
+    // INSIDE its own view (its occlusion volumes or screen-size test, run from its newer camera) is
+    // still in the set the game drew at the rendered moment until that moment reaches the first frame
+    // without it (capped at kRetimeMaxFrames in case the clocks disagree).
+    const bool retimed = REXCVAR_GET(skate3_native_render_scene_retain_retimed) && g_smooth_active;
+    const double cam_tick = std::max(g_latest_cam_tick, 1e-9);
+    int64_t replace_budget = 200000;  // arrival scans per frame (a few thousand in fast turns)
+    const bool trace_erase = REXCVAR_GET(skate3_native_render_scene_dropout_trace);
+    g_retain_erased.clear();
+    const auto erase = [&](auto at, const char* why) {
+      if (trace_erase) g_retain_erased[at->first] = {why, at->second.gone_tick};
+      return g_retained_items.erase(at);
+    };
     for (auto rit = g_retained_items.begin(); rit != g_retained_items.end();) {
       // NSV already stamped this exact retained key above. Avoid allocating,
       // hashing and freeing a second node for every static item every frame.
@@ -12819,27 +13745,247 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         ++rit;
         continue;
       }
-      const RetainedItem& r = rit->second;
-      // Unsubmitted + visible to the guest camera = the game really removed
-      // it. The 0.97 margin shrinks the tested frustum so bounds poking
-      // just inside an edge still count as view-culled.
-      if (now - r.last_seen > kRetainTtlFrames ||
-          !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_hor_scale)) {
-        rit = g_retained_items.erase(rit);
-        continue;
-      }
+      RetainedItem& r = rit->second;
+      RetainFacts facts;
+      facts.frames_missing = now - r.last_seen;
+      facts.first_missing = r.gone_tick == 0.0;
+      if (facts.first_missing) r.gone_tick = cam_tick;
+      facts.gone_tick = r.gone_tick;
+      facts.play = g_smooth_play;
+      facts.retimed = retimed;
+      // The 0.97 margin shrinks the tested frustum so bounds poking just
+      // inside an edge still count as view-culled.
+      const bool in_guest = facts.frames_missing <= kRetainTtlFrames &&
+                            !ItemOutsideFrustum(r.item, guest_vp, 0.97f / wide_hor_scale);
+      facts.in_guest_view = in_guest;
       // Draw it only if the RENDERED pose can actually see it (widened
       // frustum: only clearly-outside skips); after a fast 180 the trail
       // behind the camera stays retained but costs nothing.
-      if (!ItemOutsideFrustum(r.item, scene.view_proj, 1.05f / wide_hor_scale)) {
+      const auto in_render = [&] {
+        return !ItemOutsideFrustum(r.item, scene.view_proj, 1.05f / wide_hor_scale);
+      };
+      // Moved: the copy at the old place is a ghost (a moving prop or rigid attachment at the trailing
+      // edge left a trail of them while the frustum rule kept each old position). Checked on the
+      // first frame without it, when the new key arrives.
+      RetainShape shape;
+      if (facts.first_missing || in_guest) shape = RetainShapeOf(r.item);
+      const RetainVerdict verdict =
+          DecideRetained(facts, [&] { return RetainMoved(shape, s_arrivals); },
+                         [&] { return RetainReplaced(shape, s_arrivals, replace_budget); });
+      const char* why = nullptr;
+      switch (verdict) {
+        case RetainVerdict::kKeep:
+          break;
+        case RetainVerdict::kExpired:
+          why = "its 90-frame time-to-live ran out";
+          break;
+        case RetainVerdict::kMoved:
+          ++g_retain_trace.moved;
+          if (!in_guest && in_render()) ++g_retain_trace.ghosts;
+          why = "moved (the same mesh was drawn again within 1 m)";
+          break;
+        case RetainVerdict::kHiddenUnretimed:
+          why = "the game stopped drawing it inside its own view (retimed drop off, or the camera is not "
+                "smoothed this frame)";
+          break;
+        case RetainVerdict::kHiddenCap:
+          why = "the game stopped drawing it inside its own view; kept the 6-frame maximum";
+          break;
+        case RetainVerdict::kHiddenCaughtUp:
+          if (!facts.first_missing) ++g_retain_trace.retime_over;
+          why = "the game stopped drawing it inside its own view and the rendered camera has reached that frame";
+          break;
+        case RetainVerdict::kReplaced:
+          ++g_retain_trace.replaced;
+          why = "replaced (a new mesh of a similar size over the same spot)";
+          break;
+      }
+      if (why != nullptr) {
+        rit = erase(rit, why);
+        continue;
+      }
+      if (in_render()) {
         scene.items.push_back(r.item);
         ++retain_appended;
+        if (in_guest) ++g_retain_trace.retimed;
       }
       ++rit;
     }
     g_pw_bi_retain.Add(PerfNsSince(retain_t0));
     g_retained_appended.fetch_add(retain_appended, std::memory_order_relaxed);
     g_retained_live.store(g_retained_items.size(), std::memory_order_relaxed);
+  }
+
+  // Dropout trace (skate3_native_render_scene_dropout_trace): a static item drawn last frame, absent now,
+  // whose bounds are still inside the rendered view.
+  if (REXCVAR_GET(skate3_native_render_scene_dropout_trace)) {
+    struct Drawn {
+      float world[16];
+      float bbox_min[3], bbox_max[3];
+      uint32_t mesh;
+      uint64_t guid;
+      bool retained;
+    };
+    static std::unordered_map<uint64_t, Drawn> s_prev, s_cur;  // guest render thread only
+    static uint32_t s_holes = 0, s_moved = 0, s_replaced = 0, s_cut = 0, s_window_logged = 0;
+    static uint32_t s_doubles = 0, s_doubles_logged = 0;
+    static RetainTraceCounts s_window_trace;
+    static int64_t s_window_start_ms = 0;
+    static float s_prev_guest_fwd[3] = {}, s_prev_render_fwd[3] = {};
+    s_cur.clear();
+    // Double draws (the user's watch trail, 367): two copies of one rigid character attachment 1 cm to
+    // 1 m apart in the same frame read as a trail behind it.
+    static std::vector<const DrawItem*> s_attach;
+    s_attach.clear();
+    for (const DrawItem& it : scene.items) {
+      if (it.skinned || it.cloth_quads || it.ropa || it.pending || !it.bones.empty()) continue;
+      Drawn d;
+      std::memcpy(d.world, it.world, sizeof(d.world));
+      std::memcpy(d.bbox_min, it.bbox_min, sizeof(d.bbox_min));
+      std::memcpy(d.bbox_max, it.bbox_max, sizeof(d.bbox_max));
+      d.mesh = it.mesh;
+      d.guid = it.diffuse_guid;
+      d.retained = it.retained;
+      s_cur.emplace(SynPanItemKey(it), d);
+      if (IsCharAttachment(it)) s_attach.push_back(&it);
+    }
+    std::sort(s_attach.begin(), s_attach.end(),
+              [](const DrawItem* a, const DrawItem* b) { return a->mesh < b->mesh; });
+    for (size_t i = 0; i < s_attach.size(); ++i) {
+      for (size_t j = i + 1; j < s_attach.size() && s_attach[j]->mesh == s_attach[i]->mesh; ++j) {
+        const DrawItem& a = *s_attach[i];
+        const DrawItem& b = *s_attach[j];
+        const float dx = a.world[12] - b.world[12], dy = a.world[13] - b.world[13], dz = a.world[14] - b.world[14];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist < 0.01f || dist > 1.0f) continue;
+        ++s_doubles;
+        if (s_doubles_logged >= 24) continue;
+        ++s_doubles_logged;
+        REXLOG_INFO("native-scene: double draw frame {} mesh {:08X} material {} {:.2f} m apart: ctx {:08X} "
+                    "(src {}{}) at ({:.2f}, {:.2f}, {:.2f}) and ctx {:08X} (src {}{}) at ({:.2f}, {:.2f}, "
+                    "{:.2f})",
+                    g_guest_frame, a.mesh,
+                    std::string_view(a.material_name, strnlen(a.material_name, sizeof(a.material_name))), dist,
+                    a.ctx, a.dbg_src,
+                    a.retained ? ", retained copy" : "", a.world[12], a.world[13], a.world[14], b.ctx, b.dbg_src,
+                    b.retained ? ", retained copy" : "", b.world[12], b.world[13], b.world[14]);
+      }
+    }
+    // Camera forward directions (row-vector view*proj: the w column is the view direction).
+    const auto forward = [](const float vp[16], float out[3]) {
+      const float len = std::sqrt(vp[3] * vp[3] + vp[7] * vp[7] + vp[11] * vp[11]);
+      for (int k = 0; k < 3; ++k) out[k] = len > 1e-6f ? vp[k * 4 + 3] / len : 0.0f;
+    };
+    float guest_fwd[3], render_fwd[3];
+    forward(guest_vp, guest_fwd);
+    forward(scene.view_proj, render_fwd);
+    const auto angle_deg = [](const float a[3], const float b[3]) {
+      const float c = std::clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1.0f, 1.0f);
+      return std::acos(c) * 57.29578f;
+    };
+    const float trail_deg = angle_deg(guest_fwd, render_fwd);
+    const float turn_deg = angle_deg(guest_fwd, s_prev_guest_fwd);
+    // Items drawn this frame that were not drawn last frame: what a dropped item moved to or was
+    // replaced by (sorted by mesh for RetainMoved).
+    static std::vector<RetainShape> s_new;
+    s_new.clear();
+    for (const auto& [key, d] : s_cur) {
+      if (s_prev.contains(key)) continue;
+      s_new.push_back(RetainShape::FromBounds(d.mesh, d.bbox_min, d.bbox_max, d.world));
+    }
+    SortRetainArrivals(s_new);
+    int64_t budget = 400000;
+    const bool cut = turn_deg > 20.0f;
+    const double lag_ms = g_smooth_active ? (g_latest_cam_tick - g_smooth_play) * 1000.0 : 0.0;
+    uint32_t frame_logged = 0;
+    for (const auto& [key, d] : s_prev) {
+      if (s_cur.contains(key)) continue;
+      DrawItem probe;
+      std::memcpy(probe.world, d.world, sizeof(d.world));
+      std::memcpy(probe.bbox_min, d.bbox_min, sizeof(d.bbox_min));
+      std::memcpy(probe.bbox_max, d.bbox_max, sizeof(d.bbox_max));
+      probe.mesh = d.mesh;
+      if (ItemOutsideFrustum(probe, scene.view_proj, 1.0f)) continue;  // left the rendered view: fine
+      const RetainShape shape = RetainShapeOf(probe);
+      if (RetainMoved(shape, s_new)) {
+        ++s_moved;
+        continue;
+      }
+      if (RetainReplaced(shape, s_new, budget)) {
+        ++s_replaced;
+        continue;
+      }
+      if (cut) {
+        ++s_cut;
+        continue;
+      }
+      ++s_holes;
+      if (frame_logged >= 4 || s_window_logged >= 24) continue;
+      ++frame_logged;
+      ++s_window_logged;
+      const bool in_guest_view = !ItemOutsideFrustum(probe, guest_vp, 1.0f);
+      const auto rit = g_retained_items.find(key);
+      const auto eit = g_retain_erased.find(key);
+      std::string why;
+      if (eit != g_retain_erased.end()) {
+        why = fmt::format("retention dropped it: {}", eit->second.first);
+        if (eit->second.second > 0.0 && g_smooth_active) {
+          why += fmt::format(" (the game dropped it {:.0f} ms of camera time after the rendered moment)",
+                             (eit->second.second - g_smooth_play) * 1000.0);
+        }
+      } else if (rit == g_retained_items.end()) {
+        why = "never retained (retention off, stood down, or at its 20000-item cap)";
+      } else if (rit->second.last_seen == g_guest_frame) {
+        why = "submitted but not in the scene";
+      } else {
+        why = "retained but not re-appended (outside the widened rendered-view test)";
+      }
+      const auto ndc = [&](const float vp[16], float& x, float& y, float& w) {
+        x = shape.c[0] * vp[0] + shape.c[1] * vp[4] + shape.c[2] * vp[8] + vp[12];
+        y = shape.c[0] * vp[1] + shape.c[1] * vp[5] + shape.c[2] * vp[9] + vp[13];
+        w = shape.c[0] * vp[3] + shape.c[1] * vp[7] + shape.c[2] * vp[11] + vp[15];
+        if (w > 1e-4f) {
+          x /= w;
+          y /= w;
+        }
+      };
+      float rx, ry, rw, gx, gy, gw;
+      ndc(scene.view_proj, rx, ry, rw);
+      ndc(guest_vp, gx, gy, gw);
+      const float size_pct = rw > 1e-4f ? 100.0f * shape.r * std::fabs(scene.proj[5]) / rw : 100.0f;
+      REXLOG_INFO("native-scene: dropout frame {} mesh {:08X} guid {:016X} ({} drawn) centre ({:.1f}, {:.1f}, "
+                  "{:.1f}) radius {:.2f} m, ~{:.0f}% of the screen height; rendered view ({:.2f}, {:.2f}){}, "
+                  "game's view ({:.2f}, {:.2f}){} {}; {}; rendered camera {:.0f} ms behind the game's, game "
+                  "turned {:.2f} deg this frame, rendered view trails it by {:.2f} deg",
+                  g_guest_frame, d.mesh, d.guid, d.retained ? "a retained copy" : "submitted", shape.c[0],
+                  shape.c[1], shape.c[2], shape.r, std::min(size_pct, 999.0f), rx, ry, rw > 1e-4f ? "" : " (behind)",
+                  gx, gy, gw > 1e-4f ? "" : " (behind)", in_guest_view ? "inside it" : "outside it", why, lag_ms,
+                  turn_deg, trail_deg);
+    }
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ms - s_window_start_ms >= 5000) {
+      const RetainTraceCounts& t = g_retain_trace;
+      if (s_holes + s_moved + s_replaced + s_cut + s_doubles != 0 || t.retimed != s_window_trace.retimed) {
+        REXLOG_INFO("native-scene: dropout summary, last 5 s: {} holes inside the rendered view ({} logged), "
+                    "{} moved, {} replaced (LOD), {} at camera cuts; retention kept {} copies the game hid "
+                    "inside its own view until the rendered camera caught up, dropped {} once it had, dropped "
+                    "{} moved items ({} of them old copies at the screen edge) and {} replaced; {} character "
+                    "attachment double draws; camera at ({:.1f}, {:.1f}, {:.1f})",
+                    s_holes, s_window_logged, s_moved, s_replaced, s_cut, t.retimed - s_window_trace.retimed,
+                    t.retime_over - s_window_trace.retime_over, t.moved - s_window_trace.moved,
+                    t.ghosts - s_window_trace.ghosts, t.replaced - s_window_trace.replaced, s_doubles,
+                    scene.cam_pos[0], scene.cam_pos[1], scene.cam_pos[2]);
+      }
+      s_holes = s_moved = s_replaced = s_cut = s_window_logged = s_doubles = 0;
+      s_window_trace = t;
+      s_window_start_ms = now_ms;
+    }
+    std::memcpy(s_prev_guest_fwd, guest_fwd, sizeof(guest_fwd));
+    std::memcpy(s_prev_render_fwd, render_fwd, sizeof(render_fwd));
+    s_prev.swap(s_cur);
+    g_retain_erased.clear();
   }
 
   // Also remove any recently retained copies immediately on a hot toggle.
@@ -13053,6 +14199,29 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     std::memcpy(scene.fog_ramp, g_fog_rows, 4 * sizeof(float));
     std::memcpy(scene.fog_color, g_fog_rows + 4, 4 * sizeof(float));
   }
+  // Skate 2's per-area looks (skate3_skate2_area_looks): the fog, sky, exposure and bloom Skate 2 paints
+  // under the camera, crossfaded between areas (world_loading::UpdateAreaLooks). Fog becomes the rows Skate
+  // 3's own environment update makes from a material_fog record (sub_828012D0: g_FogK1 = (1 / (end - start),
+  // -start / (end - start), exponent), g_FogColour = (rgb * strength, -strength)); the sky and bloom values
+  // ride the frame to the GPU; the exposure is pinned by the auto-exposure hook (sub_827F0D00).
+  {
+    skate3::world_loading::AreaLookValues looks{};
+    scene.area_look_active = skate3::world_loading::UpdateAreaLooks(
+        scene.cam_pos[0], scene.cam_pos[2], REXCVAR_GET(skate3_skate2_area_looks),
+        REXCVAR_GET(skate3_skate2_area_looks_fade_seconds), REXCVAR_GET(skate3_skate2_area_looks_log), &looks);
+    if (scene.area_look_active) {
+      const float span = looks.fog[7] - looks.fog[5];
+      if (span > 1e-3f) {
+        scene.fog_ramp[0] = 1.0f / span;
+        scene.fog_ramp[1] = -looks.fog[5] / span;
+        scene.fog_ramp[2] = looks.fog[4];
+        for (int k = 0; k < 3; ++k) scene.fog_color[k] = looks.fog[k] * looks.fog[6];
+        scene.fog_color[3] = -looks.fog[6];
+      }
+      std::memcpy(scene.area_sky, looks.sky, sizeof(scene.area_sky));
+      std::memcpy(scene.area_bloom, looks.bloom, sizeof(scene.area_bloom));
+    }
+  }
   if (g_water_have) {
     std::memcpy(scene.water_rows, g_water_rows, sizeof(scene.water_rows));
     scene.water_valid = true;
@@ -13089,12 +14258,22 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     scene.shadow_age = uint32_t(
         std::min<uint64_t>(g_guest_frame - g_shadow_rows_frame, 0xFFFFFFFFu));
   }
-  // Character CSM receive biases (see the header comment): frame-coherent,
-  // served while fresh enough that a few capture-less frames don't flap the
-  // char shadow between the exact and legacy paths.
-  if (g_char_shadow_bias[0] > 0.0f &&
-      g_guest_frame - g_char_shadow_bias_frame <= 120) {
-    std::memcpy(scene.char_shadow_bias, g_char_shadow_bias,
+  // Character CSM receive biases (see the header comment): the game's
+  // frame-global per-cascade values (the shader's g_charattributes self
+  // bias; Skate 2 defaultcharacter source: CSM_ShadowMap_Self_PS -> PCF3X3
+  // with that bias, in its default AND nis techniques). Only fam-2 banks are
+  // read, so scenes without a create-a-character piece on screen never
+  // refresh them: the character select previewing a pro or ped, or a pro /
+  // ped as the player. Until round 385 they were served for 120 frames only,
+  // then the legacy single-tap path took over and painted hard black bands
+  // across faces under cap brims (user, select screen screenshots). Now the
+  // last capture is served for the rest of the session, and before the
+  // first capture the values every captured char bank has carried
+  // (0.005, 0.014, 0.020).
+  {
+    constexpr float kCharShadowBiasCaptured[3] = {0.005f, 0.014f, 0.020f};
+    std::memcpy(scene.char_shadow_bias,
+                g_char_shadow_bias[0] > 0.0f ? g_char_shadow_bias : kCharShadowBiasCaptured,
                 sizeof(scene.char_shadow_bias));
   }
   std::memcpy(scene.family_rows, g_family_rows, sizeof(g_family_rows));
@@ -13630,6 +14809,37 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       }
     }
   }
+  // Caster trace (diagnostic, default off; round 385: hat brims shading faces in the character select only):
+  // whenever the set of published character pieces or their caster status changes, log each piece: mesh, ctx,
+  // material, diffuse id, cast = the native caster pass includes it, game = the game submitted it through its
+  // own shadow pass THIS frame. Bounded to the first 48 changes per run.
+  if (REXCVAR_GET(skate3_native_render_scene_caster_trace)) {
+    static uint64_t s_sig = 0;
+    static int s_logged = 0;
+    uint64_t sig = 1469598103934665603ull;
+    const auto mix = [&sig](uint64_t v) { sig = (sig ^ v) * 1099511628211ull; };
+    size_t pieces = 0;
+    for (const DrawItem& item : scene.items) {
+      if (item.char_family == 0) continue;
+      ++pieces;
+      mix(item.mesh);
+      mix(item.ctx);
+      mix(uint64_t(item.shadow_caster) | (uint64_t(ortho_ctx.count(item.ctx) != 0) << 1));
+    }
+    if (pieces != 0 && sig != s_sig && s_logged < 48) {
+      s_sig = sig;
+      ++s_logged;
+      REXLOG_INFO("caster-trace #{}: {} character pieces, {} game shadow-pass contexts this frame", s_logged,
+                  pieces, ortho_ctx.size());
+      size_t shown = 0;
+      for (const DrawItem& item : scene.items) {
+        if (item.char_family == 0 || ++shown > 40) continue;
+        REXLOG_INFO("caster-trace #{}:   mesh {:08X} ctx {:08X} fam {} '{}' diffuse {:016X} cast={} game={}",
+                    s_logged, uint32_t(item.mesh), item.ctx, int(item.char_family), item.material_name,
+                    item.diffuse_guid, int(item.shadow_caster), int(ortho_ctx.count(item.ctx) != 0));
+      }
+    }
+  }
   // A loader can finish on another guest thread while this frame is built.
   // Never relabel or publish outgoing records as a destination-world scene.
   if (skate3::world_loading::RenderWorldIdentity() != scene.world_identity) return;
@@ -13639,6 +14849,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
                           std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   scene.generation = ++g_generation;
+  skate3::world_loading::GoalStartScenePublished(scene.generation);
   g_scene = std::shared_ptr<const FrameScene>(new FrameScene(std::move(scene)),
       [reuse_world_draws, unused_draws = std::move(world_draw_buffers)]
       (const FrameScene* old_scene) mutable {
@@ -13687,3 +14898,13 @@ extern "C" REX_FUNC(sub_82802A00) {
   }
 }
 
+
+// The game's particle pass (lionREC; see CaptureParticleDraw): r3 the particle renderer, r4 the particle
+// manager. Marks this thread so the pass's DrawVertices are captured as particles.
+extern "C" REX_FUNC(sub_82D9BEA0) {
+  namespace ns = skate3::native_scene;
+  const bool outer = ns::t_particle_pass;
+  ns::t_particle_pass = true;
+  __imp__sub_82D9BEA0(ctx, base);
+  ns::t_particle_pass = outer;
+}

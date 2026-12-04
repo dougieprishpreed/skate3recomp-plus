@@ -4,6 +4,7 @@
 #include "skate3_fov.h"
 #include "skate3_freecam_input.h"
 #include "skate3_freeze_capture.h"
+#include "skate3_write_watch.h"
 #include "skate3_iso_installer.h"
 #include "skate3_nsv_components.h"
 #include "skate3_updater.h"
@@ -846,7 +847,7 @@ void Skate3BaseApp::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
                           skate3::perf_recorder::RequestCapture();
                         });
   rex::ui::RegisterBind("bind_skate3_freeze_capture", "Delete",
-                        "Save New San Van freeze thread capture", [] {
+                        "Save freeze thread capture", [] {
                           skate3::freeze_capture::Request();
                         });
   skate3::perf_recorder::SetPresenter(drawer->presenter());
@@ -884,6 +885,8 @@ void Skate3BaseApp::OnPostSetup() {
     skate3::freecam_input::Register(window());
   }
   skate3::freeze_capture::StartPaintStallWatch();
+  skate3::write_watch::Start();
+  skate3::write_watch::InstallCrashReport();
 
   if (auto* input_system = static_cast<rex::input::InputSystem*>(runtime()->input_system())) {
     input_system->SetActiveCallback([this]() {
@@ -920,6 +923,7 @@ void Skate3BaseApp::OnPostSetup() {
   }
   InstallDlcPackages();
   InstallRecipeOverlay();
+  skate3::world_loading::SetCareerSaveRoot(runtime()->user_data_root());
   skate3::world_loading::Install(runtime()->file_system(), skate3::ContentInstallRoot(runtime()->user_data_root()));
   skate3::world_loading::PrepareSky(runtime()->game_data_root(), runtime()->user_data_root());
   skate3::nsv_menu::Install(skate3::ContentInstallRoot(runtime()->user_data_root()));

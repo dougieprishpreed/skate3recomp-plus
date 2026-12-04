@@ -123,6 +123,105 @@ def check_pose_hook_callsites():
     print('PASS: all three pose hook return addresses match the actual PPC calls')
 
 
+def check_contest_crowd(actual, records):
+    """Contest crowds (user, log 419: 193 crowd members, 0 character types): New San Van carries Skate 2's category
+    groups under challenge_spectators, each member category lists prepared ped types, and src/'s crowd query
+    (sub_828DA2C8 from 827B4734) names nsv_s2_challenge_spectators."""
+    root = Path(__file__).resolve().parent.parent
+    image = (root/'out/research/xex_image_tu/default_82000000_011B0000.bin').read_bytes()
+    word = struct.unpack_from('>I', image, 0x827B4734 - 0x82000000)[0]
+    displacement = word & 0x03FFFFFC
+    if displacement & 0x02000000: displacement -= 0x04000000
+    assert word >> 26 == 18 and word & 3 == 1 and 0x827B4734 + displacement == 0x828DA2C8, 'crowd query call site'
+    source = (root/'src/skate3_world_loading.cpp').read_text()
+    assert '0x827B4738u' in source and f'0x{h64("nsv_s2_challenge_spectators"):016X}ull' in source, 'crowd redirect'
+    cg, ec, ent = h64('livingworld_categorygroups'), h64('livingworld_entitycategories'), h64('livingworld_entities')
+    members = h64('Members')
+
+    def refs(record):
+        out = []
+        for e in record.entries:
+            if e.key == members and e.target is not None:
+                n, _, size = struct.unpack_from('>HHH', actual.bin, e.target)
+                out += [struct.unpack_from('>QQ', actual.bin, e.target + 8 + size * i) for i in range(n)]
+        return out
+    spectators = h64('nsv_s2_challenge_spectators')
+    assert (cg, spectators) in records, 'nsv_s2_challenge_spectators not packaged'
+    groups = [k for k, r in records.items() if k[0] == cg and r.parent == spectators]
+    assert len(groups) == 3, groups
+    types = set()
+    for g in groups:
+        categories = refs(records[g])
+        assert categories and all(c == ec and (ec, k) in records for c, k in categories), g
+        for _, k in categories:
+            peds = refs(records[(ec, k)])
+            assert peds and all(c == ent and (ent, p) in records for c, p in peds), k
+            types |= {p for _, p in peds}
+    print(f'PASS: contest crowds: 3 category groups under nsv_s2_challenge_spectators reach {len(types)} prepared '
+          'ped types; the crowd query is redirected at its call site')
+
+
+def check_reactions(prepared, records, source_records, native_vault):
+    """New San Van ped types react with Skate 2's lists, not Skate 3's same-named ones."""
+    mr, res, ent = (h64('livingworld_entities_moodreactions'), h64('livingworld_entities_moodresults'),
+                    h64('livingworld_entities'))
+    native = {(r.cls, r.collection) for r in native_vault.records()}
+    by_key = {(h64(r['class']), h64(r['collection'])): r for r in prepared}
+    source_of = {key: (int(r['source'][3:], 16) if r['source'].startswith('id_') else h64(r['source']))
+                 for key, r in by_key.items() if 'source' in r}
+    types = 0
+    for key, r in by_key.items():
+        if key[0] != ent:
+            continue
+        for e in r['entries']:
+            if e['key'] != '712E5451373663BE':
+                continue
+            cls, coll = struct.unpack_from('>QQ', bytes.fromhex(e['data']), 0)
+            assert cls == mr and (cls, coll) in by_key, (r['collection'], 'reaction list not prepared')
+            types += 1
+    assert types == 16, types   # 14 census ped types + the two no-skate-zone guards (security_nsz01/02)
+    results = 0
+    for key, r in by_key.items():
+        if key[0] not in (mr, res):
+            continue
+        # Same entries as Skate 2's record, with only prepared keys renamed.
+        original = source_records[(key[0], source_of[key])]
+        assert [int(e['key'], 16) for e in r['entries']] == [e.key for e in original.entries]
+        if key[0] == res:
+            results += 1
+            raw = bytes.fromhex(r['layout']['data'])
+            assert len(raw) == 144
+            for off in (0, 0x18):
+                cls, coll = struct.unpack_from('>QQ', raw, off)
+                assert cls == ent
+                if coll:
+                    assert (ent, coll) in by_key or (ent, coll) in native, (r['collection'], hex(coll))
+    guard = by_key[(mr, h64('nsv_s2_security_street'))]
+    lists = {e['key']: bytes.fromhex(e['data']) for e in guard['entries']}
+    assert struct.unpack_from('>H', lists['4694B0039EAACDB8'], 2)[0] == 12
+    assert bytes.fromhex('374E284EDCA4C99A') not in lists['4694B0039EAACDB8'], 'Skate 3 instant chase copied'
+    # Yellow zone guards: Skate 2's 13 results plus the player-presence pair again on 'skaternoise' (log 398:
+    # Skate 3 never sends the player's presence; build_skate2_livingworld.zone_guard_noise_reactions).
+    zone = {e['key']: bytes.fromhex(e['data']) for e in by_key[(mr, h64('nsv_s2_security01'))]['entries']}
+    zone_list = zone['4694B0039EAACDB8']
+    count = struct.unpack_from('>H', zone_list, 0)[0]
+    assert count == 15, count
+    noise = []
+    for i in range(count):
+        cls, coll = struct.unpack_from('>QQ', zone_list, 8 + 32 * i)
+        assert cls == res and (res, coll) in by_key, hex(coll)
+        raw = bytes.fromhex(by_key[(res, coll)]['layout']['data'])
+        if struct.unpack_from('>Q', raw, 0x38)[0] == h64('skaternoise'):
+            assert struct.unpack_from('>Q', raw, 0x20)[0] == h64('skater')
+            noise.append(struct.unpack_from('>I', raw, 0x50)[0])
+    assert sorted(noise) == [1, 2], noise   # angrychase, warn
+    # The player and AI skaters stay Skate 3's own actors in New San Van.
+    senders = {struct.unpack_from('>Q', bytes.fromhex(r['layout']['data']), 0x20)[0]
+               for key, r in by_key.items() if key[0] == res}
+    assert h64('skater') in senders and h64('ai_skater') in senders
+    print(f'PASS: 14 New San Van ped types use Skate 2 reaction lists; {results} results; player/AI skater kept')
+
+
 def main():
     check_pose_hook_callsites()
     check_export_order()
@@ -210,6 +309,12 @@ def main():
         entry = group.entries[0]
         count, _, stride, _ = struct.unpack_from('>4H', actual.bin, entry.target)
         assert count == expected_count and stride == 24
+        if group_name != 'vehicles':
+            # The contest crowd's six categories lead (round 354: they register first after a load).
+            first = [struct.unpack_from('>QQQ', actual.bin, entry.target+8+i*stride)[1] for i in range(6)]
+            assert first == [h64(f'nsv_s2_{kind}01') for kind in ('skater_male', 'skater_female', 'teenage_female',
+                                                                  'teenage_male', 'tourist_female',
+                                                                  'tourist_male')], group_name
         keys = set()
         for i in range(count):
             cls, coll, cache = struct.unpack_from('>QQQ', actual.bin, entry.target+8+i*stride)
@@ -341,6 +446,8 @@ def main():
                     assert imported_entry.value == original_entry.value, (r['source'], original_entry.key)
                 inherited_checks += 1
             ancestor = source_records.get((ancestor.cls, ancestor.parent)) if ancestor.parent else None
+    check_reactions(prepared, records, source_records, native_vault)
+    check_contest_crowd(actual, records)
     source_engine = {r.collection:r for r in source_vault.records() if r.cls==h64('aud_traffic_engine')}
     native_engine = {r.collection:r for r in native_vault.records() if r.cls==h64('aud_traffic_engine')}
     for key, record in source_engine.items():
