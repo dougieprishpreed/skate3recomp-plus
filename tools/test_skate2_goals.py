@@ -204,6 +204,10 @@ def check_records(files, manifest):
         if kind == 's2scene':
             s2scenes[key] = name
             continue
+        if kind == 'dmo':
+            # Mission hull movable objects src/ keeps through a take-out (check_dmo_reset).
+            assert len(key) == 16 and name.startswith('nsv_'), line
+            continue
         if kind == 'intro':
             # src/ starts each intro's speech and effect line from these (scene id -> speaker, line, effect).
             fields = dict(f.split('=') for f in line.split()[3:])
@@ -724,6 +728,93 @@ def check_photo_sequences(files, manifest):
     return len(rows)
 
 
+def check_unique_trick_groups(files, manifest):
+    """Round 404: a photo/film Skate 2 gives a unique-trick group (local data RefSpec 70DB0D8920D16EFE to a
+    skatercollections trick group) keeps it in its local data, or ObjectiveInfo.NumUniqueTrickDone stays 0 (Duffy's
+    Rail Termination: 'three different grinds' never counted); goals without one carry none."""
+    import skate2_photo_goals as photo
+    rows = [x for k in ('photos', 'films', 'anywhere_films') for x in manifest.get(k, {}).get('goals', [])]
+    carried = {}
+    for x in rows:
+        stem = f"data/db/challenge_local_data/{x['name']}"
+        local = goals.VaultReader(files[stem + '.vlt'], files[stem + '.bin'])
+        rec = next(r for r in local.records() if r.collection == h64(x['name']))
+        e = next((e for e in rec.entries if e.key == photo.A_UNIQUE_TRICK_GROUP), None)
+        noted = any('unique-trick group' in n for n in x.get('notes', []))
+        assert (e is not None) == noted, x['name']
+        if e is not None:
+            cls, coll, ptr = struct.unpack_from('>QQQ', local.bin, e.target)
+            assert cls == 0x5B47469D2D895DDE and coll and not ptr, (x['name'], f'{cls:016X} {coll:016X}')
+            carried[x['name']] = coll
+    assert carried.get('nsv_flm_3a01_duffy') == h64('grinds'), carried
+    assert len(carried) >= 12, sorted(carried)
+    return len(carried)
+
+
+def check_objective_rows(files, manifest):
+    """Round 405 (user: Duffy's Rail Termination listed three empty rows under 'Do 3 different Grinds', Rail Hopping
+    four): Skate 3 lists the objectives of a goal's own-it / killed-it groups (sub_82C6D5E8: Challenge Map sign-up
+    and HUD) unless DisplayInHUD is false. Photos, films and team films keep Skate 2's DisplayInHUD and FractionTotal,
+    so every objective they list has text, Skate 2's helper objectives are hidden and its counters keep their
+    total. Returns (hidden helper objectives, counting objectives)."""
+    import skate2_photo_goals as photo
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+    english = {p.split('/')[3]: goals.read_label_table(d) for p, d in files.items()
+               if '/fe/languages/' in p and '_HISTOGRAM_' not in p}['english']
+
+    def attr(cls, coll, key):
+        seen = set()
+        while coll and coll not in seen:
+            seen.add(coll)
+            r = recs.get((cls, coll))
+            if r is None:
+                return None
+            e = next((e for e in r.entries if e.key == key), None)
+            if e is not None:
+                return e
+            coll = r.parent
+        return None
+
+    def refs(e):
+        n, _, stride = struct.unpack_from('>HHH', bank.bin, e.target)
+        return [struct.unpack_from('>QQ', bank.bin, e.target + 8 + stride * i)[1] for i in range(n)]
+
+    def shown(okey):
+        e = attr(goals.OBJ, okey, photo.A_DISPLAY_IN_HUD)
+        return e is None or e.value != 0
+
+    def fraction(okey):
+        e = attr(goals.OBJ, okey, photo.A_FRACTION_TOTAL)
+        return (e.value >> 16) & 0xFFFF if e is not None else 0
+
+    empty, hidden, counting = [], set(), {}
+    for kind in ('photos', 'films', 'anywhere_films'):
+        for x in manifest.get(kind, {}).get('goals', []):
+            for gk in (goals.A_OWN_GROUP, goals.A_KILL_GROUP):
+                for g in refs(attr(goals.GD, h64(x['name']), gk)):
+                    for o in refs(attr(goals.OG, g, h64('Objectives'))):
+                        if not shown(o):
+                            hidden.add(o)
+                            continue
+                        d = attr(goals.OBJ, o, goals.A_OBJ_DEF)
+                        t = bank.pointers.get(('bin', d.target + 12)) if d is not None else None
+                        label = (bank.string(t) if t is not None else '') or ''
+                        if not label or not english.get(dlc.label_id(label)):
+                            empty.append(f"{x['name']}: {o:016X}")
+                        if fraction(o) > 1:
+                            counting[o] = fraction(o)
+    assert not empty, f'listed objectives without text (empty rows): {empty[:8]} ({len(empty)})'
+    duffy = 'nsv_flm_3a01_duffy'
+    assert counting.get(h64(duffy + '_p0')) == 3 and all(h64(f'{duffy}_p{i}') in hidden for i in (1, 2, 3)), \
+        "Duffy's Rail Termination: 'Do 3 different Grinds' counts to 3, its grind checks hidden"
+    rail = 'nsv_flm_1a04'
+    assert counting.get(h64(rail + '_p4')) == 4 and all(h64(f'{rail}_p{i}') in hidden for i in range(4)), \
+        'Rail Hopping: its 4 unique tricks counted on objective 4, the rest hidden'
+    assert len(hidden) >= 90 and len(counting) >= 20, (len(hidden), len(counting))
+    return len(hidden), len(counting)
+
+
 def check_skate_boundaries(files, manifest):
     """Round 392: S.K.A.T.E. games Skate 2 bounds by data/boundary/<name>.xml alone (Alphabet, Classic) carry a
     generated boundary volume in their second hull covering that polygon's x/z extent; a game Skate 2 gives no
@@ -773,6 +864,8 @@ def check_skate_routes(files, rows):
     gd = {r.collection: r for r in bank.records() if r.cls == goals.GD}
     routed = [x for x in rows if x.get('ai_route')]
     assert len(routed) >= 5, [x['name'] for x in rows]
+    # Round 404: a game without Skate 2 AI paths is left out (Elementary S.K.A.T.E.: the pro stood still).
+    assert routed == rows, [x['name'] for x in rows if not x.get('ai_route')]
     for x in routed:
         nn = int(x['ai_route'].rsplit('_', 1)[1])
         data = files[f"{photo.ROUTE_DIR}/AIPATH_Challenge_{x['ai_route']}.rx2"]
@@ -1088,15 +1181,55 @@ def dmo_positions(xsf):
     return out
 
 
+def dmo_reset_modes(bank, name):
+    """Element modes of a packaged goal's tDMOResetInfo ([] when it has none)."""
+    rec = next((r for r in bank.records() if r.cls == h64('challenge_global_data') and r.collection == h64(name)), None)
+    e = next((e for e in rec.entries if e.key == goals.A_DMO_RESET), None) if rec else None
+    if e is None:
+        return []
+    count, _, size = struct.unpack_from('>HHH', bank.bin, e.target)
+    return [struct.unpack_from('>I', bank.bin, e.target + 8 + size * i)[0] for i in range(count)]
+
+
 def check_dmo_reset(files, manifest):
-    """Skate 2's tDMOResetInfo (the boundaries whose movable objects reset) on the goals that have it in Skate 2,
-    mode-0 (reset) elements only: log 412, the contests' mode 1 took Projects Picnic's own props away."""
+    """Skate 2's tDMOResetInfo (the boundaries whose movable objects reset or are taken out) on the goals that have
+    it in Skate 2: mode 0 (reset), 1 and 2 (take out; round 402, log 494: Can You Spell Girl's trick area kept the
+    world's picnic table inside the mission's kicker, and the AIs ran off on foot). The take-out disables every
+    object in its volume (log 412: Projects Picnic's own props went too), so goals.txt lists every movable object
+    of the package's mission hulls ('dmo <key> <hull>', the DMO manager's map key at record +96) for src/ to
+    keep; none of those keys may be a world movable's."""
     bank = vault(files, 'data/db/challengebanks/dlc_nsvgoals')
     gd = {r.collection: r for r in bank.records() if r.cls == h64('challenge_global_data')}
     have = {c for c, r in gd.items() if any(e.key == goals.A_DMO_RESET for e in r.entries)}
-    assert h64('nsv_ftl_6a01_spillway') in have, "Spillway lost Skate 2's mode-0 DMO reset"
-    assert h64('nsv_bt_1a01_street') not in have, "Projects Picnic carries a removing (mode 1) DMO reset"
-    return len(have)
+    assert dmo_reset_modes(bank, 'nsv_ftl_6a01_spillway') == [0], "Spillway lost Skate 2's mode-0 DMO reset"
+    assert set(dmo_reset_modes(bank, 'nsv_bt_1a01_street')) == {1}, 'Projects Picnic lost its take-out (mode 1)'
+    assert set(dmo_reset_modes(bank, 'nsv_skt_4a01_carroll_koston')) == {2}, 'Girl lost its take-out (mode 2)'
+    listed = {}
+    for line in (STAGE / 'goals.txt').read_text(encoding='ascii').splitlines():
+        f = line.split()
+        if f and f[0] == 'dmo':
+            listed[int(f[1], 16)] = f[2]
+    girl = [k for k, h in listed.items() if h == 'nsv_skt_4a01_carroll_koston']        # packaged hull names
+    assert len(girl) == 6, f"Girl's six mission props not all listed: {len(girl)}"
+    assert sum(h == 'nsv_bt_1a01_street_b' for h in listed.values()) == 5, "Projects Picnic's five quarter pipes"
+    world = set()
+    for cell in sorted((ROOT / 'mods' / 'skate2' / 'world-support-gvr-v1').glob('cSim_*.xsf')):
+        world |= set(dmo_keys(cell.read_bytes()))
+    assert world and not (world & set(listed)), f'{len(world & set(listed))} mission DMO keys are world movables'
+    return len(have), len(listed)
+
+
+def dmo_keys(xsf):
+    """DMO manager map keys (EB001D record +96) of a cSim cell's movable objects."""
+    from inspect_sfil import assets, dictionary
+    out = []
+    for _, _, (arena, _) in assets(xsf):
+        for e in dictionary(arena):
+            if e['kind'] == 0xEB001D:
+                blk = arena[e['pointer']:e['pointer'] + e['size']]
+                count, first = struct.unpack_from('>I', blk, 4)[0], struct.unpack_from('>I', blk, 12)[0]
+                out += [struct.unpack_from('>Q', blk, first + i * 0x80 + 96)[0] for i in range(count)]
+    return out
 
 
 def check_no_team_challenges(files):
@@ -1395,17 +1528,22 @@ def main():
     n_afilms = check_anywhere_films(files, manifest)
     print(f'{n_afilms} anywhere team films (Skate 3 team film parts, Team filter)')
     print(f'{check_photo_sequences(files, manifest)} multi-objective photos (each objective in own it and killed it)')
+    print(f'{check_unique_trick_groups(files, manifest)} photos/films carry their Skate 2 unique-trick group')
+    n_hidden, n_counting = check_objective_rows(files, manifest)
+    print(f'{n_hidden} Skate 2 helper objectives hidden (DisplayInHUD), {n_counting} counting objectives keep their '
+          'FractionTotal; every listed photo/film objective has text')
     n_gen, n_introless = check_skate_boundaries(files, manifest)
     print(f'{n_gen} S.K.A.T.E. boundaries generated from Skate 2 boundary files, {n_introless} game(s) without an intro')
     markers = check_teleports(files, manifest)
     placed = check_goal_placements(files)
     props, clearance = check_props(files, manifest)
-    dmo_resets = check_dmo_reset(files, manifest)
+    dmo_resets, mission_dmos = check_dmo_reset(files, manifest)
     check_no_team_challenges(files)
     contest_rounds, unvoiced = check_intro_line_channels(manifest)
     intro_events = check_intro_lists(files, manifest)
     print(f'{intro_events} contest intro presentation events (challenge and round lists)')
-    print(f'{dmo_resets} goals reset their movable objects (Skate 2 tDMOResetInfo); '
+    print(f'{dmo_resets} goals reset or take out their movable objects (Skate 2 tDMOResetInfo), '
+          f'{mission_dmos} mission-hull movable objects kept through a take-out; '
           f'{contest_rounds} contest round intros, each with its announcer line but the {unvoiced} '
           f'online-event rounds (no line in their scenes)')
     check_uninstall(files, manifest)

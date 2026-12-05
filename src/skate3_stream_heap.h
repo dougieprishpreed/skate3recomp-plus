@@ -34,6 +34,18 @@ inline bool ExpandSystemHeapConfig(bool enabled, std::array<uint32_t, 5>& row) {
   row[4] = 16 * 1024 * 1024;
   return true;
 }
+// Same startup rule for LWHeap (allocator 0x14: the main memory of the CharLW, CharVehicle and LivingWorld
+// categories, i.e. pedestrians, traffic and goal givers). Log 493: New San Van keeps it at 4.05-4.97 of 5 MiB by
+// area (not a leak: it falls again elsewhere); a traffic car's model arena then got no 10 KB block (4 failures in
+// 3 ms on the file thread) and the game thread crashed looking for its wheel bone 'LeftFront_wheel'
+// (sub_82C37018 read the bone-name table at 0x0C000000). 8 MiB keeps about 3 MiB free.
+inline bool ExpandLivingWorldHeapConfig(bool enabled, std::array<uint32_t, 5>& row) {
+  constexpr std::array<uint32_t, 5> original{
+      0x82175E98, 0x14, 0, 1, 5 * 1024 * 1024};
+  if (!enabled || row != original) return false;
+  row[4] = 8 * 1024 * 1024;
+  return true;
+}
 // Living-world presentation stores. sub_827B8238 builds them once through sub_82970810 (store, element size,
 // count, memory category, name). A face-animated character (the pros, every goal giver) is presented from the
 // PresFullHandFacePedestrian stores (sub_827BB978, store 6): 3 presentations; matrices 8 = 2 reserved at

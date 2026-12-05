@@ -84,12 +84,13 @@ def s2_anywhere_films(s2):
         if not count or title is None or desc is None:
             left_out[source] = 'no objectives, title or description'
             continue
-        parts, labels, params = [], [], []
+        parts, labels, params, huds = [], [], [], []
         for i in range(count):
             ocls, ocoll = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             d = P.objective_definition_entry(s2, ocls, ocoll)
             if d is None:
                 break
+            huds.append(P.objective_hud(s2, ocls, ocoll))
             ptrs = dict(s2.entry_value(d)[1].ptrs)
             parts.append((P.quote_volume_ids(ptrs.get(0, ''), source), []))
             labels.append(ptrs.get(P.OBJ_TEXT_AT, ''))
@@ -102,7 +103,8 @@ def s2_anywhere_films(s2):
                             desc_label=s2.string(desc.target), location='', start_location='', hull_sources=[],
                             boundary=(0, ''), spawn=None, photographer=None, intro='', indicators=[], lua='',
                             killed=killed.value if killed else 0, parts=parts, s2_objective_labels=labels,
-                            s2_objective_params=params))
+                            s2_objective_params=params, unique_trick_group=P.unique_trick_group(s2, coll),
+                            s2_objective_hud=huds))
     return films, left_out
 
 
@@ -158,9 +160,18 @@ def build_anywhere_film_records(main, framework, local_template, films):
             add=[] if has_points else [(h64('PointRequirement'), point_type.type, point_type.flags,
                                         G.v_int(f.killed))]))
         for i, (lua, _) in enumerate(f.parts):
+            # Skate 2's DisplayInHUD / FractionTotal (round 405); without them each part took anywhere_films'
+            # DisplayInHUD true.
+            hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', f.s2_objective_hud[i])
             bank.append(main.clone('challenge_objective', TEMPLATE + '_0', f'{n}_p{i}', h64(n), set_={
                 h64('Name'): G.v_str(f'{n}_p{i}'),
                 G.A_OBJ_DEF: P.objective_definition(main, TEMPLATE + '_0', lua, f.objective_label(i),
-                                                    f.objective_param(i))}))
-        locals_[n] = local_template.clone('challenge_local_data', TEMPLATE, n, h64(GROUP))
+                                                    f.objective_param(i)), **hud_set}, add=hud_add))
+        # Skate 2's unique-trick group (Inversion Conversion 6p_13, Grab Blaster 6p_14; round 404).
+        utg_set, utg_add = P.unique_trick_local(framework, local_template, TEMPLATE, f.unique_trick_group)
+        if f.unique_trick_group is not None:
+            f.notes.append(f'Skate 2 unique-trick group {f.unique_trick_group[8:16].hex().upper()} carried (local '
+                           'data): NumUniqueTrickDone counts its tricks')
+        locals_[n] = local_template.clone('challenge_local_data', TEMPLATE, n, h64(GROUP), set_=utg_set,
+                                          add=utg_add)
     return bank, fw, locals_

@@ -1,5 +1,6 @@
 """Compile and run tools/test_stream_heap.cpp: the startup heap-size rules (src/skate3_stream_heap.h) change
-only their own pool rows (StreamerHeap 39 -> 64, AudioHeap 30 -> 34, SystemHeap 10 -> 16 MiB) and only once.
+only their own pool rows (StreamerHeap 39 -> 64, AudioHeap 30 -> 34, SystemHeap 10 -> 16, LWHeap 5 -> 8 MiB)
+and only once.
 Usage (repository root): python tools/test_stream_heap.py
 """
 import os

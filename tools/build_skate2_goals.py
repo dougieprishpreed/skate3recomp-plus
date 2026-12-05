@@ -1066,15 +1066,19 @@ def port_dmo_reset(main, s2, bank, goals):
         if value is None:
             continue
         # Mode per element (+0): 0 resets the boundary's movable objects (sub_8255EA68: [556] vt+24), 1 and 2
-        # take them out (vt+36; 2 keeps them to restore at the end), 3 (GvR) none of those. Skate 2's and
-        # Skate 3's handlers are the same code (S2 824B0808/0970/0C30). Log 412 (user): with the contests'
-        # mode 1 ported, Projects Picnic's own props were gone too (every movable object in the boundary),
-        # though Skate 3's own mode-1 demo keeps its hull's 15. Until that difference is found only mode-0
-        # elements are ported (Slappy's and Spillway's follow-the-leaders, w_3b_01, Dill and Dyrdek's film,
-        # the cover photo).
+        # take them out (vt+36 = sub_82C51540(volume, 0); the end handler sub_8255EEB8 puts them back: 1 with
+        # vt+36(volume, 1), 2 restores what the start saved), 3 (GvR) none of those. Skate 2's and Skate 3's
+        # handlers are the same code (S2 824B0808/0970/0C30). The take-out disables EVERY movable object in the
+        # volume, so with modes 1/2 ported in round 335 Projects Picnic's own props went too (log 412); the
+        # goal's hull spawns its list with every object enabled (sub_82C4F228: ori 0x80), so Skate 2's own
+        # order kept them. Round 402 (log 494, Can You Spell Girl's AIs ran off on foot every round: the
+        # world's picnic table sat inside the mission's kicker, a world rail, couch, barriers and pallets in the
+        # trick area Skate 2 clears): all three modes again, and src/ keeps the package hulls' own objects
+        # (goals.txt dmo lines, mission_dmo_lines) through the take-out.
         raw, ptrs = bytes(value[1].raw), dict(value[1].ptrs)
         count, _, size = struct.unpack_from('>HHH', raw)
-        keep = [i for i in range(count) if struct.unpack_from('>I', raw, 8 + size * i)[0] == 0]
+        modes = {i: struct.unpack_from('>I', raw, 8 + size * i)[0] for i in range(count)}
+        keep = [i for i in range(count) if modes[i] in (0, 1, 2)]
         if not keep:
             continue
         out, out_ptrs = bytearray(struct.pack('>HHHH', len(keep), len(keep), size, 0)), []
@@ -1085,7 +1089,32 @@ def port_dmo_reset(main, s2, bank, goals):
         rec.entries = [x for x in rec.entries if x[0] != A_DMO_RESET] + [
             (A_DMO_RESET, template.type, template.flags, ('blob', Blob(bytes(out), out_ptrs)))]
         if isinstance(getattr(g, 'notes', None), list):
-            g.notes.append(f"Skate 2 DMO reset (mode 0) boundaries: {[s for _, s in out_ptrs if s]}")
+            g.notes.append("Skate 2 DMO reset boundaries (mode 0 resets, 1/2 take out): " + str(
+                [(modes[i], [s for o, s in out_ptrs if s and 8 + size * j <= o < 8 + size * (j + 1)])
+                 for j, i in enumerate(keep)]))
+
+
+def mission_dmo_lines(files):
+    """goals.txt 'dmo <key> <hull>' lines: every movable object (EB001D instance) of the package's mission hulls,
+    by the key the DMO manager maps it under (record +96, the key sub_82C4F228 looks each one up by and the
+    manager's map at +36 holds). A tDMOResetInfo take-out (modes 1/2, sub_82C51540) disables every object in its
+    volume; src/ keeps these enabled through it, as Skate 2's challenge start leaves its hull's props in place."""
+    from inspect_sfil import assets, dictionary
+    keys = {}
+    for path, data in files:
+        parts = path.split('/')
+        if not (path.startswith('data/content/missions/') and len(parts) == 5 and parts[4].startswith('cSim_')
+                and parts[4].endswith('.xsf')):
+            continue
+        for _, _, (arena, _) in assets(data):
+            for e in dictionary(arena):
+                if e['kind'] != 0xEB001D:
+                    continue
+                blk = arena[e['pointer']:e['pointer'] + e['size']]
+                count, first = struct.unpack_from('>I', blk, 4)[0], struct.unpack_from('>I', blk, 12)[0]
+                for i in range(count):
+                    keys.setdefault(struct.unpack_from('>Q', blk, first + i * 0x80 + 96)[0], parts[3])
+    return ''.join(f'dmo {k:016X} {h}\n' for k, h in sorted(keys.items()))
 
 
 def objective_definition(main, lua):
@@ -2894,7 +2923,7 @@ def install(root, files, manifest):
     manifest = dict(manifest, archive_bytes=len(archive),
                     archive_sha256=hashlib.sha256(archive).hexdigest())
     (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='ascii')
-    (stage / 'goals.txt').write_text(goals_txt(manifest), encoding='ascii')
+    (stage / 'goals.txt').write_text(goals_txt(manifest) + mission_dmo_lines(files), encoding='ascii')
     (stage / 'volumes.txt').write_text(volumes_txt(files, manifest), encoding='ascii')
     (stage / MARKER).write_bytes(b'NSV Skate 2 Own the Spot goals package\n')
     return package, header, stage, archive

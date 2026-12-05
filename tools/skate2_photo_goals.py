@@ -70,6 +70,25 @@ A_ROUTE_INDEX = 0xED61FAD882B39551
 ROUTE_INDEX_TYPE = (0xC1FFB0AC6F9836A8, 16384)
 ROUTE_INDEX_FIRST = 10                          # Skate 3 ships ch_photo_dwtn_01..04, ch_film_dwtn_05..06
 ROUTE_DIR = 'data/content/aipaths'
+# Local data RefSpec to a trick group (class 5B47469D2D895DDE in skatercollections: 'grinds', 'grabs', ...): the
+# tricks ObjectiveInfo.NumUniqueTrickDone counts. Skate 3 reads it when it builds the objectives group
+# (sub_82C5FE60 -> group +0x78, initialised to -1); the group's sequence handler (sub_82C6DB50) takes a trick as
+# the new unique one only from that group, so without it NumUniqueTrickDone stays 0 (round 404: Duffy's Rail
+# Termination, 'three different grinds', never registered a grind). Skate 3's film_univ_01 / film_indu_03 /
+# film_dwtn_03 set it in local data; Skate 2 sets it on 13 goals (Duffy, Ladd, Rattray & Cole 1/2, Dyrdek 1a_02 /
+# 1a_04, TM Burnette 2e_01..04, team films 6p_13/14, San Van Classic m_2x_02); the templates the converters
+# clone have none (the framework default names no trick group).
+A_UNIQUE_TRICK_GROUP = 0x70DB0D8920D16EFE
+# Objective display (round 405). Skate 3 lists a goal's objectives (sub_82C6D5E8: the Challenge Map sign-up and
+# the HUD) unless an objective's DisplayInHUD is false, and shows a count for one whose FractionTotal is above 1
+# (the value ObjectiveGameInfo.SetFractionValue gives; sub_82C6F670 sums them). Skate 2 hides its helper
+# objectives the same way: Duffy's Rail Termination clears DisplayInHUD on the goal's objective record and sets
+# it with FractionTotal 3 on 'three different grinds' (its three grind checks inherit false), as Skate 3's own
+# film_univ_01 does (FractionTotal 5). The converters' templates set neither, so every helper showed as an
+# empty row (user, round 405: Duffy's 3 empty rows, Rail Hopping's 4).
+A_DISPLAY_IN_HUD = 0x014F34B886D669A4            # 'DisplayInHUD', Bool
+A_FRACTION_TOTAL = 0x2B245EC6D20A64AA            # 'FractionTotal', Int16
+HUD_KEYS = (A_DISPLAY_IN_HUD, A_FRACTION_TOTAL)
 
 
 @dataclass
@@ -130,6 +149,10 @@ class Photo:
     route_index: int = 0
     locator_file: str = ''
     notes: list = field(default_factory=list)
+    # Skate 2's local-data trick group for unique tricks (A_UNIQUE_TRICK_GROUP RefSpec, 24 bytes) or None.
+    unique_trick_group: bytes = None
+    # Per objective, Skate 2's DisplayInHUD / FractionTotal through its parent records (objective_hud).
+    s2_objective_hud: list = field(default_factory=list)
     # Skate 2's whole intro list [(type, str, str)] (G.presentation_events): intro is its last scene, every
     # earlier scene an ExtraIntro (m_2a_01: '09_Shut_Down_of_SanVan', wait 0.5, its photo intro).
     intro_events: list = field(default_factory=list)
@@ -270,6 +293,87 @@ def objective_definition_entry(s2, cls, coll):
     return None
 
 
+def objective_hud(s2, cls, coll):
+    """{key: inline value} of a Skate 2 objective's DisplayInHUD / FractionTotal, each from the nearest record of
+    its parent chain that sets it (none: Skate 3 shows it, without a count)."""
+    out, seen = {}, set()
+    while coll and coll not in seen:
+        seen.add(coll)
+        r = s2.records.get((cls, coll))
+        if r is None:
+            break
+        for e in r.entries:
+            if e.key in HUD_KEYS and e.key not in out:
+                if e.target is not None:
+                    raise ValueError(f'{coll:016X}: display attribute {e.key:016X} is not inline')
+                out[e.key] = e.value
+        coll = r.parent
+    return out
+
+
+def hud_shown(hud):
+    """Whether Skate 3 lists an objective with these display attributes (sub_82C6D5E8)."""
+    return hud.get(A_DISPLAY_IN_HUD, G.BOOL_TRUE) != 0
+
+
+def hud_fraction(hud):
+    return (hud.get(A_FRACTION_TOTAL, 0) >> 16) & 0xFFFF
+
+
+def hud_set_add(main, template, hud):
+    """(set_, add) giving a clone of Skate 3 objective record <template> a Skate 2 objective's display
+    attributes, typed as Skate 3's objective records declare them."""
+    own = {e.key for e in main.record('challenge_objective', template).entries}
+    types = getattr(main, '_hud_types', None)
+    if types is None:
+        types = main._hud_types = {}
+        for r in main.records.values():
+            for e in r.entries:
+                if r.cls == G.OBJ and e.key in HUD_KEYS:
+                    types.setdefault(e.key, (e.type, e.flags))
+    set_, add = {}, []
+    for key, value in hud.items():
+        if key in own:
+            set_[key] = G.v_int(value)
+        else:
+            add.append((key, *types[key], G.v_int(value)))
+    return set_, add
+
+
+def unique_trick_group(s2, coll):
+    """A Skate 2 goal's A_UNIQUE_TRICK_GROUP through its local data chain (24 raw RefSpec bytes), or None when
+    the chain names no trick group (objectives_shared's default has a zero collection)."""
+    seen = set()
+    while coll and coll not in seen:
+        seen.add(coll)
+        r = s2.records.get((G.LD, coll))
+        if r is None:
+            return None
+        e = next((e for e in r.entries if e.key == A_UNIQUE_TRICK_GROUP and e.target is not None), None)
+        if e is not None:
+            kind, value = s2.entry_value(e)
+            if kind != 'blob' or len(value.raw) != 24 or value.ptrs:
+                raise ValueError(f'{coll:016X}: unique trick group is not a 24-byte RefSpec')
+            return value.raw if struct.unpack_from('>Q', value.raw, 8)[0] else None
+        coll = r.parent
+    return None
+
+
+def unique_trick_local(framework, local_template, template, raw):
+    """(set_, add) for a goal's local data clone carrying Skate 2's trick group (raw RefSpec, None = nothing),
+    typed as Skate 3's framework declares A_UNIQUE_TRICK_GROUP (Attrib::RefSpec)."""
+    if raw is None:
+        return {}, []
+    decl = next(e for r in framework.records.values() if r.cls == G.LD for e in r.entries
+                if e.key == A_UNIQUE_TRICK_GROUP)
+    if framework.entry_value(decl)[1].raw[:8] != raw[:8]:
+        raise ValueError(f'trick group class {raw[:8].hex()} is not Skate 3\'s')
+    value = ('blob', G.Blob(bytes(raw[:16]) + bytes(8)))
+    if any(e.key == A_UNIQUE_TRICK_GROUP for e in local_template.record(G.LD, template).entries):
+        return {A_UNIQUE_TRICK_GROUP: value}, []
+    return {}, [(A_UNIQUE_TRICK_GROUP, decl.type, decl.flags, value)]
+
+
 def counts_objectives(lua):
     """A condition that only counts the group's completed objectives (TM Burnette's objective 0:
     ObjectiveInfo.GetTotalNumCompletedObjectives counts within the calling objective's group, sub_82C6F5A8)."""
@@ -355,11 +459,13 @@ def s2_photos(s2, missions, roots=None, package=''):
         # Further objectives (round 392): their conditions, text labels and values (Skate 2 keeps the shot
         # camera on objective 0, as Skate 3's own two-objective photo photo_univ_07 does).
         sequence = []
+        huds = [objective_hud(s2, ocls, ocoll)]
         for i in range(1, count):
             c2, k2 = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             d2 = objective_definition_entry(s2, c2, k2)
             if d2 is None:
                 break
+            huds.append(objective_hud(s2, c2, k2))
             p2 = dict(s2.entry_value(d2)[1].ptrs)
             sequence.append((quote_volume_ids(p2.get(0, ''), source), p2.get(OBJ_TEXT_AT, ''),
                              p2.get(OBJ_PARAM_AT, '')))
@@ -414,6 +520,8 @@ def s2_photos(s2, missions, roots=None, package=''):
                                 if e.key == A_SHOT_CAMERA and e.target is not None), {})
         if competitors := attr(coll, A_COMPETITORS):
             p.competitors = s2.entry_value(competitors)[1]
+        p.unique_trick_group = unique_trick_group(s2, coll)
+        p.s2_objective_hud = huds
         p.package = package
         if package:
             fe = attr(coll, G.A_FE_LOCATION, (G.GD,))
@@ -518,8 +626,10 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
                     part_drop = set()
                 if any(e.key == A_SHOT_CAMERA for e in main.record('challenge_objective', TEMPLATE + sfx).entries):
                     part_drop.add(A_SHOT_CAMERA)
+                hud_set, hud_add = hud_set_add(main, TEMPLATE + sfx, p.s2_objective_hud[i])
+                part_set.update(hud_set)
                 bank.append(main.clone('challenge_objective', TEMPLATE + sfx, name, h64(n), set_=part_set,
-                                       drop=part_drop))
+                                       drop=part_drop, add=hud_add))
             # Every one shows Skate 2's objective text (own it, the points step, killed it: the same spot
             # with more points); the template's said 'Gap the Entrance Ramp'.
             obj_set = {h64('Name'): G.v_str(n + sfx),
@@ -537,8 +647,14 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
                 obj_set[A_SHOT_CAMERA] = shot
             elif any(e.key == A_SHOT_CAMERA for e in main.record('challenge_objective', TEMPLATE + sfx).entries):
                 obj_drop.add(A_SHOT_CAMERA)
+            # Skate 2 objective 0's display attributes where its condition runs (own it, killed it); the points
+            # step (_1, Skate 3's shape: no SetFractionValue) keeps the template's.
+            hud_add = []
+            if sfx != '_1':
+                hud_set, hud_add = hud_set_add(main, TEMPLATE + sfx, p.s2_objective_hud[0])
+                obj_set.update(hud_set)
             bank.append(main.clone('challenge_objective', TEMPLATE + sfx, n + sfx, h64(n), set_=obj_set,
-                                   drop=obj_drop))
+                                   drop=obj_drop, add=hud_add))
         local_set = {A_BOUNDARY: G.trigger(*p.boundary), h64('StartLocation'): G.v_str(p.start_location),
                      h64('IntroPresentationEvents'): intro_list_blob(intro_template, p),
                      A_LOCAL_GROUP_REF: ('blob', G.Blob(group_ref.raw[:8] + struct.pack('>Q', h64(magazine(p))) +
@@ -550,8 +666,13 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
             local_set[h64('VisualIndicators')] = G.visual_indicators(vi_template, p.indicators)
         else:
             local_drop.add(h64('VisualIndicators'))
+        utg_set, utg_add = unique_trick_local(framework, local_template, TEMPLATE, p.unique_trick_group)
+        local_set.update(utg_set)
+        if p.unique_trick_group is not None:
+            p.notes.append(f'Skate 2 unique-trick group {p.unique_trick_group[8:16].hex().upper()} carried (local '
+                           'data): NumUniqueTrickDone counts its tricks')
         locals_[n] = local_template.clone('challenge_local_data', TEMPLATE, n, h64(GROUP),
-                                          set_=local_set, drop=local_drop)
+                                          set_=local_set, drop=local_drop, add=utg_add)
     return bank, fw, locals_
 
 

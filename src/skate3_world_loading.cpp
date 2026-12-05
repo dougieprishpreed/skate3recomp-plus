@@ -76,6 +76,9 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_audio_heap, true, "Skate 3",
 REXCVAR_DEFINE_BOOL(skate3_skate2_system_heap, true, "Skate 3",
                     "16 MiB system heap for New San Van's goal data (Skate 2's larger AI routes); restart "
                     "required");
+REXCVAR_DEFINE_BOOL(skate3_skate2_lw_heap, true, "Skate 3",
+                    "8 MiB living-world heap for New San Van's pedestrians, traffic and goal givers (Skate 3: 5); "
+                    "restart required");
 REXCVAR_DEFINE_BOOL(skate3_skate2_giver_presentations, true, "Skate 3",
                     "Room for 8 face-animated characters at once (Skate 3 presents 3), so every goal giver "
                     "standing together in New San Van shows; restart required");
@@ -292,6 +295,10 @@ std::unordered_map<uint32_t, IntroLines> nsv_intro_lines;
 // Every scene the goals package appends from Skate 2 ("s2scene <id> <name>" in goals.txt): Skate 3's ICE
 // code plays them, and where the two games' data differ in units src/ bridges them (sub_827A0E90).
 std::unordered_set<uint32_t> nsv_skate2_scenes;
+// The package mission hulls' movable objects (goals.txt "dmo <key> <hull>"): kept
+// through a tDMOResetInfo take-out (sub_82C51540). Filled during Install before
+// guest execution; immutable thereafter.
+std::unordered_map<uint64_t, std::string> nsv_mission_dmos;
 // Every trigger volume of the package's goal hulls (goals-v1/volumes.txt:
 // "<id> <goal> <role> minx miny minz maxx maxy maxz"), read only with
 // skate3_skate2_goals_log on: the 5 s objectives line says which of them hold
@@ -1246,6 +1253,7 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
   nsv_goal_locator_keys.clear();
   nsv_intro_lines.clear();
   nsv_skate2_scenes.clear();
+  nsv_mission_dmos.clear();
   {
     std::ifstream list(app_root / "mods" / "skate2" / "goals-v1" / "goals.txt");
     std::string line;
@@ -1265,6 +1273,10 @@ void skate3::world_loading::Install(rex::filesystem::VirtualFileSystem* vfs,
       }
       if (kind == "s2scene" && key.size() == 8) {
         nsv_skate2_scenes.insert(uint32_t(std::strtoul(key.c_str(), nullptr, 16)));
+        continue;
+      }
+      if (kind == "dmo" && key.size() == 16 && !name.empty()) {  // mission hull movable object (sub_82C51540)
+        nsv_mission_dmos.emplace(std::strtoull(key.c_str(), nullptr, 16), name);
         continue;
       }
       fields.clear();
@@ -4986,6 +4998,58 @@ extern "C" REX_FUNC(sub_82BD0E98) {  // challenge manager update (manager r3, dt
                 manager);
 }
 
+// A goal's tDMOResetInfo take-out (modes 1/2, start handler sub_8255EA68) calls
+// the DMO manager's vt+36 = sub_82C51540(manager, volume, enable 0): every
+// movable object whose bounds meet the volume gets flag byte +152 bit 0x80
+// (enabled) = 0, the hull's own props included; the end handler sub_8255EEB8
+// puts them back (mode 1: vt+36(volume, 1); mode 2 restores what the start
+// saved). A hull's objects spawn enabled (sub_82C4F228 sets 0x80 on every
+// object of its list), and Skate 2's challenge start leaves its hull's props in
+// place (log 412: with the take-out ported Projects Picnic had none; round 402,
+// log 494: without it Can You Spell Girl's trick area kept the world's picnic
+// table inside the mission's own kicker, plus a rail, couch, barriers and
+// pallets, and the AI skaters ran off on foot). So objects of the package's
+// mission hulls (goals.txt "dmo <key> <hull>", the manager's map key) keep
+// their enabled bit through a take-out. Map at manager+36: buckets [+40],
+// count [+44], node {u64 key, +8 object, +16 next} (sub_82C4EEC8 looks up
+// by key the same way).
+extern "C" REX_FUNC(sub_82C51540) {
+  const uint32_t manager = ctx.r3.u32, volume = ctx.r4.u32;
+  const bool take_out = (ctx.r5.u32 & 1) == 0;
+  std::vector<std::pair<uint32_t, uint64_t>> kept;  // object, key
+  uint32_t buckets = 0, count = 0, seen = 0;
+  if (take_out && !nsv_mission_dmos.empty() && !NsvChallengesHidden() && GuestU32(base, manager + 40, buckets) &&
+      GuestU32(base, manager + 44, count) && buckets && count < 0x100000) {
+    for (uint32_t i = 0; i < count && seen < 200000; ++i) {
+      uint32_t node = 0;
+      if (!GuestU32(base, buckets + i * 4, node)) break;
+      for (uint32_t steps = 0; node && steps < 4096 && seen < 200000; ++steps, ++seen) {
+        uint64_t key = 0;
+        uint32_t object = 0, next = 0;
+        if (!GuestU64(base, node, key) || !GuestU32(base, node + 8, object) || !GuestU32(base, node + 16, next))
+          break;
+        if (object >= 0x10000 && nsv_mission_dmos.contains(key) && (base[object + 152] & 0x80))
+          kept.emplace_back(object, key);
+        node = next;
+      }
+    }
+  }
+  __imp__sub_82C51540(ctx, base);
+  for (const auto& [object, key] : kept) base[object + 152] |= 0x80;
+  if (take_out && REXCVAR_GET(skate3_skate2_goals_log) && !nsv_mission_dmos.empty()) {
+    static std::atomic<int> lines{0};
+    if (lines.fetch_add(1) < 32) {
+      std::string hulls;
+      for (const auto& [object, key] : kept) {
+        const auto& hull = nsv_mission_dmos.at(key);
+        if (hulls.find(hull) == std::string::npos) hulls += (hulls.empty() ? "" : ",") + hull;
+      }
+      REXLOG_INFO("skate2-goals: DMO take-out (manager {:08X}, volume {:08X}): {} map entries, kept {} mission "
+                  "objects enabled ({})", manager, volume, seen, kept.size(), hulls.empty() ? "none" : hulls);
+    }
+  }
+}
+
 // Own the Spot script trace (skate3_skate2_goals_log). The goal logic is the
 // compiled Lua state graph challenge_stategraph/ownthespot_shared_mlui:
 // wait_for_trigger -> view_nis -> setup_hud -> challenge_setup ->
@@ -4994,14 +5058,55 @@ extern "C" REX_FUNC(sub_82BD0E98) {  // challenge manager update (manager r3, dt
 // function the script calls is logged (map, caller), at most 24 lines per
 // function, so a Skate 3 spot and Lilypads in one run show where ours stops.
 namespace {
-void TraceGoalScript(const char* name, uint32_t caller) {
+// The native's Lua arguments (r3 = lua_State: +8 top, +12 base; 8-byte values {value, type}, float numbers;
+// strings: TString, text at +16), e.g. "(2, false, true)". Round 401: which skater each S.K.A.T.E. AI call
+// names (log 493: both AIs of Can You Spell Girl? left the trick area every round).
+std::string GoalScriptArguments(uint8_t* base, uint32_t lua) {
+  uint32_t top = 0, stack = 0;
+  if (lua < 0x10000 || !GuestU32(base, lua + 8, top) || !GuestU32(base, lua + 12, stack) || stack < 0x10000 ||
+      top < stack || top - stack > 64 || (top - stack) % 8) {
+    return "";
+  }
+  std::string out = "(";
+  for (uint32_t at = stack; at < top; at += 8) {
+    uint32_t value = 0, type = 0;
+    if (!GuestU32(base, at, value) || !GuestU32(base, at + 4, type)) break;
+    if (at != stack) out += ", ";
+    switch (type) {
+      case 0: out += "nil"; break;
+      case 1: out += value ? "true" : "false"; break;
+      case 3: {
+        float number;
+        std::memcpy(&number, &value, sizeof(number));
+        out += fmt::format("{:g}", number);
+        break;
+      }
+      case 4: {
+        std::string text;
+        for (uint32_t i = 0; i < 40; ++i) {
+          char c = 0;
+          if (!skate3::native_scene::GuestTryCopy(&c, base + value + 16 + i, 1) || !c) break;
+          text.push_back(c >= 32 && c < 127 ? c : '?');
+        }
+        out += "'" + text + "'";
+        break;
+      }
+      case 5: out += "table"; break;
+      default: out += fmt::format("type {}", type); break;
+    }
+  }
+  return out + ")";
+}
+
+void TraceGoalScript(const char* name, uint32_t caller, uint8_t* base, uint32_t lua) {
   if (!REXCVAR_GET(skate3_skate2_goals_log)) return;
   static std::mutex mutex;
   static std::unordered_map<std::string, int> counts;
   std::lock_guard<std::mutex> lock(mutex);
   if (counts[name]++ >= 24) return;
-  REXLOG_INFO("skate2-goals: goal script [{}] {} (from {:08X})",
-              skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", name, caller);
+  REXLOG_INFO("skate2-goals: goal script [{}] {}{} (from {:08X})",
+              skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", name, GoalScriptArguments(base, lua),
+              caller);
 }
 }  // namespace
 // luaL_error(L, fmt, ...) (r4 format, varargs r5..r10): every argument/type
@@ -5092,7 +5197,7 @@ extern "C" REX_FUNC(sub_8291B6C8) {
   }
   __imp__sub_8291B6C8(ctx, base);
 }
-#define GOAL_SCRIPT_TRACE(address, name)   extern "C" REX_FUNC(sub_##address) {     TraceGoalScript(name, uint32_t(ctx.lr));     GoalBlackOnScript(name);     __imp__sub_##address(ctx, base);   }
+#define GOAL_SCRIPT_TRACE(address, name)   extern "C" REX_FUNC(sub_##address) {     TraceGoalScript(name, uint32_t(ctx.lr), base, ctx.r3.u32);     GoalBlackOnScript(name);     __imp__sub_##address(ctx, base);   }
 GOAL_SCRIPT_TRACE(827D0960, "Challenge.ActivateChallenge")
 GOAL_SCRIPT_TRACE(82856F30, "ChallengePresentation.StartPresentation")
 GOAL_SCRIPT_TRACE(82838CA0, "HUD.RegisterHUD")
@@ -6992,7 +7097,7 @@ extern "C" REX_FUNC(sub_82566548) {  // challenge system AI slot 4: route load
 
 // Lua EnterAiBasedChallenge (objectives_shared): see skate3_challenge_ai_route_on_teleport above.
 extern "C" REX_FUNC(sub_8284B5B8) {
-  TraceGoalScript("EnterAiBasedChallenge", uint32_t(ctx.lr));
+  TraceGoalScript("EnterAiBasedChallenge", uint32_t(ctx.lr), base, ctx.r3.u32);
   AiRouteState pending;
   {
     std::lock_guard lock(g_ai_route_mutex);
@@ -7017,7 +7122,7 @@ extern "C" REX_FUNC(sub_8284B5B8) {
 
 // Lua UnloadPaths: the loaded route is gone; a restart that enters the AI phase again loads it again.
 extern "C" REX_FUNC(sub_8284A498) {
-  TraceGoalScript("UnloadPaths", uint32_t(ctx.lr));
+  TraceGoalScript("UnloadPaths", uint32_t(ctx.lr), base, ctx.r3.u32);
   {
     std::lock_guard lock(g_ai_route_mutex);
     g_ai_route.routed = false;
@@ -7041,6 +7146,95 @@ extern "C" REX_FUNC(sub_8256D8D8) {
   ++lines;
   REXLOG_INFO("skate2-goals: AI competitor count [{}] challenge {:08X} = {} (from {:08X})",
               skate3::world_loading::IsSkate2Gameplay() ? "nsv" : "s3", challenge, ctx.r3.s32, caller);
+}
+
+// Log 492 (Alphabet S.K.A.T.E., Mike Carroll): "{0:s} is the leader" and the turn messages showed a blank name.
+// Skate 3's S.K.A.T.E. graph (challenge_stategraph\skate; 1up does the same) reads every skater's name once, as
+// its single-player setup starts, with Online.GetSkaterName (sub_828464C8: the inline name at +0x20 of skater
+// table slot [0x83067068] + index * 168) and keeps it in SkatersList. An AI competitor's slot is registered and
+// named only by SpawnAIAtLocation (sub_8245DA78 -> sub_824FF660 kind 3 -> sub_824FF158: the ai_characters record
+// of the competitor key at AI object +0x7B8, its +0x18 label 'ID_COMMON_MIKE_CARROLL' localized), which the
+// script runs after that read, so the list kept an empty name. Skate 3's own S.K.A.T.E. games name no
+// competitors; Skate 2's graph passes no name to these messages. In New San Van, a name read of an AI
+// competitor's still-unregistered slot (kind 0, past the humans, competitor key set up by slot 3) names the slot
+// with the same sub_824FF158 call the spawn makes (kind 3 for the call); the slot is put back once the native has
+// pushed the name, so the spawn registers it as before. Challenge.GetPlayerName (sub_82840238) reads the same
+// field. Costs a few guest reads per name read (state entry only).
+// Log 493: no name either: the first build read the table pointer from 0x82067068 ('lis r11, -0x7cfa' is
+// 0x8306xxxx, not 0x8206xxxx), so every check failed and nothing was named. A read of an AI index the hook
+// leaves alone now says why (goals log).
+namespace {
+constexpr uint32_t kSkaterTable = 0x83067068;    // [0x83067060 + 8] (sub_828464C8, sub_824FF158), 7 slots of 168 bytes
+constexpr uint32_t kChallengeGame = 0x830CFD94;  // [+0xDC] challenge system, [+0x180] AI object
+
+struct EarlyAiSlotName {
+  uint32_t slot = 0;       // 0: nothing to put back
+  uint8_t names[64] = {};  // +0x20 and +0x40 before the call
+};
+
+EarlyAiSlotName NameUnspawnedAiSlot(PPCContext& ctx, uint8_t* base, uint32_t index, const char* native) {
+  EarlyAiSlotName early;
+  uint32_t table = 0, kind = 0, humans = 0, game = 0, system = 0, ai = 0;
+  uint64_t key = 0;
+  if (index == 0 || index >= 7 || !GuestU32(base, kSkaterTable, table) || !table) return early;
+  const uint32_t slot = table + index * 168;
+  if (!GuestU32(base, slot + 24, kind) || kind != 0 || !GuestU32(base, table + 0x504, humans) || index < humans ||
+      index - humans >= 6 || !GuestU32(base, kChallengeGame, game) || !GuestU32(base, game + 0xDC, system) ||
+      !GuestU32(base, system + 0x180, ai) || !GuestU64(base, ai + (index - humans + 0xF7) * 8, key) || !key ||
+      key == ~0ull || !skate3::native_scene::GuestTryCopy(early.names, base + slot + 32, sizeof(early.names))) {
+    if (REXCVAR_GET(skate3_skate2_goals_log) && kind != 1) {  // kind 1: a human's slot, named by its setup
+      static std::atomic<int> skipped{0};
+      if (skipped.fetch_add(1) < 8)
+        REXLOG_INFO("skate2-goals: {} read skater slot {} (kind {}, humans {}, AI object {:08X}, competitor "
+                    "{:016X}): left to the game, name '{}'",
+                    native, index, kind, humans, ai, key, GuestString(base, slot + 32));
+    }
+    return early;
+  }
+  StoreGuestU32(base, slot + 24, 3);
+  auto call = ctx;
+  call.r3.u64 = table;
+  call.r4.u64 = index;
+  sub_824FF158(call, base);
+  StoreGuestU32(base, slot + 24, 0);
+  early.slot = slot;
+  if (REXCVAR_GET(skate3_skate2_goals_log)) {
+    static std::atomic<int> lines{0};
+    if (lines.fetch_add(1) < 16)
+      REXLOG_INFO("skate2-goals: {} read AI competitor slot {} before its spawn: named '{}' (competitor {:016X})",
+                  native, index, GuestString(base, slot + 32), key);
+  }
+  return early;
+}
+
+void PutBackAiSlot(uint8_t* base, const EarlyAiSlotName& early) {
+  if (early.slot) std::memcpy(base + early.slot + 32, early.names, sizeof(early.names));
+}
+}  // namespace
+
+extern "C" REX_FUNC(sub_828464C8) {  // Lua Online.GetSkaterName(index)
+  EarlyAiSlotName early;
+  if (skate3::world_loading::IsSkate2Gameplay()) {
+    auto arg = ctx;
+    arg.r4.u64 = 1;
+    sub_829252F0(arg, base);  // luaL_checkinteger(L, 1), as the native does
+    early = NameUnspawnedAiSlot(ctx, base, arg.r3.u32, "Online.GetSkaterName");
+  }
+  __imp__sub_828464C8(ctx, base);
+  PutBackAiSlot(base, early);
+}
+
+extern "C" REX_FUNC(sub_82840238) {  // Lua Challenge.GetPlayerName(index)
+  EarlyAiSlotName early;
+  if (skate3::world_loading::IsSkate2Gameplay()) {
+    auto arg = ctx;
+    arg.r4.u64 = 1;
+    arg.r5.u64 = 0;
+    sub_82925390(arg, base);  // luaL_optinteger(L, 1, 0), as the native does
+    early = NameUnspawnedAiSlot(ctx, base, arg.r3.u32, "Challenge.GetPlayerName");
+  }
+  __imp__sub_82840238(ctx, base);
+  PutBackAiSlot(base, early);
 }
 
 static thread_local int lw_pass_queued = -1;
@@ -8695,6 +8889,9 @@ extern "C" REX_FUNC(sub_8298DBC0) {
   expand(0x82FDF54C, skate3::world_loading::ExpandSystemHeapConfig,
          skate2 && REXCVAR_GET(skate3_skate2_system_heap),
          "system-heap-config: original_mib=10 requested_mib=16 startup=true");
+  expand(0x82FDF5B0, skate3::world_loading::ExpandLivingWorldHeapConfig,
+         skate2 && REXCVAR_GET(skate3_skate2_lw_heap),
+         "lw-heap-config: original_mib=5 requested_mib=8 startup=true");
   __imp__sub_8298DBC0(ctx, base);
 }
 

@@ -114,7 +114,7 @@ def s2_films(s2, missions, roots=None, package=''):
                 struct.unpack_from('>H', s2.bin, intro.target)[0] != 1:
             left_out[source] = 'no challenge boundary, intro or locator'
             continue
-        parts, volumes, labels, params, scoring = [], [], [], [], []
+        parts, volumes, labels, params, scoring, huds = [], [], [], [], [], []
         for i in range(count):
             ocls, ocoll = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             orec = s2.records.get((ocls, ocoll))
@@ -123,6 +123,7 @@ def s2_films(s2, missions, roots=None, package=''):
             definition = P.objective_definition_entry(s2, ocls, ocoll) if orec else None
             if definition is None:
                 break
+            huds.append(P.objective_hud(s2, ocls, ocoll))
             ptrs = dict(s2.entry_value(definition)[1].ptrs)
             lua = P.quote_volume_ids(ptrs.get(0, ''), source)
             vis = next((e for e in orec.entries if e.key == h64('VisualIndicators')), None)
@@ -163,6 +164,8 @@ def s2_films(s2, missions, roots=None, package=''):
         f.spot_volumes = scoring
         if competitors := attr(coll, P.A_COMPETITORS):
             f.competitors = s2.entry_value(competitors)[1]
+        f.unique_trick_group = P.unique_trick_group(s2, coll)
+        f.s2_objective_hud = huds
         f.package = package
         if package:
             fe = attr(coll, G.A_FE_LOCATION, (G.GD,))
@@ -281,8 +284,11 @@ def build_film_records(main, framework, local_template, films, ai_characters=fro
                 obj_set[h64('VisualIndicators')] = G.visual_indicators(obj_vi, indicators)
             else:
                 drop.add(h64('VisualIndicators'))
+            # Skate 2's DisplayInHUD / FractionTotal (round 405: helper objectives listed as empty rows).
+            hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', f.s2_objective_hud[i])
+            obj_set.update(hud_set)
             bank.append(main.clone('challenge_objective', TEMPLATE + '_0', f'{n}_p{i}', h64(n),
-                                   set_=obj_set, drop=drop))
+                                   set_=obj_set, drop=drop, add=hud_add))
         local_set = {P.A_BOUNDARY: G.trigger(*f.boundary), h64('StartLocation'): G.v_str(f.start_location),
                      h64('IntroPresentationEvents'): G.intro_event(intro_template, f.intro)}
         if f.photographer is not None:
@@ -301,8 +307,14 @@ def build_film_records(main, framework, local_template, films, ai_characters=fro
             local_set[A_SPOT_VOLUMES] = race.trigger_array(f.spot_volumes)
         else:
             drop_local.add(A_SPOT_VOLUMES)
+        # Skate 2's unique-trick group (round 404: Duffy's 'three different grinds' never counted a grind).
+        utg_set, utg_add = P.unique_trick_local(framework, local_template, TEMPLATE, f.unique_trick_group)
+        local_set.update(utg_set)
+        if f.unique_trick_group is not None:
+            f.notes.append(f'Skate 2 unique-trick group {f.unique_trick_group[8:16].hex().upper()} carried (local '
+                           'data): NumUniqueTrickDone counts its tricks')
         locals_[n] = local_template.clone('challenge_local_data', TEMPLATE, n, h64(GROUP),
-                                          set_=local_set, drop=drop_local)
+                                          set_=local_set, drop=drop_local, add=utg_add)
     return bank, fw, locals_
 
 

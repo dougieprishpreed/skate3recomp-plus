@@ -218,6 +218,13 @@ def s2_skates(s2, missions, local_keys, roots=None, package='', boundary_polygon
             value = s2.entry_value(paths)
             game.skate_paths = (paths.type, paths.flags, value[1])
             game.path_names = [n for _, n in value[1].ptrs if n]
+        if not getattr(game, 'path_names', None):
+            # Round 404 (user: "remove the inactive goal"): the pro sets every letter by running one of these
+            # paths. Elementary S.K.A.T.E. (San Van Classic t_1x_02, Ryan Smith) names none, no package ships a
+            # t_1x_02 route, and no Skate 2 progression or script ever activated it (round 403): Ryan stood still.
+            left_out[source] = 'no AI paths (SkateChallengePaths empty, no route shipped): the pro cannot set ' \
+                               'tricks; Skate 2 never activated it'
+            continue
         game.package = package
         if package:
             fe = attr(coll, G.A_FE_LOCATION)
