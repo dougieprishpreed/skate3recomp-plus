@@ -12,8 +12,8 @@ release whose tag is <tag> (not a pre-release): players running an older
 version are then offered the update at startup.
 
 The tag's letter is the patch number of the build's numeric version
-(v0.2 = 0.2.0, v0.2a = 0.2.1; v0.3.0 is tagged v0.3 so v0.2e's updater offers it;
-v0.3.1-style tags are read from v0.3.0 on); the runner builds must carry that version and a
+(v0.2 = 0.2.0, v0.2a = 0.2.1; v0.8.0 is tagged v0.8 so v0.2e's updater offers it;
+v0.8.1-style tags are read from v0.8.0 on); the runner builds must carry that version and a
 release (non -dev) display name, so set SKATE3_FULL_VERSION in CMakeLists.txt
 first. Nothing is uploaded or published by this script.
 """
@@ -34,11 +34,11 @@ PLATFORMS = {'win-amd64': 'Windows-x64', 'linux-amd64': 'Linux-x64', 'macos-arm6
 def tag_version(tag: str) -> str:
     m = re.fullmatch(r'v(\d+)\.(\d+)(?:([a-z])|\.(\d+))?', tag)
     if not m:
-        raise SystemExit(f'Tag must look like v0.3, v0.2a or v0.3.1, not {tag!r}')
+        raise SystemExit(f'Tag must look like v0.8, v0.8a or v0.8.1, not {tag!r}')
     if m[4] is not None:
-        # Updaters before v0.3.0 read only v<major>.<minor>[letter]: players still on v0.2e or older
+        # Updaters before v0.8.0 read only v<major>.<minor>[letter]: players still on v0.2e or older
         # are not offered a release tagged this way.
-        print(f'note: {tag} is invisible to the v0.2e and older updaters (they read v0.3 / v0.3a only)')
+        print(f'note: {tag} is invisible to the v0.2e and older updaters (they read v0.8 / v0.8a only)')
         return f'{int(m[1])}.{int(m[2])}.{int(m[4])}'
     patch = ord(m[3]) - ord('a') + 1 if m[3] else 0
     return f'{int(m[1])}.{int(m[2])}.{patch}'

@@ -94,7 +94,7 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_ped_anims, true, "Skate 3",
                     "Pedestrians use Skate 2's pedestrian animation bank (PedestrianSkeletonPres.abin: its "
                     "bench sitting clips, which Skate 3's bank dropped). The game loads one bank at boot for "
                     "every map; restart required. Needs mods/skate2/ped-anims-v1 (prepared by the New San "
-                    "Van install since v0.3.0; tools/build_skate2_ped_anims.py); without it Skate 3's bank "
+                    "Van install since v0.8.0; tools/build_skate2_ped_anims.py); without it Skate 3's bank "
                     "loads");
 REXCVAR_DEFINE_BOOL(skate3_skate2_guard_patrols, true, "Skate 3",
                     "New San Van's security guards patrol their no-skate zones as in Skate 2: the pedestrian AI "
@@ -169,7 +169,7 @@ REXCVAR_DEFINE_BOOL(skate3_skate2_goal_arrows, true, "Skate 3",
                     "New San Van: count the Skate 2 goals as unlocked for Skate 3's career prerequisite "
                     "check. Log 357: with this on every goal passed the goal-arrow query on arrival, yet "
                     "arrows still appeared only on 'spot found' (Skate 3's per-spot discovery, kept as "
-                    "intended). On by default since v0.3.0; found spots need New San Van saves to persist")
+                    "intended). On by default since v0.8.0; found spots need New San Van saves to persist")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_skate2_goals_challenge_map, true, "Skate 3",
                     "New San Van: the pause menu's Challenge Map lists the Skate 2 goals (Own the "

@@ -11654,7 +11654,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
   // sub-pass); ps_depthpack turns it into the chain's stencil byte.
   bool hom_mask_ready = false;
   bool opaque_scene_pass = false;
-  CharacterFadeUniformCache fade_uniforms;
+  // Upstream v2.1.1 (d824089): the fade switch read once a frame and the reservation cache reused across frames
+  // (no per-frame map allocation); items of no character family skip the fade lookup.
+  const bool entity_fade_on = debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade);
+  static CharacterFadeUniformCache fade_uniforms;
+  fade_uniforms.Clear();
   const auto draw_item = [&](const DrawItem& item, bool sampled = false) {
     // Stage split points (profiling only): t0..t1 mesh serve, t1..t2 texture
     // serve, t2..t3 constants assembly, t3..end binds + draw recording.
@@ -11664,10 +11668,11 @@ bool RenderScene(const NativeGuestOutputRenderContext& context, void* /*user_dat
     if (prof_items || sampled) {
       di_t0 = PerfClock::now();
     }
-    const auto body_fade = ResolveCharacterBodyFade(
-        item.char_family, item.char_alpha, item.lw_alpha,
-        item.char_rows[14 * 4 + 1], item.char_rows[14 * 4],
-        debug_mode == 0 && REXCVAR_GET(skate3_native_render_scene_entity_fade));
+    const auto body_fade =
+        (entity_fade_on && item.char_family != 0)
+            ? ResolveCharacterBodyFade(item.char_family, item.char_alpha, item.lw_alpha,
+                                       item.char_rows[14 * 4 + 1], item.char_rows[14 * 4], true)
+            : CharacterFadePolicy{};
     const bool shared_body_uniforms = body_fade.eligible &&
                                      body_fade.opacity > 0.004f &&
                                      body_fade.opacity < 0.999f;

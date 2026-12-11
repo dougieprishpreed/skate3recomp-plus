@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/overlay/acquire_wizard_overlay.h>
 #include <rex/ui/windowed_app_context.h>
@@ -503,7 +504,7 @@ void ShowRexglueIsoInstallWizard(rex::ui::ImGuiDrawer* drawer, rex::PathConfig r
   options.title = "Setup";
   options.section_label = "Skate 3";
   options.intro = "Select your Skate 3 Xbox 360 ISO to install its files.";
-  options.target_directory = game_root.string();
+  options.target_directory = rex::path_to_utf8(game_root);
   options.pick_button_label = "Select ISO";
   options.install_working_status = "Extracting Skate 3...";
   options.done_status = "Skate 3 files installed.";

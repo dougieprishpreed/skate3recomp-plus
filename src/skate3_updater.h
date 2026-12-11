@@ -25,7 +25,7 @@ enum class CheckResult { kUpToDate, kAvailable, kUnavailable };
 // Short blocking request to the GitHub API (call from a worker thread).
 CheckResult CheckForUpdate(Release& release, std::string& detail);
 
-// The published release tagged `tag` (v0.3.0's go-back to v0.2e for players not
+// The published release tagged `tag` (v0.8.0's go-back to v0.2e for players not
 // ready to give the Skate 2 files again). False with a player-facing reason.
 bool FindRelease(const std::string& tag, Release& release, std::string& error);
 

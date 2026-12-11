@@ -107,7 +107,7 @@ class ComponentTableTest(unittest.TestCase):
                     'nsv_spawns.txt',
                     'CONTENT/00000002/4E53564D4F442D4E455753414E56414E2D534B3245/newsanvan_00000000.big'}
         # Since then the navigation build changed (V5: interaction waypoints reachable) and round 393 added
-        # the Training Facility stream (a new component: existing installs prepare only it). v0.3.0 rebuilt
+        # the Training Facility stream (a new component: existing installs prepare only it). v0.8.0 rebuilt
         # the living world (V2) and added ped animations, guard patrols, area looks and the goals package.
         current = {m.replace('NAVIGATION_COMPLETE_V4', 'NAVIGATION_COMPLETE_V5') for m in previous}
         current.remove('livingworld-v1/LIVINGWORLD_COMPLETE_V1')
@@ -118,7 +118,7 @@ class ComponentTableTest(unittest.TestCase):
         self.assertEqual({m for c in nsv_components.COMPONENTS for m in c.markers}, current)
 
     def test_v02e_install_updates_the_v030_components(self):
-        # v0.2e's markers (the v0.2a set with the old navigation and living world): the v0.3.0 update
+        # v0.2e's markers (the v0.2a set with the old navigation and living world): the v0.8.0 update
         # rebuilds the city and DLC maps (navigation V5), adds the Training Facility and the new parts, and
         # leaves the sky, skyline, audio and jumbotron as installed.
         v02e = {'world-support-gvr-v1/BAM_COMPLETE_V2', 'world-support-gvr-v1/NAVIGATION_COMPLETE_V4',

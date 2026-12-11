@@ -152,5 +152,35 @@ int main(int argc, char** argv) {
         self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
 
 
+class StagedPreparationTools(unittest.TestCase):
+    def test_every_builder_the_update_starts_is_staged(self):
+        # Round 444: the packaged installer lacked the three builders prepare_new_san_van starts as scripts
+        # (area looks, guard patrols, Skate 2 ped animations), so every v0.2e -> v0.8.0 update would have failed.
+        import re
+        import package_nsv_installer as package
+        here = ROOT / 'tools'
+        staged = package.preparation_modules(here)
+        started = set(re.findall(r"\brun\('([a-z0-9_]+)'", (here / 'prepare_new_san_van.py').read_text(encoding='utf-8')))
+        self.assertTrue({'build_skate2_ped_anims', 'build_skate2_guard_patrols', 'build_skate2_area_looks',
+                         'build_skate2_goals'} <= started)
+        self.assertEqual(sorted(started - staged), [])
+        for name in staged:
+            self.assertTrue((here / (name + '.py')).is_file(), name)
+
+    def test_staged_modules_read_only_shipped_files(self):
+        # Round 444: build_skate2_area_looks read out/research/skate2_xex/s2_wp_ids.json, which no package has.
+        import re
+        import package_nsv_installer as package
+        here = ROOT / 'tools'
+        for name in sorted(package.preparation_modules(here)):
+            code = [line for line in (here / (name + '.py')).read_text(encoding='utf-8').splitlines()
+                    if not line.lstrip().startswith('#')]
+            text = '\n'.join(code)
+            self.assertNotRegex(text, r"""['"]out/research|['"]research['"]""", name)
+            for data in re.findall(r"""(?:HERE|here|Path\(__file__\)\.resolve\(\)\.parent)\s*/\s*['"]([\w.-]+\.(?:json|txt|csv|bin))['"]""", text):
+                self.assertIn(data, package.DATA_FILES, f'{name} reads {data}')
+                self.assertTrue((here / data).is_file(), data)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -10,8 +10,8 @@ cc_financial / fog_financial / sky_financial / exp_lessbright / bloom_financial.
 
 This builds the colour-cube part: the screen colour grade. Skate 2's colour_cube records (skater.vlt)
 name a file per cube (cc_waterfront -> data/colourcubes/cc_waterfront.rgb in big/colourcubes.big); a
-painted value is the index of a record name in Skate 2's paint-value table (out/research/skate2_xex/
-s2_wp_ids.json, from default.xex .rdata). A cube file is a 32^3 RGB8 lookup in the Xbox 360 tiled order;
+painted value is the index of a record name in Skate 2's paint-value table (tools/skate2_paint_values.json:
+[index, name] in default.xex .rdata order from 0x820882B0; a repeated index keeps its last name). A cube file is a 32^3 RGB8 lookup in the Xbox 360 tiled order;
 its axes are those of the postfx uber's 3D LUT (photo_fx.hlsl ps_uber: u = green, v = red flipped, w =
 blue). cc_neutral.rgb is the identity cube, so each file offset's texel coordinates are read off it
 (round(value * 31 / 255) per channel) and every cube is written in plain texture order.
@@ -65,8 +65,8 @@ PLACES = ('Z_DT10', 'Z_DT16', 'Z_DT8_Matrix', 'Z_DT15_Library', 'F_WF_Lighthouse
 
 
 def paint_names():
-    """{Skate 2 paint value index: name} (out/research/skate2_xex/s2_wp_ids.json)."""
-    table = json.loads((REPO / 'out/research/skate2_xex/s2_wp_ids.json').read_text())['03e387c0']
+    """{Skate 2 paint value index: name} (skate2_paint_values.json, shipped with the installer's tools)."""
+    table = json.loads((HERE / 'skate2_paint_values.json').read_text(encoding='utf-8'))
     return {v[0]: v[1] for v in table}
 
 

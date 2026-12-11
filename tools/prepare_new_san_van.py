@@ -8,7 +8,7 @@ ones derived from them (tools/nsv_components.py); inputs from components that
 are not being rebuilt are read from the installed copy, and only the rebuilt
 components are published.
 
-Since v0.3.0 the installation keeps the original Skate 2 files the builders read
+Since v0.8.0 the installation keeps the original Skate 2 files the builders read
 (tools/skate2_source_backup.py); a later update passes --source-backup (and the
 saved DLC folder as --dlc-source) instead of asking for the disc.
 """

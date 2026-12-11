@@ -735,7 +735,7 @@ index 4194c8c..ff89b83 100644
    // (ConnectOrReconnectPaintingToSurfaceFromUIThread,
    // DisconnectPaintingFromSurfaceFromUIThreadImpl) by the thread doing it, as
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 7be6273..703e9b1 100644
+index 03ac312..ab60047 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
 @@ -13,16 +13,22 @@
@@ -864,7 +864,7 @@ index 7be6273..703e9b1 100644
  REXCVAR_DEFINE_BOOL(audio_realtime_credit_pacing, true, "Audio",
                      "Limit the rate at which consumed audio frames release guest submission "
                      "credits to slightly above real time. Prevents a misbehaving audio device "
-@@ -187,6 +289,7 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+@@ -196,6 +298,7 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
    }
  
    std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
@@ -1519,10 +1519,10 @@ index 4d48712..7b9d90e 100644
    }
  
 diff --git a/src/graphics/d3d12/native_rhi_d3d12.cpp b/src/graphics/d3d12/native_rhi_d3d12.cpp
-index d5aa4d3..ab5f61a 100644
+index 0aa93bb..9650161 100644
 --- a/src/graphics/d3d12/native_rhi_d3d12.cpp
 +++ b/src/graphics/d3d12/native_rhi_d3d12.cpp
-@@ -1019,6 +1019,8 @@ class NrDeviceD3D12 : public nrhi::Device {
+@@ -1020,6 +1020,8 @@ class NrDeviceD3D12 : public nrhi::Device {
                                    : desc.cull == nrhi::CullMode::kBack ? D3D12_CULL_MODE_BACK
                                                                         : D3D12_CULL_MODE_NONE;
      pd.RasterizerState.DepthClipEnable = desc.depth_clip;
@@ -4157,10 +4157,10 @@ index 8a473e7..8564d70 100644
 +
  }  // namespace rex::ui
 diff --git a/src/ui/overlay/simple_settings_overlay.cpp b/src/ui/overlay/simple_settings_overlay.cpp
-index c22345f..551dca0 100644
+index 10d6e92..ce690b1 100644
 --- a/src/ui/overlay/simple_settings_overlay.cpp
 +++ b/src/ui/overlay/simple_settings_overlay.cpp
-@@ -54,7 +54,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
+@@ -56,7 +56,7 @@ constexpr std::array<std::string_view, 7> kCoreSimpleSettingsCvars = {
  // Optional cvars persisted when the host defines them (HasCvar-gated: app
  // cvars like the native-renderer knobs don't exist in every embedder, and
  // backend/platform cvars don't exist in every build).
@@ -4169,7 +4169,7 @@ index c22345f..551dca0 100644
      "skate3_native_render_scene",
      "skate3_native_render_scene_msaa",
      "skate3_native_render_scene_shadows",
-@@ -66,10 +66,28 @@ constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
+@@ -68,10 +68,28 @@ constexpr std::array<std::string_view, 24> kOptionalSimpleSettingsCvars = {
      "skate3_native_render_scene_bloom",
      "skate3_native_render_scene_shafts",
      "skate3_native_render_scene_haze",
@@ -4198,7 +4198,7 @@ index c22345f..551dca0 100644
      "show_fps_counter",
      "monitor",
      "mnk_sensitivity",
-@@ -148,8 +166,10 @@ struct CategoryInfo {
+@@ -150,8 +168,10 @@ struct CategoryInfo {
    const char* name;
    const char* desc;
  };
@@ -4210,7 +4210,7 @@ index c22345f..551dca0 100644
      {"Controls", "Controller, mouse and keyboard input settings."},
      {"Audio", "Sound output settings."},
      {"Profile", "Local player profile and sign-in."},
-@@ -568,6 +588,20 @@ double CvarDefaultDouble(std::string_view name, double fallback) {
+@@ -570,6 +590,20 @@ double CvarDefaultDouble(std::string_view name, double fallback) {
    return std::strtod(value->c_str(), nullptr);
  }
  
@@ -4231,7 +4231,7 @@ index c22345f..551dca0 100644
  void CopyToBuffer(char* buffer, size_t buffer_size, const std::string& value) {
    size_t count = std::min(value.size(), buffer_size - 1);
    std::copy_n(value.data(), count, buffer);
-@@ -613,23 +647,34 @@ int GraphicsApiIndexFromCvar() {
+@@ -615,23 +649,34 @@ int GraphicsApiIndexFromCvar() {
    return GetGraphicsDeviceList().cvar_name == "vulkan_device" ? 1 : 0;
  }
  
@@ -4273,7 +4273,7 @@ index c22345f..551dca0 100644
  void SetTearingCvars(bool value) {
    if (HasCvar("d3d12_allow_variable_refresh_rate_and_tearing")) {
      SetBoolCvar("d3d12_allow_variable_refresh_rate_and_tearing", value);
-@@ -638,7 +683,7 @@ void SetTearingCvars(bool value) {
+@@ -640,7 +685,7 @@ void SetTearingCvars(bool value) {
      SetBoolCvar("vulkan_allow_present_mode_immediate", value);
    }
    if (HasCvar("vulkan_allow_present_mode_mailbox")) {
@@ -4282,7 +4282,7 @@ index c22345f..551dca0 100644
    }
    if (HasCvar("vulkan_allow_present_mode_fifo_relaxed")) {
      SetBoolCvar("vulkan_allow_present_mode_fifo_relaxed", value);
-@@ -975,7 +1020,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
+@@ -985,7 +1030,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
                                             CloseSettingsCallback close_settings,
                                             CloseGameCallback close_game,
                                             RestartGameCallback restart_game,
@@ -4292,7 +4292,7 @@ index c22345f..551dca0 100644
      : ImGuiDialog(drawer),
        config_path_(std::move(config_path)),
        load_profiles_(std::move(load_profiles)),
-@@ -983,7 +1029,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
+@@ -993,7 +1039,8 @@ SimpleSettingsDialog::SimpleSettingsDialog(ImGuiDrawer* drawer, std::filesystem:
        close_settings_(std::move(close_settings)),
        close_game_(std::move(close_game)),
        restart_game_(std::move(restart_game)),
@@ -4302,7 +4302,7 @@ index c22345f..551dca0 100644
    ReloadProfiles();
    LoadSettingsFromCvars();
    SetDrawActive(false);
-@@ -1008,6 +1055,14 @@ void SimpleSettingsDialog::Show() {
+@@ -1018,6 +1065,14 @@ void SimpleSettingsDialog::Show() {
    just_shown_ = true;          // swallow the stale cursor delta too
  }
  
@@ -4317,7 +4317,7 @@ index c22345f..551dca0 100644
  void SimpleSettingsDialog::LoadSettingsFromCvars() {
    device_list_ = GetGraphicsDeviceList();
    graphics_api_index_ = HasGraphicsApiChoice() ? GraphicsApiIndexFromCvar() : 0;
-@@ -1022,6 +1077,7 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
+@@ -1032,6 +1087,7 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
    monitor_index_ = MonitorIndexFromCvar();
    audio_buffer_index_ = AudioBufferIndexFromCvar();
    language_index_ = LanguageIndexFromCvar();
@@ -4325,7 +4325,7 @@ index c22345f..551dca0 100644
    field_of_view_ = FieldOfViewFromCvar();
    fullscreen_ = rex::cvar::Query<bool>("fullscreen");
    vsync_ = rex::cvar::Query<bool>("vsync");
-@@ -1050,6 +1106,40 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
+@@ -1060,6 +1116,40 @@ void SimpleSettingsDialog::LoadSettingsFromCvars() {
    mode_indicator_ = HasCvar("skate3_native_render_mode_indicator") &&
                      rex::cvar::Query<bool>("skate3_native_render_mode_indicator");
    fps_counter_ = HasCvar("show_fps_counter") && rex::cvar::Query<bool>("show_fps_counter");
@@ -4366,7 +4366,7 @@ index c22345f..551dca0 100644
    audio_mute_ = HasCvar("audio_mute") && rex::cvar::Query<bool>("audio_mute");
    rumble_ = HasCvar("hid_rumble_enabled") && rex::cvar::Query<bool>("hid_rumble_enabled");
    mnk_sensitivity_ = HasCvar("mnk_sensitivity")
-@@ -1075,6 +1165,11 @@ bool SimpleSettingsDialog::HasSettingsChanges() const {
+@@ -1085,6 +1175,11 @@ bool SimpleSettingsDialog::HasSettingsChanges() const {
           (HasCvar("audio_device_sample_frames") &&
            audio_buffer_index_ != AudioBufferIndexFromCvar()) ||
           (HasCvar("user_language") && language_index_ != LanguageIndexFromCvar()) ||
@@ -4378,7 +4378,7 @@ index c22345f..551dca0 100644
           fullscreen_ != rex::cvar::Query<bool>("fullscreen") ||
           vsync_ != rex::cvar::Query<bool>("vsync") ||
           tearing_ != TearingFromCvar() ||
-@@ -1228,8 +1323,30 @@ void SimpleSettingsDialog::SaveVideo() {
+@@ -1238,8 +1333,30 @@ void SimpleSettingsDialog::SaveVideo() {
          std::clamp(language_index_, 0, static_cast<int>(kLanguageLabels.size()) - 1);
      rex::cvar::SetFlagByName("user_language", std::to_string(language_index_ + 1));
    }
@@ -4410,7 +4410,7 @@ index c22345f..551dca0 100644
    SetBoolCvar("mnk_mode", mnk_mode_);
    SetBoolCvar("mnk_capture_mouse", mnk_capture_mouse_);
    SaveSimpleSettingsConfig(config_path_);
-@@ -1279,8 +1396,8 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1289,8 +1406,8 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.options = {"DirectX 12", "Vulkan"};
          row.index = &graphics_api_index_;
          row.reset = [this] {
@@ -4421,7 +4421,7 @@ index c22345f..551dca0 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1346,14 +1463,21 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1356,14 +1473,21 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.kind = RowSpec::kEnum;
          row.label = "Framerate Cap";
          row.desc =
@@ -4449,7 +4449,7 @@ index c22345f..551dca0 100644
            row.options.push_back(
                auto_cap > 0.0f
                    ? "Auto (" + std::to_string(int(auto_cap)) + " FPS)"
-@@ -1439,8 +1563,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1449,8 +1573,9 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.kind = RowSpec::kEnum;
          row.label = "VRR / Tearing";
          row.desc =
@@ -4461,7 +4461,7 @@ index c22345f..551dca0 100644
          row.options = {"Off", "On"};
          row.flag = &tearing_;
          row.reset = [this] { tearing_ = TearingDefault(); };
-@@ -1483,7 +1608,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1493,7 +1618,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.index = &msaa_index_;
          row.reset = [this] {
            msaa_index_ =
@@ -4470,7 +4470,7 @@ index c22345f..551dca0 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1560,7 +1685,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1570,7 +1695,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.reset = [this] {
            static_shadow_res_index_ = StaticShadowResIndexFrom(int32_t(
                CvarDefaultDouble("skate3_native_render_scene_shadow_static_size",
@@ -4479,7 +4479,7 @@ index c22345f..551dca0 100644
          };
          rows.push_back(std::move(row));
        }
-@@ -1688,7 +1813,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1698,7 +1823,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
          row.reset = [this] {
            draw_distance_index_ = NearestValueIndex(
                kDrawDistanceScales,
@@ -4488,7 +4488,7 @@ index c22345f..551dca0 100644
            const std::string scale =
                std::to_string(kDrawDistanceScales[draw_distance_index_]);
            rex::cvar::SetFlagByName("skate3_draw_distance_scale", scale);
-@@ -1794,7 +1919,244 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1804,7 +1929,244 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4734,7 +4734,7 @@ index c22345f..551dca0 100644
        header("Mouse & Keyboard");
        {
          RowSpec row;
-@@ -1918,7 +2280,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1928,7 +2290,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4743,7 +4743,7 @@ index c22345f..551dca0 100644
        header("Output");
        if (HasCvar("audio_mute")) {
          RowSpec row;
-@@ -1966,7 +2328,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -1976,7 +2338,7 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -4752,7 +4752,7 @@ index c22345f..551dca0 100644
        header("Local Profile");
        {
          RowSpec row;
-@@ -2013,7 +2375,40 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
+@@ -2023,7 +2385,40 @@ void SimpleSettingsDialog::BuildRows(std::vector<RowSpec>& rows, int category) {
        }
        break;
      }
@@ -5017,7 +5017,7 @@ index df2acc1..26ab2b4 100644
          ui_thread_paint_request_reissues_.fetch_add(1, std::memory_order_relaxed) + 1;
      // 1, 2, 4, 8... so a long stall (such as a minimized window) doesn't spam.
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 3f3d731..2365aa9 100644
+index f26f4f5..1b10ddb 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -212,6 +212,7 @@ void LogLinuxRuntimeDiagnostics() {

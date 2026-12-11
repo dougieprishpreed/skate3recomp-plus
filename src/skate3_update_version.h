@@ -4,10 +4,10 @@
 //
 // Release tags are v<major>.<minor>[letter]; the letter is the patch number
 // (v0.2 = 0.2.0, v0.2a = 0.2.1, v0.2b = 0.2.2), the same numeric version CMake
-// gives the build (project VERSION). From v0.3.0 the tag may also carry the
-// patch as a number (v0.3.1 = 0.3.1); updaters before v0.3.0 read only the
-// letter form, so a release they must see is tagged v<major>.<minor>[letter]
-// (v0.3.0 is tagged v0.3).
+// gives the build (project VERSION). From 0.3 on (v0.8.0 is the first such
+// release) the tag may also carry the patch as a number (v0.8.1 = 0.8.1);
+// updaters before v0.8.0 read only the letter form, so a release they must
+// see is tagged v<major>.<minor>[letter] (v0.8.0 is tagged v0.8).
 #include <array>
 #include <cctype>
 #include <cstdint>
@@ -18,7 +18,7 @@ namespace skate3::update_version {
 
 using Version = std::array<int, 3>;
 
-// "v0.2a", "0.2a", "v1.4", "v0.3.1" -> {major, minor, patch}. False for anything else.
+// "v0.2a", "0.2a", "v1.4", "v0.8.1" -> {major, minor, patch}. False for anything else.
 inline bool ParseTag(std::string_view tag, Version& out) {
   if (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) tag.remove_prefix(1);
   int part[3] = {0, 0, 0};
@@ -77,7 +77,7 @@ inline bool ParseNumeric(std::string_view text, Version& out) {
 inline bool Newer(const Version& candidate, const Version& current) { return candidate > current; }
 
 // Display form of a version: {0, 2, 1} -> "v0.2a"; from 0.3 the patch is a
-// number: {0, 3, 0} -> "v0.3.0".
+// number: {0, 8, 0} -> "v0.8.0".
 inline std::string Display(const Version& v) {
   std::string out = "v" + std::to_string(v[0]) + "." + std::to_string(v[1]);
   if (Version{v[0], v[1], 0} >= Version{0, 3, 0}) out += "." + std::to_string(v[2]);

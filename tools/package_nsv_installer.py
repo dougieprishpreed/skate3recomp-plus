@@ -113,28 +113,47 @@ def stage_windows_python(out):
         b'Lib\nDLLs\nLib/site-packages\n../tools\n')
 
 
+ROOTS = ('prepare_new_san_van', 'build_skate2_dlc_maps', 'build_skate2_training_facility', 'build_skate2_audio',
+         'build_skate2_livingworld', 'build_jumbotron_video', 'build_nsv_dlc',
+         'extract_update_archive')  # the in-game updater's Linux unpacker
+
+
+# Data files the staged modules read from their own folder (tools/).
+DATA_FILES = ('nsv_spawns.json', 'nsv_locators.json', 'skate2_livingworld_names.json', 'skate2_paint_values.json')
+
+
+def referenced_modules(source, here):
+    """Tool modules a staged script needs: its imports, and the builders it starts as scripts
+    (prepare_new_san_van's run('<builder>', ...)): those run from the installed tools folder too."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        names = ([node.module] if isinstance(node, ast.ImportFrom) else
+                 [a.name for a in node.names] if isinstance(node, ast.Import) else [])
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'run' and
+                node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+            names = [node.args[0].value]
+        found += [m for m in names if m and (here / (m + '.py')).is_file()]
+    return found
+
+
+def preparation_modules(here):
+    todo, done = list(ROOTS), set()
+    while todo:
+        name = todo.pop()
+        if name not in done:
+            done.add(name)
+            todo += referenced_modules((here / (name + '.py')).read_text(encoding='utf-8'), here)
+    return done
+
+
 def stage_shared_tools(out):
     here = Path(__file__).resolve().parent
     copy(here.parent / 'third_party/recast/License.txt', out / 'tools/LICENSE-Recast.txt')
     copy(here.parent / 'assets/installer/title.png', out / 'title.png')
-    todo = ['prepare_new_san_van', 'build_skate2_dlc_maps', 'build_skate2_training_facility', 'build_skate2_audio',
-            'build_skate2_livingworld', 'build_jumbotron_video', 'build_nsv_dlc',
-            'extract_update_archive']  # the in-game updater's Linux unpacker
-    done = set()
-    while todo:
-        name = todo.pop()
-        if name in done:
-            continue
-        done.add(name)
-        p = here / (name + '.py')
-        copy(p, out / 'tools' / p.name)
-        for node in ast.walk(ast.parse(p.read_text(encoding='utf-8'))):
-            names = ([node.module] if isinstance(node, ast.ImportFrom) else
-                     [a.name for a in node.names] if isinstance(node, ast.Import) else [])
-            for module in names:
-                if module and (here / (module + '.py')).is_file():
-                    todo.append(module)
-    for name in ('nsv_spawns.json', 'nsv_locators.json', 'skate2_livingworld_names.json'):
+    done = preparation_modules(here)
+    for name in sorted(done):
+        copy(here / (name + '.py'), out / 'tools' / (name + '.py'))
+    for name in DATA_FILES:
         copy(here / name, out / 'tools' / name)
     print(f'Staged {len(done)} preparation modules and private runtime at {out}')
 

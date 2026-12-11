@@ -177,7 +177,7 @@ bool Prepare(const SetupInputs& input, const rex::PathConfig& paths,
         needs_dlc |= component.needs_skate2_dlc;
       }
     // An update without newly selected Skate 2 files rebuilds from the copy saved in the
-    // installation (since v0.3.0); prepare_new_san_van.py restores and checks it.
+    // installation (since v0.8.0); prepare_new_san_van.py restores and checks it.
     const auto mods = app / "mods/skate2";
     const bool saved_s2 = !full && needs_skate2 && input.s2.path.empty() &&
                           fs::is_regular_file(mods / kSkate2SavedMarker);

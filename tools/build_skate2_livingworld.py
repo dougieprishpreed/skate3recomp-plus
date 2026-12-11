@@ -574,7 +574,7 @@ def main():
     validate_vehicle_compatibility(args.source, native_data)
     out = args.root.resolve()/'mods/skate2/livingworld-v1'
     out.mkdir(parents=True, exist_ok=True)
-    for old in ('LIVINGWORLD_COMPLETE_V1', 'LIVINGWORLD_COMPLETE_V2'):  # V2: v0.3.0 (reaction copy)
+    for old in ('LIVINGWORLD_COMPLETE_V1', 'LIVINGWORLD_COMPLETE_V2'):  # V2: v0.8.0 (reaction copy)
         (out/old).unlink(missing_ok=True)
     recipes = prepare_assets(args.source, out)
     counts = prepare_records(recipes, out, args.source, bam_stream, native_data)

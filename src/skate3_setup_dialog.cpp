@@ -195,7 +195,7 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
     if (rows_[0].ready) rows_[0].detail = "Already installed";
     rows_[2].ready = IsTitleUpdateInstalled(paths_.game_data_root);
     if (rows_[2].ready) { rows_[2].detail = "Verified and installed"; inputs_.verified_tu = paths_.game_data_root; }
-    // Since v0.3.0 the installation keeps the Skate 2 files an update needs.
+    // Since v0.8.0 the installation keeps the Skate 2 files an update needs.
     use_saved_s2_ = update_.skate2_saved;
     use_saved_dlc_ = update_.skate2_dlc_saved;
   }
@@ -454,12 +454,12 @@ class SetupDialog final : public rex::ui::ImGuiDialog {
     return false;
   }
   bool Updating() const { return !update_.components.empty(); }
-  // v0.3.x only: v0.3.0 asks once more for the Skate 2 files (it keeps them for later updates); a
+  // v0.8.x only: v0.8.0 asks once more for the Skate 2 files (it keeps them for later updates); a
   // player not ready to select them can reinstall v0.2e, whose city they still have.
   static constexpr const char* kGoBackTag = "v0.2e";
   bool GoBackOffered() const {
     update_version::Version v{};
-    return Updating() && update_version::ParseNumeric(SKATE3_VERSION_NUMERIC, v) && v[0] == 0 && v[1] == 3;
+    return Updating() && update_version::ParseNumeric(SKATE3_VERSION_NUMERIC, v) && v[0] == 0 && v[1] == 8;
   }
   void StartGoBack() {
     Job("Downloading v0.2e...", [this] {

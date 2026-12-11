@@ -602,7 +602,7 @@ REXCVAR_DEFINE_BOOL(
     "emulated New San Van render has false colours). Log 392 found the magazine "
     "cover's layers composed in that same target before the grab returns (the "
     "cover came out as the bare photo); since the cover compose reads the native "
-    "shot, covers come out whole with this on. On by default since v0.3.0.")
+    "shot, covers come out whole with this on. On by default since v0.8.0.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(
     skate3_native_render_scene_photo_native, true, "Skate 3",
@@ -4401,10 +4401,20 @@ uint8_t ClassifyBoundShader(uint8_t* base, uint32_t obj) {
   if (obj < 0x10000) {
     return 0;
   }
-  static std::unordered_map<uint32_t, uint8_t> cache;
-  auto it = cache.find(obj);
-  if (it != cache.end()) {
-    return it->second;
+  // Upstream v2.1.1 (d2a1104): a per-frame direct-mapped cache. Streaming frees and reuses shader objects, so a
+  // tag kept by address alone could follow a recycled object to an unrelated shader (a stray CAS heartbeat or
+  // traffic-light lamp rows); each entry is trusted for the guest frame it was read in only.
+  struct ShaderCacheSlot {
+    uint32_t obj = 0;
+    uint64_t frame = UINT64_MAX;
+    uint8_t tags = 0;
+  };
+  constexpr size_t kShaderCacheSize = 512;
+  static ShaderCacheSlot s_cache[kShaderCacheSize];
+  const uint64_t cur_frame = g_guest_frame;
+  ShaderCacheSlot& slot = s_cache[(obj >> 4) & (kShaderCacheSize - 1)];
+  if (slot.obj == obj && slot.frame == cur_frame) {
+    return slot.tags;
   }
   char text[97] = {};
   if (!GuestTryCopy(text, base + obj + 0x54, 96)) {
@@ -4421,10 +4431,7 @@ uint8_t ClassifyBoundShader(uint8_t* base, uint32_t obj) {
                           : std::strncmp(leaf, "trafficlight_two_", 17) == 0 ? 2
                                                                              : 0;
   const uint8_t tags = uint8_t((cas ? 1u : 0u) | (traffic << 1));
-  if (cache.size() > 4096) {
-    cache.clear();
-  }
-  cache.emplace(obj, tags);
+  slot = {obj, cur_frame, tags};
   return tags;
 }
 
@@ -6356,12 +6363,21 @@ uint32_t ClassifySplineShader(uint8_t* base, uint32_t obj) {
   if (obj < 0x10000) {
     return 0;
   }
+  // Per-frame direct-mapped entries (as ClassifyBoundShader): world shader objects stream in and out, and an
+  // address cached for good could tag a recycled object as a neon spline.
+  struct SplineCacheSlot {
+    uint32_t obj = 0;
+    uint64_t frame = UINT64_MAX;
+    uint32_t kind = 0;
+  };
+  constexpr size_t kSplineCacheSize = 512;
   static std::mutex mu;
-  static std::unordered_map<uint32_t, uint32_t> cache;
+  static SplineCacheSlot s_cache[kSplineCacheSize];
+  const uint64_t cur_frame = g_guest_frame;
   std::lock_guard<std::mutex> lock(mu);
-  auto it = cache.find(obj);
-  if (it != cache.end()) {
-    return it->second;
+  SplineCacheSlot& slot = s_cache[(obj >> 4) & (kSplineCacheSize - 1)];
+  if (slot.obj == obj && slot.frame == cur_frame) {
+    return slot.kind;
   }
   char path[97] = {};
   uint32_t kind = 0;
@@ -6373,7 +6389,7 @@ uint32_t ClassifySplineShader(uint8_t* base, uint32_t obj) {
       kind = 2;
     }
   }
-  cache.emplace(obj, kind);
+  slot = {obj, cur_frame, kind};
   return kind;
 }
 

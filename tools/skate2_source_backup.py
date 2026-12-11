@@ -1,6 +1,6 @@
 """The player's saved copy of the original Skate 2 files New San Van is prepared from.
 
-From v0.3.0 the New San Van data update keeps, in the installation, the original Skate 2 files the
+From v0.8.0 the New San Van data update keeps, in the installation, the original Skate 2 files the
 builders read, so later updates rebuild from it and never ask for the Skate 2 disc or DLC again:
 
 - mods/skate2/skate2-source-v1: whole retail files from the Skate 2 data folder (DATA_FILES, checked
@@ -10,7 +10,7 @@ builders read, so later updates rebuild from it and never ask for the Skate 2 di
   reassembles worldbam.big and checks it against the retail file's sha256.
 - mods/skate2/skate2-dlc-source-v1: the extracted Skate 2 DLC packages as the update read them.
 
-The copy is (re)made whenever an update reads the original files (the first v0.3.0 update) or
+The copy is (re)made whenever an update reads the original files (the first v0.8.0 update) or
 rebuilds the city (its changed entries are measured against the new city). A file the copy lacks, or
 one that fails its check, makes the update fail; the game then asks for the Skate 2 files again.
 """

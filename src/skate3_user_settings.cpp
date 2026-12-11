@@ -9,13 +9,14 @@
 #include <string_view>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 
 #include <toml++/toml.hpp>
 
 REXCVAR_DEFINE_INT32(skate3_settings_revision, 0, "Skate 3",
                      "One-time settings corrections already applied to this settings.toml "
                      "(managed by the game; 1 = v0.2a present-mode reset, 2 = v0.2b menu "
-                     "skater portraits off, 3 = v0.3.0 New San Van features on)")
+                     "skater portraits off, 3 = v0.8.0 New San Van features on)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace skate3 {
@@ -131,9 +132,9 @@ void ApplySettingsRevisions(const std::filesystem::path& path) {
   if (revision < 2) {
     set("skate3_native_render_scene_menu_rtt_passes", "false");
   }
-  // 3 (v0.3.0): New San Van features that were off while in testing, saved
+  // 3 (v0.8.0): New San Van features that were off while in testing, saved
   // off by earlier releases: Skate 2's pedestrian animations and guard
-  // patrols (the v0.3.0 city update prepares both), goal arrows, and photo
+  // patrols (the v0.8.0 city update prepares both), goal arrows, and photo
   // goal covers drawn from the native shot.
   if (revision < 3) {
     set("skate3_skate2_ped_anims", "true");
@@ -152,11 +153,16 @@ std::filesystem::path ProfilesFilePath(const std::filesystem::path& user_data_ro
 
 LocalProfileStore LoadProfiles(const std::filesystem::path& profiles_path) {
   LocalProfileStore store;
-  if (!std::filesystem::exists(profiles_path)) {
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(profiles_path, exists_ec)) {
+    return store;
+  }
+  std::ifstream file(profiles_path, std::ios::binary);
+  if (!file.is_open()) {
     return store;
   }
   try {
-    auto table = toml::parse_file(profiles_path.string());
+    auto table = toml::parse(file, rex::path_to_utf8(profiles_path));
     store.selected_profile = table["selected_profile"].value_or(std::string{});
     if (auto profiles = table["profiles"].as_array()) {
       profiles->for_each([&](toml::table& profile_table) {

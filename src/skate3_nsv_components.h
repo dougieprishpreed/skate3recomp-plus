@@ -26,7 +26,7 @@ enum class NsvInstallState {
   kUpdateRequired,  // installed, but some components are older than this build needs
 };
 
-// The Skate 2 files saved in the installation since v0.3.0 (tools/skate2_source_backup.py), under
+// The Skate 2 files saved in the installation since v0.8.0 (tools/skate2_source_backup.py), under
 // mods/skate2: an update rebuilds from them instead of asking for the disc and DLC again.
 inline constexpr const char* kSkate2SavedFolder = "skate2-source-v1";
 inline constexpr const char* kSkate2SavedMarker = "skate2-source-v1/SKATE2_SOURCE_COMPLETE_V1";
