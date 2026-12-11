@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import time
+import os
 from pathlib import Path
 
 import numpy as np
@@ -159,7 +160,7 @@ def main():
     ap.add_argument('--name', help='clip name (default: the movie name, lowercase)')
     ap.add_argument('--movies', default=str(REPO.parent / 'Skate 2' / 'data' / 'movies'))
     ap.add_argument('--size', default='320x160', help='WxH, multiples of 4')
-    ap.add_argument('--root', default=str(REPO / 'out' / 'build' / 'relwithdebinfo'))
+    ap.add_argument('--root', default=str(Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo')))
     ap.add_argument('--ffmpeg')
     args = ap.parse_args()
 

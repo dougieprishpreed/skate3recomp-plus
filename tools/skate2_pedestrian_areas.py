@@ -5,6 +5,9 @@ Water uses actual rendered triangles; RAIN supplies vehicle roadway ribbons.
 Authored pavement beside sidewalks closes unused road lanes up to the curb. Roadside shoulders
 are closed only where they border an authored sidewalk at the same height.
 Crosswalk material triangles reopen only the roadway at the same height.
+Surfaces no pedestrian walks on (pool bottoms, skate ramps, sails, containers,
+roofs, awnings, glass, tarps) are named by their rendered material and forbid
+the collision floor they cover (skate2_navigation.forbidden_floors).
 """
 import struct
 
@@ -12,10 +15,38 @@ import numpy as np
 
 from inspect_sfil import assets, dictionary, materials, resolve_reference
 
+# Rendered diffuse-texture name parts of surfaces pedestrians never walk on (Skate 2 / DLC names, e.g.
+# sur_concrete_poolbottom_01_rs, sur_concrete_70snakerunbottom_02_pj, megapark_wood_oldramp_01,
+# obj_other_gvrskateramp_01_nis, sur_wood_bemasonite_01_be, fe_obj_other_plywoodpipe_01_pr,
+# obj_roof_sailfabric_03_wf, sur_metal_slappyscontainer_01_pj, sur_fabric_slappytarps_01_pj, obj_awning_*,
+# tile_roof01, obj_window_*glass*, obj_other_busshelter_01_sh, obj_vehicle_cablecar_01_ur, obj_foliage_*).
+FORBIDDEN_SURFACES = ('poolbottom', 'poolbttm', 'poolfloor', 'snakerun', 'ramp', 'masonite', 'plywoodpipe',
+                      'sail', 'container', 'tarp', 'awning', 'roof', 'glass', 'fabric', 'cloth', 'scaffold',
+                      'busshelter', 'vehicle', 'foliage', 'bush')
+# Ramps people use: driveways (obj_road_concreteramp_01_sm) and grooved access / parkade ramps
+# (concrete_groovedramp01/02). Grass cards (org_grass_drybusha_01) are ground cover, not bushes.
+WALKABLE_SURFACES = ('concreteramp', 'groovedramp', 'grass')
+# Skate park and pool finishes also cover flat plaza and deck floor (concrete_skateparkdark01 at the School,
+# pool coping and trim, sur_concrete_purepoolwall_02_wf under the Projects' vending machine): only their slopes
+# (banks, transitions, walls) are forbidden.
+FORBIDDEN_SLOPES = ('skatepark', 'pool')
+
 
 def pedestrian_floors(tags):
     # Skateboard physical types do not describe pedestrian access or water.
     return np.ones(len(tags), dtype=np.uint8)
+
+
+def forbidden_surface(family, diffuse):
+    """'forbidden' / 'forbidden_slope' for a rendered material pedestrians stay off, else None. Decals
+    (decal.default, decal_*) lie on other floors and never forbid them."""
+    if family.startswith('decal') or diffuse.startswith('decal_') or any(w in diffuse for w in WALKABLE_SURFACES):
+        return None
+    if any(w in diffuse for w in FORBIDDEN_SURFACES):
+        return 'forbidden'
+    if any(w in diffuse for w in FORBIDDEN_SLOPES):
+        return 'forbidden_slope'
+    return None
 
 
 def area_material(channels, classic=False):
@@ -25,6 +56,9 @@ def area_material(channels, classic=False):
     # The authored road-crosswalk surface includes the stripe gaps, unlike
     # trying to infer a corridor from white pixels or a merged mesh's bounds.
     diffuse = channels.get('diffuse', {}).get('text', '').lower()
+    forbidden = forbidden_surface(family, diffuse)
+    if forbidden:
+        return forbidden
     if classic:
         if diffuse.startswith(('suburb_road_crosswalk', 'road_center_crosswalk')):
             return 'crosswalk'
@@ -56,9 +90,11 @@ def rendered_areas(arena, resource, classic=False):
 
     Static BAM and DIST_Water positions are world-space float3 (format 57).
     Reject an unfamiliar selected mesh rather than silently omitting a mask.
+    Forbidden-surface meshes in another layout (none in New San Van or the DLC
+    maps) only lose their mask and are skipped.
     """
     objects, mats = list(dictionary(arena)), dict(materials(arena))
-    parts = {k: [] for k in ('water', 'crosswalk', 'road', 'shoulder', 'sidewalk')}
+    parts = {k: [] for k in ('water', 'crosswalk', 'road', 'shoulder', 'sidewalk', 'forbidden', 'forbidden_slope')}
     for obj in objects:
         if obj['kind'] != 0xeb0023:
             continue
@@ -74,6 +110,8 @@ def rendered_areas(arena, resource, classic=False):
         vb = objects[struct.unpack_from('>I', arena, at+52)[0]-1]
         ib = objects[struct.unpack_from('>I', arena, at+48)[0]-1]
         if fmt != 57 or stride < 12 or vb['size'] % stride or ib['size'] % 2:
+            if kind.startswith('forbidden'):
+                continue
             raise ValueError('unsupported authored area mesh layout')
         if vb['pointer']+vb['size'] > len(resource) or ib['pointer']+ib['size'] > len(resource):
             raise ValueError('authored area vertex/index buffer outside resource')

@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import struct
 import sys
+import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,7 +31,7 @@ from world_archive import decode_archive_payload  # noqa: E402
 from vlt64 import h64  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-DATA = REPO / 'out' / 'build' / 'relwithdebinfo' / 'game' / 'data'
+DATA = Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo') / 'game' / 'data'
 CLASS = h64('characters_marquee')
 
 
@@ -185,6 +186,17 @@ def main():
     ped_rows = dlc.ped_skaters(peds)
     packaged = {p for files in peds.values() for p, _ in files}
     mq_textures = {n for n in names if n.startswith('data/content/marquee/texture/')}
+    # HoM hands (round 428): the bones and inverse binds the dem_bones_hom pieces' palettes draw with.
+    hom_binds = {}
+    for path, raw in goals.read_archive_raw(marquee, lambda n: n.startswith(
+            'data/content/marquee/model/dem_bones_hom/') and n.endswith('.rx2')).items():
+        data = skate2_goal_intros.decode_payload(raw)
+        hom = rx2_bones.bones(data)
+        for slots in rx2_bones.palettes(data):
+            for slot in slots:
+                hom_binds.setdefault(hom[slot][0].lower(), struct.unpack('>16f', hom[slot][1]))
+    if len(hom_binds) < 58 or 'lefthandmiddle1' not in hom_binds:
+        errors.append(f'dem_bones_hom: only {len(hom_binds)} palette bones (58: hands and forearms 40)')
     for collection, model, label in ped_rows:
         files = dict(peds[collection[len(dlc.PED_PREFIX):]])
         r = marquee_recipe.parse(files[f'data/content/recipe/marquee/{model}.recipe'])
@@ -199,6 +211,27 @@ def main():
             errors.append(f'{model}: recipe names {r.name}')
         if [c.name for c in r.comps].count('SkateBoard') != 1:
             errors.append(f'{model}: comps {[c.name for c in r.comps]} (one SkateBoard wanted)')
+        # The hidden Arm carrier (round 428, PED_ARM_DONOR): every HoM palette bone named by some part of the ped,
+        # with the HoM pieces' inverse binds, and the Arm's files draw nothing (every index zero).
+        arm = [c for c in r.comps if c.name == 'Arm']
+        if len(arm) != 1:
+            errors.append(f'{model}: comps {[c.name for c in r.comps]} (one hidden Arm wanted)')
+        for c in arm:
+            for a in c.arenas:
+                data = files.get(f'data/content/marquee/model/{model}/Arm/0x{a:016x}.rx2')
+                blobs = rx2_bones.index_blobs(data) if data else []
+                if not blobs or any(any(data[at:at + size]) for at, size in blobs):
+                    errors.append(f'{model}: Arm 0x{a:016x} has indices left (it must draw nothing)')
+        ped_binds = {}
+        for path, data in files.items():
+            if path.startswith(f'data/content/marquee/model/{model}/'):
+                for b, m in rx2_bones.bones(data):
+                    ped_binds.setdefault(b.lower(), []).append(struct.unpack('>16f', m))
+        unnamed = sorted(set(hom_binds) - set(ped_binds))
+        off = sorted(b for b in hom_binds if b in ped_binds and b not in dlc.PED_FOOT_BONES and any(  # soles: 385
+            max(abs(x - y) for x, y in zip(m, hom_binds[b])) > 1e-4 for m in ped_binds[b]))
+        if unnamed or off:
+            errors.append(f'{model}: HoM bones no part names {unnamed}, named with other inverse binds {off}')
         for path, data in files.items():
             if path.startswith(f'data/content/marquee/model/{model}/'):
                 bones = rx2_bones.bones(data)
@@ -317,7 +350,7 @@ def main():
     if (CLASS, h64(dlc.PED_GROUP)) in s3.records:
         errors.append(f'{dlc.PED_GROUP} is already a retail characters_marquee record')
     # Goal givers: Busenitz's record shapes, the recipe present, the Skate 2 keys they stand for.
-    givers = dlc.giver_characters(REPO / 'out' / 'build' / 'relwithdebinfo')
+    givers = dlc.giver_characters(Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo'))
     if [g[0] for g in givers][:3] != ['jake_brown', 'marc_johnson', 'alex_chalmers']:
         errors.append(f'goal givers available: {[g[0] for g in givers]} (the three pros must be)')
     bus = s3.records[(dlc.LW_ENTITIES, h64('dennis_busenitz'))]

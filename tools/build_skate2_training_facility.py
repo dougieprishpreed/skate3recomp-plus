@@ -31,6 +31,7 @@ import mmap
 import shutil
 import struct
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -80,7 +81,7 @@ def check_stream(folder, stream):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--source', type=Path, help='the original Skate 2 data folder (holds content/worldmisc.big)')
-    ap.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
+    ap.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo'))
     ap.add_argument('--uninstall', action='store_true')
     args = ap.parse_args()
     dest = args.root / 'mods' / 'skate2' / FOLDER

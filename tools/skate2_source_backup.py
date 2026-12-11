@@ -44,7 +44,7 @@ DATA_FILES = (
     # ambient audio
     'audio/ambience.big', 'audio/ambienceresident.big', 'audio/crowds.ems', 'audio/music.ems',
     'audio/reverb.ems', 'audio/sfx.ems',
-    # skyline, Training Facility, area looks, jumbotron clip
+    # skyline, Training Facility and the goals' movable-object models (worldmisc.big), area looks, jumbotron clip
     'content/worldproxy.big', 'content/worldmisc.big', 'big/colourcubes.big',
     'movies/Attract_english_ntsc.vp6',
 )

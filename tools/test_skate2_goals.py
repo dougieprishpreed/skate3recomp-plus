@@ -12,6 +12,7 @@ import re
 import struct
 import sys
 import tempfile
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +23,7 @@ import skate2_scene_anims as scene_anims         # noqa: E402
 from attrib_vault import Vault                   # noqa: E402
 from vlt64 import h64                            # noqa: E402
 
-ROOT = HERE.parent / 'out' / 'build' / 'relwithdebinfo'
+ROOT = Path(os.environ.get('SKATE3_DEV_ROOT') or HERE.parent / 'out' / 'build' / 'relwithdebinfo')
 CONTENT = ROOT / '0000000000000000' / f'{dlc.TITLE_ID:08X}'
 PACKAGE = CONTENT / '00000002' / goals.PACKAGE_DIR
 ARCHIVE = PACKAGE / f'{goals.PACK}_00000000.big'
@@ -142,13 +143,14 @@ def check_records(files, manifest):
         names += [manifest['photos']['group']] + [x['name'] + s for x in photos for s in ('', '_0', '_1', '_2')]
         # Multi-objective photos (round 392): the further objectives of own it (_0) and killed it (_2).
         names += [f"{x['name']}{s}_p{i}" for x in photos for s in ('_0', '_2') for i in range(1, x.get('sequence', 0) + 1)]
+        names += [x['name'] + '_kt' for x in photos]      # round 420: the 'Killed it: <points> pts' line
     films = manifest.get('films', {}).get('goals', [])
     if films:
-        names += [manifest['films']['group']] + [x['name'] + s for x in films for s in ('', '_0', '_1')]
+        names += [manifest['films']['group']] + [x['name'] + s for x in films for s in ('', '_0', '_1', '_kt')]
         names += [f"{x['name']}_p{i}" for x in films for i in range(x['parts'])]
     afilms = manifest.get('anywhere_films', {}).get('goals', [])
     if afilms:
-        names += [manifest['anywhere_films']['group']] + [x['name'] + s for x in afilms for s in ('', '_0', '_1')]
+        names += [manifest['anywhere_films']['group']] + [x['name'] + s for x in afilms for s in ('', '_0', '_1', '_kt')]
         names += [f"{x['name']}_p{i}" for x in afilms for i in range(x['parts'])]
     games = manifest.get('skate', {}).get('goals', [])
     if games:
@@ -160,6 +162,8 @@ def check_records(files, manifest):
         rows = manifest.get(section, {}).get('goals', [])
         if rows:
             names += [manifest[section]['group']] + [x['name'] for x in rows]
+            # Round 432: each FTL goal's own objective and objectives group <goal>_0 (check_ftl_objectives).
+            names += [x['name'] + '_0' for x in rows] if section == 'ftl' else []
             for x in rows:
                 for i, h in enumerate(x['heats'] if section == 'races' else []):
                     names.append(f"{x['name']}_h{i}")
@@ -178,7 +182,8 @@ def check_records(files, manifest):
     for x in contests.get('goals', []):
         names += [x['name']] + [f"{x['name']}_r{i}" for i in range(x['rounds'])]
     assert all(n.startswith('nsv_') for n in names)
-    allowed = {h64(n) for n in names + [goals.AUDIO_COLLECTION, goals.TELEPORT_GROUP] +
+    # Round 440: Skate 2's movable-object bank and the world record listing it (check_dmo_banks).
+    allowed = {h64(n) for n in names + [goals.AUDIO_COLLECTION, goals.TELEPORT_GROUP, goals.DMO_BANK, goals.DMO_WORLD] +
                [t['name'] for t in goals.TELEPORTS] + [n for n, _, _ in goals.S2_TELEPORTS]} | {h64('default')}
     local_keys = set()
     # Race vaults also carry Skate 3's own course class chain under its retail names (skate2_race_goals.
@@ -207,6 +212,10 @@ def check_records(files, manifest):
         if kind == 'dmo':
             # Mission hull movable objects src/ keeps through a take-out (check_dmo_reset).
             assert len(key) == 16 and name.startswith('nsv_'), line
+            continue
+        if kind == 'dmobanks':
+            # The world record whose DMO banks a Skate 2 map loads (check_dmo_banks).
+            assert int(key, 16) == h64(name) == h64(goals.DMO_WORLD), line
             continue
         if kind == 'intro':
             # src/ starts each intro's speech and effect line from these (scene id -> speaker, line, effect).
@@ -385,6 +394,10 @@ def check_intros(files, manifest):
         x['name'] for x in races_ftl + games if x.get('intro')} | contest_rounds | photo_extras
     assert not any(x.get('native') for x in intro_goals.values()), 'an intro plays a scene Skate 3 owns'
     added = len({x['scene'] for x in intro_goals.values()})   # shared scenes merge once
+    # Photo reel scenes (log 516): Skate 2's appended after the intros, Skate 3's own copies used as they are.
+    reels = manifest['intros']['reels']
+    added += sum(r['source'] in ('skate2', 'skate3_single_shots') for r in reels.values())
+    assert reels, 'no photo reel scene'
     intros.verify_superset(native_scene[2], native_ice[2], scene, ice, added)
     assert manifest['intros']['native_scene']['number'] == native_scene[0] < goals.SCENE_NUMBER
     scene_records, scene_assets = intros.read_scene_table(scene)
@@ -394,6 +407,23 @@ def check_intros(files, manifest):
     # each channel its data): Skate 2's objects carry zeroed blocks for LENS_USE_DYNAMIC and
     # RAWFOCUS_RELATIVE, the two channels Skate 3 added (user, log 423: round 2 of c_2a_01 held).
     appended = {int(x['id'], 16) for x in intro_goals.values()}
+    # Round 436 (user's call, log 531): every photo reel plays single shots only; the sequence-shot ones have their
+    # 8 flashes as 8 shots: Skate 2's appended copies, and No Mugshots Please's photo_out_ / photo_killed_m_1a_05_
+    # photo_rail (scenes Skate 3 ships with sequence shots) appended again as nsv_ copies the photo names.
+    reel_objects = {intros.object_id(o): o for _, objs in intros.read_ice(ice) for o in objs}
+    reel_records = {intros.scene_name(r): r for r in intros.read_scene_table(scene)[0]}
+    converted = 0
+    for name, r in reels.items():
+        sid = int(r['id'], 16) if 'id' in r else intros.scene_id(reel_records[name])
+        cmds = intros.freeze_commands(reel_objects[sid])
+        assert intros.FREEZE_SEQUENCE_SHOT not in cmds, (name, cmds)
+        converted += r.get('single_shots', 0) > 0
+    for name in ('nsv_photo_out_m_1a_05_photo_rail', 'nsv_photo_killed_m_1a_05_photo_rail'):
+        r = reels[name]
+        cmds = intros.freeze_commands(reel_objects[int(r['id'], 16)])
+        assert r['source'] == 'skate3_single_shots' and r['single_shots'] == 8 and \
+            cmds.count(intros.FREEZE_SINGLE_SHOT) == 8, (name, r, cmds)
+    assert converted >= 7, f'{converted} sequence-shot reels converted'
     for _, objs in intros.read_ice(ice):
         for o in objs:
             if intros.object_id(o) in appended and len(o) >= intros.ICE_OBJECT_AT + 168:
@@ -544,17 +574,312 @@ def check_objectives(files, manifest):
         t = bank.pointers.get(('bin', e.target + 12))
         label = (bank.string(t) if t is not None else '') or ''
         assert not label.startswith(('ID_CHALLENGE_PHOTO_DWTN', 'ID_CHALLENGE_FILM_DWTN', 'ID_CHALLENGE_FILM_FILM')),             f'{r.collection:016X}: Skate 3 template objective text {label}'
+        if label in ('ID_CHALLENGE_SIGNUP_KILLEDIT', 'ID_CHALLENGE_FTL_FAILURE'):
+            continue        # the Kill It target line / an FTL goal's 'Stay within {0:distance.1}' (round 432): Skate
+            #                 3's own Global labels (every language), not the package's
         if label:
             assert english.get(dlc.label_id(label)), label
             texts += 1
+    def group_keys(name):
+        g = records[(h64('challenge_objectives_group'), h64(name))]
+        e = next(e for e in g.entries if e.key == h64('Objectives'))
+        n = struct.unpack_from('>H', bank.bin, e.target)[0]
+        return [struct.unpack_from('>QQ', bank.bin, e.target + 8 + 24 * i)[1] for i in range(n)]
+
+    def gd_refs(goal, key):
+        e = next(e for e in records[(goals.GD, h64(goal))].entries if e.key == key)
+        n = struct.unpack_from('>H', bank.bin, e.target)[0]
+        return [struct.unpack_from('>QQ', bank.bin, e.target + 8 + 24 * i)[1] for i in range(n)]
+
     for x in manifest.get('films', {}).get('goals', []):
         parts = {h64(f"{x['name']}_p{i}") for i in range(x['parts'])}
-        for sfx in ('_0', '_1'):
-            g = records[(h64('challenge_objectives_group'), h64(x['name'] + sfx))]
-            e = next(e for e in g.entries if e.key == h64('Objectives'))
-            n = struct.unpack_from('>H', bank.bin, e.target)[0]
-            keys = {struct.unpack_from('>QQ', bank.bin, e.target + 8 + 24 * i)[1] for i in range(n)}
-            assert keys == parts, (x['name'] + sfx, sorted(map(hex, keys - parts)))
+        assert set(group_keys(x['name'] + '_0')) == parts, x['name']
+        # Round 420: KilledItScore 0 is Skate 2's "no Kill It" (Win only): an empty Kill It list, no killed-it group.
+        if int(x['killed_it_points']) <= 0:
+            assert gd_refs(x['name'], goals.A_KILL_GROUP) == [], f"{x['name']}: Kill It without a Skate 2 score"
+            assert (h64('challenge_objectives_group'), h64(x['name'] + '_1')) not in records, x['name']
+            continue
+        assert gd_refs(x['name'], goals.A_KILL_GROUP) == [h64(x['name'] + '_1')], x['name']
+        keys = group_keys(x['name'] + '_1')
+        # The Kill It line first (round 421: the sign-up lists 4 objective rows; Boot Camp's 4 parts cut it).
+        assert keys[0] == h64(x['name'] + '_kt') and set(keys[1:]) == parts, x['name'] + '_1'
+    # Round 420 (user: show the Kill It target on sign-up, every goal type): each killed-it group with Skate 2's
+    # KilledItScore as PointRequirement ends with the 'Killed it: {0:points} pts' line (both games' sign-up text,
+    # Skate 3's global_points_objective condition) whose text parameter is that score.
+    killed_lines = 0
+    for section, kill_sfx in (('films', '_1'), ('anywhere_films', '_1'), ('photos', '_2')):
+        for x in manifest.get(section, {}).get('goals', []):
+            score = int(x['killed_it_points'])
+            if score <= 0:
+                continue
+            g = records[(h64('challenge_objectives_group'), h64(x['name'] + kill_sfx))]
+            points = next(e for e in g.entries if e.key == h64('PointRequirement'))
+            assert points.value == score, (x['name'], points.value, score)
+            assert group_keys(x['name'] + kill_sfx)[0] == h64(x['name'] + '_kt'), x['name']     # first (round 421)
+            line = records[(goals.OBJ, h64(x['name'] + '_kt'))]
+            e = next(e for e in line.entries if e.key == goals.A_OBJ_DEF)
+            at = bank.pointers[('bin', e.target)]
+            lua = bank.bin[at:bank.bin.index(b'\0', at)].decode('latin1')   # multi-line text
+            assert 'GetGroupAccumulatedPoints() >= ObjectivePoints.GetGroupPointsRequirement()' in lua, x['name']
+            assert bank.string(bank.pointers[('bin', e.target + 12)]) == 'ID_CHALLENGE_SIGNUP_KILLEDIT', x['name']
+            assert bank.string(bank.pointers[('bin', e.target + 16)]) == str(score), x['name']
+            assert line.parent == h64(x['name']), x['name']
+            # Round 430 (No Mugshots Please, killed it: one live shot, no cover): the line completes after the Kill It
+            # objective and photo_skate2 takes the completing objective's highlight; like the engine's own points
+            # objective it asks for none (the group chain says true).
+            rh = next((e for e in line.entries if e.key == h64('RequiresHighlight')), None)
+            assert rh is not None and rh.value == 0, (x['name'], rh and rh.value)
+            killed_lines += 1
+    assert killed_lines >= 70, f'{killed_lines} Kill It target lines (28 photos, 39 films, 11 anywhere films)'
+    # Round 421 (user: Boot Camp's ~440-point grind line gave 2856): each part keeps Skate 2's PointsValid (which
+    # awarded points the objective keeps); the film template's chain gave Skate 3's 'return true' (every line).
+    A_POINTS_VALID = 0x41CBF3F0889DE6B3
+    kinds = {}
+
+    def points_valid(name):
+        e = next((e for e in records[(goals.OBJ, h64(name))].entries if e.key == A_POINTS_VALID), None)
+        assert e is not None, f'{name}: no PointsValid of its own'
+        at = bank.pointers[('bin', e.target)]
+        text = bank.bin[at:bank.bin.index(b'\0', at)].decode('latin1')
+        found = re.findall(r'^\s*return ([^;\n]*)', text, re.M)
+        kind = found[-1].strip() if found else text
+        kinds[kind] = kinds.get(kind, 0) + 1
+        return text
+    # Round 423 (user: Boot Camp's 3,500-point Kill It passed after the first trick): film and team film parts count
+    # only the line that completes them, Skate 2's Parkade template (P.one_line_points): PointsValid
+    # IsSequenceNewlyCompletePoints and a condition that awards the sequence's points when it is met.
+    # Round 431 (log 524: a part completed in the landing message's own pass also took the line-end award, twice
+    # the line): PointsValid false, the immediate award alone; a counter (Skate 2's 'x / 3' line) awards nothing
+    # and completes on its count; every count leaves out the Kill It group's 'Killed it' line.
+    awarding = counters = held_parts = 0
+    for section in ('films', 'anywhere_films'):
+        for x in manifest.get(section, {}).get('goals', []):
+            for i in range(x['parts']):
+                points_valid(f"{x['name']}_p{i}")
+                e = next(e for e in records[(goals.OBJ, h64(f"{x['name']}_p{i}"))].entries
+                         if e.key == goals.A_OBJ_DEF)
+                at = bank.pointers[('bin', e.target)]
+                cond = bank.bin[at:bank.bin.index(b'\0', at)].decode('latin1')
+                calls = len(re.findall(r'ObjectiveInfo\.GetTotalNumCompletedObjectives\s*\(', cond))
+                assert calls == len(re.findall(r'parts_completed\( ObjectiveInfo\.GetTotalNumCompletedObjectives\s*\(',
+                                               cond)), f"{x['name']}_p{i}: a count that takes the Killed it line"
+                if '\tif( met )then\n\t\treturn true\n\tend\n' in cond:
+                    assert calls and 'AwardSequencePointsImmediately' not in cond, f"{x['name']}_p{i}: counter awards"
+                    counters += 1
+                    continue
+                assert 'ObjectivePoints.AwardSequencePointsImmediately( true )' in cond and \
+                    not re.search(r'ObjectivePoints\s*\.\s*AwardSequencePointsImmediately\s*\((?! true )', cond), \
+                    f"{x['name']}_p{i}: condition does not award its line when it lands"
+                # Round 434 (log 529): a part evaluated every frame holds a line end for a landing into a manual;
+                # one on Skate 2's own events completes when its line lands.
+                trig = next(e for e in records[(goals.OBJ, h64(f"{x['name']}_p{i}"))].entries
+                            if e.key == 0xD4965ED3BD43EC44)
+                if bank.bin[trig.target + 12]:
+                    assert 'vars.OneLineMet and ( line_end or (ObjectiveLocomotion.SequenceCompleted() and ' \
+                        'vars.MannyLinkWait == 0) )' in cond and 'vars.MannyLinkWait = 1' in cond, \
+                        f"{x['name']}_p{i}: every-frame part does not hold its line end"
+                    held_parts += 1
+                else:
+                    assert 'vars.OneLineMet and ObjectiveLocomotion.SequenceCompleted()' in cond and \
+                        'MannyLinkWait' not in cond, f"{x['name']}_p{i}: own-events part holds a line end"
+                awarding += 1
+    film_kinds, kinds = kinds, {}
+    assert set(film_kinds) == {'false'} and awarding >= 150 and counters >= 10, (film_kinds, awarding, counters)
+    assert held_parts >= 20 and awarding - held_parts >= 80, (held_parts, awarding)
+    print(f'film / team film parts: {awarding} award their line once when it lands ({held_parts} every frame hold '
+          f'a line end for a manual), {counters} counters award nothing')
+    # Round 432 (user, log 525: Air Blaow credited '540 Tweaked Grab' after a 360 or a 180): a part Skate 2 did not
+    # evaluate every frame runs on Skate 2's own events (Air Blaow's three: only when the line lands), so its spin is
+    # that of the line's last air (skate2_film_goals part_triggers); Alien Manual Shop's (every frame, volumes in
+    # vars) forgets its volumes when the skater is moved (log 526; skate2_photo_goals reposition_reset).
+    own, blaow = 0, 0
+    for section in ('films', 'anywhere_films'):
+        for x in manifest.get(section, {}).get('goals', []):
+            for i in range(x['parts']):
+                rec = records[(goals.OBJ, h64(f"{x['name']}_p{i}"))]
+                e = next(e for e in rec.entries if e.key == 0xD4965ED3BD43EC44)
+                ev = [k for k in range(16) if bank.bin[e.target + k]]
+                # Film parts: line lands in every case (the film template's union); anywhere team film parts that
+                # Skate 2 evaluates every frame keep Skate 3's team film part events (every frame only).
+                assert 1 in ev or (section == 'anywhere_films' and 12 in ev), \
+                    f"{x['name']}_p{i}: not evaluated when its line lands ({ev})"
+                own += 12 not in ev
+                if x['name'] == 'nsv_afm_8a03_team_ender_3':
+                    assert ev == [1], (x['name'], i, ev)
+                    blaow += 1
+    assert blaow == 3 and own >= 100, (blaow, own)
+    dill = records[(goals.OBJ, h64('nsv_flm_4d01_dill_dyrdek_p0'))]
+    e = next(e for e in dill.entries if e.key == 0xD4965ED3BD43EC44)
+    assert bank.bin[e.target + 12], 'Alien Manual Shop part 1 no longer evaluated every frame'
+    e = next(e for e in dill.entries if e.key == goals.A_OBJ_DEF)
+    at = bank.pointers[('bin', e.target)]
+    cond = bank.bin[at:bank.bin.index(b'\0', at)].decode('latin1')
+    assert re.search(r'if\( ObjectiveSessionMarker\.JustUsedSessionMarker\(\) \)then\n(\t\t\tvars\.\w+ = \w+\n)*'
+                     r'\t\t\tvars\.Launch2 = false\n', cond), 'Alien Manual Shop keeps its volumes over a teleport'
+    assert 'and vars.Land2 and not vars.BadVol2 and not vars.DidGrind2' in cond, 'Alien Manual Shop way 2 ignores its bad volumes'
+    print(f"film / team film parts: {own} on Skate 2's own events (not every frame); Alien Manual Shop forgets its "
+          'volumes when the skater is moved')
+    for x in manifest.get('photos', {}).get('goals', []):
+        for sfx in ('_0', '_2'):
+            points_valid(x['name'] + sfx)
+    assert kinds.get('ObjectivePoints.IsSequenceNewlyCompletePoints()', 0) >= 40, kinds
+    # Round 424 (user, log 514: Boot Camp's box stayed at the first objective's points; its mid-line parts banked 0):
+    # a part met mid-line completes when its line lands, awarding that line once; a bail before then drops it; the
+    # Skate 2 condition's own award call waits too.
+    try:
+        import lupa.lua51 as lua51
+    except ImportError:
+        lua51 = None
+        print('skip: lupa (Lua 5.1) not installed, one-line wrapper not run')
+    if lua51 is not None:
+        import skate2_photo_goals as photo
+        src = ('do\n\tif( S.met )then\n\t\tObjectivePoints.AwardSequencePointsImmediately(true);'
+               '\n\tend\n\treturn S.met == true;\nend;\n\treturn false')
+        cond, _ = photo.one_line_points(src, {}, 'test', every_frame=False)
+        held, _ = photo.one_line_points(src, {}, 'test')
+        rt = lua51.LuaRuntime()
+        rt.execute(r"""
+function _G.InitVars( t, n, v ) if( t[ n ] == nil ) then t[ n ] = v; end end
+S = {}
+awards = 0
+Wipeout = { IsWipingOut = function() return S.bail == true end }
+ObjectiveSessionMarker = { JustUsedSessionMarker = function() return false end }
+ObjectiveLocomotion = { SequenceCompleted = function() return S.done == true end,
+                        IsInSequence = function() return S.seq == true end }
+-- Round 439 (log 534): the award reads the skater's line score, set on the line-end frame only (a held part
+-- that awarded when its hold passed banked 0): 'paid' counts the awards made on a line-end frame.
+ObjectivePoints = { AwardSequencePointsImmediately = function()
+    awards = awards + 1
+    if( S.done )then paid = paid + 1 end
+end }
+Manual = { IsManualing = function() return S.manny == true end,
+           IsNoseManualing = function() return false end, IsTailManualing = function() return false end }
+function one_line_run(src, frames)
+    local f, e = loadstring('function h_test( vars ) \n' .. src .. '\n end', 'c')
+    if not f then return 'compile: ' .. e end
+    f()
+    awards = 0
+    paid = 0
+    local vars, out = {}, {}
+    for i = 1, #frames do
+        S = frames[i]
+        out[#out + 1] = tostring(h_test(vars)) .. ':' .. awards
+    end
+    return table.concat(out, ' ') .. ' paid:' .. paid
+end
+function with_tail(frames, n)
+    for i = 1, n do frames[#frames + 1] = {} end
+    return frames
+end
+""")
+        hold = photo.MANNY_LINK_FRAMES
+        rt.execute(f'TAIL = {2 * hold}')
+
+        def done_at(got, index, awards=1):
+            """the part completed once, at frame index (0-based) and never before, with every award (awards in all)
+            made on a line-end frame (round 439: a held part's award at the line end that started the hold)"""
+            got = got.split()
+            paid = got.pop()
+            assert paid == f'paid:{awards}', (index, paid, got)
+            assert [k for k, x in enumerate(got) if x.startswith('true:')] == [index] and \
+                got[index] == f'true:{awards}' and \
+                all(x.startswith('false:') and int(x[6:]) <= awards for x in got[:index]), (index, got)
+
+        def never(got):
+            """the part never completed and never awarded"""
+            got = got.split()
+            assert got.pop() == 'paid:0' and all(x == 'false:0' for x in got), got
+
+        scenario = rt.eval('function(src, which, tail) local s = { mid = { {met = true}, {}, {done = true} }, '
+                           'bail = { {met = true}, {bail = true}, {done = true} }, '
+                           'landing = { {met = true, done = true} } }; '
+                           'return one_line_run(src, with_tail(s[which], tail)) end')
+        assert scenario(cond, 'mid', 0) == 'false:0 false:0 true:1 paid:1', scenario(cond, 'mid', 0)
+        never(scenario(cond, 'bail', 0))
+        assert scenario(cond, 'landing', 0) == 'true:1 paid:1', scenario(cond, 'landing', 0)
+        # Every frame (round 434): met earlier in its line -> completes at the touchdown, as before; met at the line
+        # end itself -> completes when the hold passes without a manual.
+        assert scenario(held, 'mid', 0) == 'false:0 false:0 true:1 paid:1', scenario(held, 'mid', 0)
+        never(scenario(held, 'bail', 2 * hold))
+        done_at(scenario(held, 'landing', 2 * hold), hold)
+        # Round 439: its award is taken at the landing itself, the completion follows when the hold passes.
+        assert scenario(held, 'landing', 2 * hold).split()[0] == 'false:1', scenario(held, 'landing', 2 * hold)
+        # Round 425 (log 515): a landing into a manual continues the line (Skate 3 ends the line at the touchdown
+        # and engages the manual 7 frames later); a later manual does not.
+        pads, _ = photo.one_line_points(
+            'do\n\tInitVars(vars,"A",false)\n\tInitVars(vars,"B",false)\n\tlocal manny = Manual.IsManualing()\n'
+            '\tif( S.vol1 and manny )then vars.A = true end\n\tif( S.vol2 and manny )then vars.B = true end\n'
+            '\tvars.IsComplete = ObjectiveLocomotion.SequenceCompleted() and vars.A and vars.B\n'
+            '\tif( not vars.IsComplete and ObjectiveLocomotion.SequenceCompleted() )then\n'
+            '\t\tvars.A = false\n\t\tvars.B = false\n\tend\n\treturn vars.IsComplete\nend', {}, 'test')
+        assert 'MannyLink_A' in pads and 'MannyLinkWait' in held and 'MannyLinkWait' not in cond, \
+            'line-end hold only on every-frame parts'
+        link = rt.eval('function(src, gap) local f = { {vol1 = true, manny = true}, {done = true} } '
+                       'for i = 1, gap do f[#f + 1] = {} end '
+                       'f[#f + 1] = {vol2 = true, manny = true}; f[#f + 1] = {manny = true}; f[#f + 1] = {done = true} '
+                       'return one_line_run(src, with_tail(f, TAIL)) end')
+        done_at(link(pads, 6), 2 + 6 + 2 + hold)
+        never(link(pads, 2 * hold))
+        # Round 434 (user, log 529: Alien Manual Shop completed at the touchdown of the manual-to-manual hop): a
+        # launch area -> land area condition that checks no manual itself. The hop's touchdown into a manual is not
+        # its line end: it completes when the second manual's line ends (and the hold passes), once; without the
+        # second manual, the touchdown's line end stands after the hold.
+        hop, _ = photo.one_line_points(
+            'do\n\tInitVars(vars,"Launch",false)\n\tInitVars(vars,"Land",false)\n'
+            '\tif( S.launch )then vars.Launch = true end\n'
+            '\tif( vars.Launch and S.land )then vars.Land = true end\n'
+            '\tvars.IsComplete = ObjectiveLocomotion.SequenceCompleted() and vars.Land\n'
+            '\tif( not vars.IsComplete and (ObjectiveLocomotion.SequenceCompleted() or Wipeout.IsWipingOut()) )then\n'
+            '\t\tvars.Launch = false\n\t\tvars.Land = false\n\tend\n\treturn vars.IsComplete\nend', {}, 'test')
+        manual_hop = rt.eval('function(src, second) local f = { {launch = true, manny = true}, {land = true}, '
+                             '{land = true, done = true} } '
+                             'if second then for i = 1, 6 do f[#f + 1] = {land = true} end '
+                             'for i = 1, 3 do f[#f + 1] = {land = true, manny = true} end f[#f + 1] = {done = true} end '
+                             'return one_line_run(src, with_tail(f, TAIL)) end')
+        # Met at the hop's touchdown, then continued by the manual: both Skate 3 lines (Skate 2's one line).
+        done_at(manual_hop(hop, True), 3 + 6 + 3 + hold, awards=2)
+        done_at(manual_hop(hop, False), 2 + hold)
+        # Round 435 (user, log 530: Alien Manual Shop's second part never completed over the gap): popping out of a
+        # manual ends the line on Skate 3's engine (SequenceComplete with the manual's end, SequenceBegin 1-2 frames
+        # later). A new line within MANNY_POP_FRAMES evaluations of a line end out of a manual continues the line:
+        # manual in the launch area, pop, 20 frames of air in the new line, touchdown in the land area (a line end),
+        # 7 frames, manual, then the manual's line end; the part completes once, when that hold passes. A new line
+        # MANNY_POP_FRAMES evaluations after the pop starts afresh (never completes); a landing in the land area
+        # followed by an ollie with no manual still ends its line (completes when the hold passes).
+        pop = photo.MANNY_POP_FRAMES
+        manual_pop = rt.eval('function(src, delay) local f = { {launch = true, manny = true}, {launch = true, '
+                             'manny = true}, {done = true} } '
+                             'for i = 1, delay do f[#f + 1] = {} end '
+                             'for i = 1, 20 do f[#f + 1] = {seq = true} end '
+                             'f[#f + 1] = {land = true, done = true} '
+                             'for i = 1, 7 do f[#f + 1] = {land = true} end '
+                             'for i = 1, 3 do f[#f + 1] = {land = true, manny = true} end f[#f + 1] = {done = true} '
+                             'return one_line_run(src, with_tail(f, TAIL)) end')
+        done_at(manual_pop(hop, 1), 3 + 1 + 20 + 1 + 7 + 3 + hold, awards=2)
+        done_at(manual_pop(hop, pop - 1), 3 + (pop - 1) + 20 + 1 + 7 + 3 + hold, awards=2)
+        never(manual_pop(hop, pop))
+        land_ollie = rt.eval('function(src) local f = { {launch = true, manny = true}, {land = true}, '
+                             '{land = true, done = true}, {} } '
+                             'for i = 1, 20 do f[#f + 1] = {seq = true} end '
+                             'return one_line_run(src, with_tail(f, TAIL)) end')
+        done_at(land_ollie(hop), 2 + hold)
+        # Round 432 (log 526): a condition that follows the skater through volumes in vars forgets them when the game
+        # reports a reposition (JustUsedSessionMarker; true for 0.5 s after a teleport in New San Van): after lying
+        # in the land volume and a respawn into the launch volume, the next line does not finish the way back.
+        moved, _ = photo.one_line_points(
+            'do\n\tInitVars(vars,"Launch2",false)\n\tInitVars(vars,"Land2",false)\n'
+            '\tif( ObjectiveTrigger.IsInVolume("2", "land" ) )then vars.Launch2 = true end\n'
+            '\tif( vars.Launch2 and ObjectiveTrigger.IsInVolume("1", "launch" ) )then vars.Land2 = true end\n'
+            '\treturn ObjectiveLocomotion.SequenceCompleted() and vars.Land2\nend', {}, 'test')
+        assert 'vars.Land2 = false' in moved and 'vars.Land2 = false' not in cond, 'reposition reset placement'
+        rt.execute(r"""
+ObjectiveSessionMarker = { JustUsedSessionMarker = function() return S.marker == true end }
+ObjectiveTrigger = { IsInVolume = function(id) return S.vol == id end }
+""")
+        respawn = rt.eval('function(src, marker) return one_line_run(src, with_tail({ {vol = "2"}, '
+                          '{vol = "1", marker = marker}, {vol = "1"}, {vol = "1", done = true} }, TAIL)) end')
+        done_at(respawn(moved, False), 3 + hold)
+        never(respawn(moved, True))
     # Round 386 (user: BLAOW's coping grind read '0.0m'): objective texts keep Skate 2's parameter (+16).
     blaow = records.get((goals.OBJ, h64('nsv_flm_4c01_cardiel_p1')))
     if blaow is not None:
@@ -617,6 +942,29 @@ def check_conditions(bank, records):
     unquoted = [f'{k:016X}' for k, v in conditions.items()
                 if photo.UNQUOTED_VOLUME_ID.search(photo.strip_lua_comments(v))]
     assert not unquoted, f'objective conditions pass volume ids as Lua numbers: {unquoted}'
+    # Round 412: 'not X >= k' is '(not X) >= k' in Lua, an error counted as met (Gonz Gap's three parts completed
+    # together); the converters read it as 'not (X >= k)', and no packaged condition keeps one.
+    assert photo.fix_not_precedence('if( not O.N() >= 3 )then x = not a == b end') == \
+        'if( not (O.N() >= 3) )then x = not a == b end'
+    misparsed = {f'{k:016X}': m for k, v in conditions.items() if (m := photo.misparsed_not(photo.strip_lua_comments(v)))}
+    assert not misparsed, f'objective conditions apply not to one operand of a comparison: {misparsed}'
+    # Round 432 (log 526): a two-way condition completes each way on that way's own vars (Alien Manual Shop's first
+    # part read BadVol on its land -> launch way); the converters read it that way and no packaged condition keeps one.
+    two_way = ('\tvars.BadVol2 = true\n\tvars.IsComplete2 = ObjectiveLocomotion.SequenceCompleted() and vars.Land2 and '
+               'not vars.BadVol and vars.Ground == vars.Spot2\n')
+    assert photo.crossed_directions(two_way) == [(two_way.split('\n')[1].strip(), 'BadVol')], \
+        photo.crossed_directions(two_way)
+    assert photo.fix_crossed_directions(two_way) == two_way.replace('not vars.BadVol ', 'not vars.BadVol2 ')
+    crossed = {f'{k:016X}': c for k, v in conditions.items() if (c := photo.crossed_directions(photo.strip_lua_comments(v)))}
+    assert not crossed, f'objective conditions complete one way on the other way\'s vars: {crossed}'
+    # Round 418: Skate 2 matched condition volume ids as single floats; Boot Camp's launch gap names
+    # 0007FD4003E3AE16, which its hull holds only as 0007FD4003E38706 (the same single float).
+    assert photo.single_float(0x0007FD4003E3AE16) == photo.single_float(0x0007FD4003E38706)
+    assert photo.single_float(0x0007FD4003E38706) != photo.single_float(0x0007FD4103E38706)
+    every = '\n'.join(conditions.values())
+    if 'm_1x_42_spotfilm_comm_ledge' in every:      # Boot Camp packaged (the DLC source was given)
+        assert '"2248776221961750"' not in every, 'Boot Camp launch gap still names 0007FD4003E3AE16'
+        assert '"2248776221951750"' in every, 'Boot Camp launch gap lost its first strip 0007FD4003E38706'
     try:
         import lupa.lua51 as lua51
     except ImportError:
@@ -685,9 +1033,9 @@ def check_anywhere_films(files, manifest):
         parts = {h64(f'{n}_p{i}') for i in range(x['parts'])}
         own, kill = value(goals.GD, key, goals.A_OWN_GROUP), value(goals.GD, key, goals.A_KILL_GROUP)
         assert refs(own) == [h64(n + '_0')] and refs(kill) == [h64(n + '_1')], n
-        for g in (n + '_0', n + '_1'):
+        for g, extra in ((n + '_0', set()), (n + '_1', {h64(n + '_kt')})):   # _kt: the Kill It target line
             e = next(e for e in recs[(goals.OG, h64(g))].entries if e.key == h64('Objectives'))
-            assert set(refs(e)) == parts, g
+            assert set(refs(e)) == parts | extra, g
         points = next(e for e in recs[(goals.OG, h64(n + '_1'))].entries if e.key == h64('PointRequirement'))
         assert points.value == x['killed_it_points'] > 0, n
         assert f'data/db/challenge_local_data/{n}.vlt' in files, n
@@ -718,7 +1066,8 @@ def check_photo_sequences(files, manifest):
             e = next(e for e in recs[(goals.OG, h64(n + sfx))].entries if e.key == h64('Objectives'))
             cnt, _, stride = struct.unpack_from('>HHH', bank.bin, e.target)
             keys = [struct.unpack_from('>QQ', bank.bin, e.target + 8 + stride * i)[1] for i in range(cnt)]
-            assert keys == [h64(n + sfx)] + [h64(f'{n}{sfx}_p{i}') for i in range(1, k + 1)], (n, sfx)
+            line = [h64(n + '_kt')] if sfx == '_2' else []      # round 420: the Kill It target line (421: first)
+            assert keys == line + [h64(n + sfx)] + [h64(f'{n}{sfx}_p{i}') for i in range(1, k + 1)], (n, sfx)
         for i in range(1, k + 1):
             own, killed = lua(f'{n}_0_p{i}'), lua(f'{n}_2_p{i}')
             assert 'own_it' not in own and ('own_it' in killed) != photo.counts_objectives(own), (n, i)
@@ -726,6 +1075,53 @@ def check_photo_sequences(files, manifest):
         if photo.counts_objectives(lua(n + '_0')):
             assert 'own_it' not in lua(n + '_2'), f'{n}: the killed-it counter must count, not need points'
     return len(rows)
+
+
+def check_photo_triggers(files, manifest):
+    """Round 429 (user, log 520: The Bank Job completed on the nollie flip onto the rail, its box at 0): each photo
+    objective (own it _0, killed it _2 and their sequence parts) is evaluated on its Skate 2 objective's own events
+    (tObjectiveTriggers: a byte per event, 1 = the line lands, 12 = every frame). Skate 2 runs a photo objective
+    every frame only when its condition checks the landing itself (ObjectiveLocomotion.SequenceCompleted) or
+    follows the skater through volumes; The Bank Job only when the line lands. Returns (objectives evaluated when
+    the line lands, every frame, other events)."""
+    import skate2_photo_goals as photo
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+
+    def entry(name, key):
+        return next(e for e in recs[(goals.OBJ, h64(name))].entries if e.key == key)
+
+    def lua(name):
+        t = bank.pointers[('bin', entry(name, goals.A_OBJ_DEF).target)]
+        return bank.bin[t:bank.bin.find(b'\0', t)].decode('latin1')
+
+    rows = manifest.get('photos', {}).get('goals', [])
+    assert len(rows) >= 28, f'{len(rows)} photos'
+    counts = [0, 0, 0]
+    for x in rows:
+        n, k = x['name'], x.get('sequence', 0)
+        for sfx in ('_0', '_2'):
+            for name in [n + sfx] + [f'{n}{sfx}_p{i}' for i in range(1, k + 1)]:
+                e = entry(name, photo.A_TRIGGERS)
+                events = [i for i in range(16) if bank.bin[e.target + i]]
+                assert events, f'{name}: no event evaluates it'
+                if photo.EV_UPDATE in events:
+                    # Skate 2's every-frame photo objectives check the landing themselves, or follow the skater
+                    # through volumes (Braydon's Ball Blaster's exit check).
+                    text = lua(name)
+                    assert 'SequenceCompleted' in text or 'IsInVolume' in text, \
+                        f'{name} runs every frame without a landing or volume check'
+                    counts[1] += 1
+                elif photo.EV_SEQUENCE_COMPLETE in events:
+                    counts[0] += 1
+                else:
+                    counts[2] += 1
+    bank_job = next(x['name'] for x in rows if x['source'] == 'm_5b_04_photo_sbm_appleyard')
+    for sfx in ('_0', '_2'):
+        e = entry(bank_job + sfx, photo.A_TRIGGERS)
+        events = [i for i in range(16) if bank.bin[e.target + i]]
+        assert events == [photo.EV_SEQUENCE_COMPLETE], f'The Bank Job{sfx}: events {events}'
+    return tuple(counts)
 
 
 def check_unique_trick_groups(files, manifest):
@@ -749,6 +1145,474 @@ def check_unique_trick_groups(files, manifest):
     assert carried.get('nsv_flm_3a01_duffy') == h64('grinds'), carried
     assert len(carried) >= 12, sorted(carried)
     return len(carried)
+
+
+def check_film_markers(files, manifest):
+    """Round 411 (user: Gonz Gap showed no marker where its three flips go): a Skate 2 film's challenge-level
+    VisualIndicators (on its challenge record, not its parts) go on its local data, which Skate 3's objectives_shared
+    draws at 'Group activated' (film_dwtn_01's local data has none), each with Skate 2's type and colour."""
+    import skate2_film_goals as film
+    marked, colours = {}, {}
+    for x in manifest.get('films', {}).get('goals', []):
+        stem = f"data/db/challenge_local_data/{x['name']}"
+        local = goals.vault_pair(files, stem, stem)
+        e = next((e for e in local.record(goals.LD, x['name']).entries if e.key == film.A_VISUAL_INDICATORS), None)
+        noted = any(n.startswith('Skate 2 challenge markers') for n in x.get('notes', []))
+        assert (e is not None) == noted, x['name']
+        if e is None:
+            continue
+        count, _, stride = struct.unpack_from('>HHH', local.bin, e.target)
+        assert count and stride == 0x50, (x['name'], count, stride)
+        names, kinds = [], []
+        for i in range(count):
+            at = e.target + 8 + 80 * i
+            el = local.bin[at:at + 80]
+            assert el[32:40] == film.VI_TYPE_CLASS and any(el[40:48]) and el[56:64] == film.VI_COLOUR_CLASS and \
+                any(el[64:72]), (x['name'], el.hex())
+            names.append(local.string(local.v.pointers[('bin', at + 24)]))
+            kinds.append(el[40:48].hex().upper())
+            # Round 441: Skate 2's 'default' colour is Skate 3's 'orange' (Skate 3's 'default' is the blue marker).
+            assert el[64:72] != struct.pack('>Q', h64('default')), (x['name'], el.hex())
+            colours.setdefault(x['name'], []).append(el[64:72].hex().upper())
+        assert all(names), (x['name'], names)
+        marked[x['name']] = (names, kinds)
+    # Gonz Gap: one arrow ('arrow' B094183C726DEB4E, as Skate 2) at the gap's vi_01 locator.
+    assert marked.get('nsv_flm_2x02_park_02') == (['m_2x_02_spotfilm_park_02_vi_01'], ['B094183C726DEB4E']), \
+        marked.get('nsv_flm_2x02_park_02')
+    # Still Flaring It (Skate 2 d_1a_03): three drop-in arrows, Skate 2 'arrow' in its default colour -> orange.
+    orange = struct.pack('>Q', h64('orange')).hex().upper()
+    assert marked.get('nsv_flm_1a03_rob_dyrdek', ([], []))[1] == ['B094183C726DEB4E'] * 3, \
+        marked.get('nsv_flm_1a03_rob_dyrdek')
+    assert colours.get('nsv_flm_1a03_rob_dyrdek') == [orange] * 3, colours.get('nsv_flm_1a03_rob_dyrdek')
+    assert len(marked) >= 15, sorted(marked)
+    return len(marked)
+
+
+def check_marker_colours(files):
+    """Round 441 (user, TEST 440: the film parts' scoring arrows and Still Flaring It's drop-ins were Skate 3's blue
+    arrow). Skate 3's 'default' colour record names the blue marker background (visual_indicator_bg_blue); Skate 2's
+    names the one background all its colours share. No named, typed marker of the package (films, photos, races,
+    contest rounds, ...) keeps 'default' or no colour: Skate 2's default is Skate 3's 'orange'."""
+    default = struct.pack('>Q', h64('default'))
+    marked = 0
+    for path in sorted(files):
+        if not (path.startswith('data/db/') and path.endswith('.vlt')) or path[:-4] + '.bin' not in files:
+            continue
+        v = goals.vault_pair(files, path[:-4], path)
+        for r in v.records.values():
+            for e in r.entries:
+                if e.key != h64('VisualIndicators') or e.target is None:
+                    continue
+                count, _, stride = struct.unpack_from('>HHH', v.bin, e.target)
+                if stride != 0x50:                  # Skate 3's trigger indicator (FTL finish): its own layout
+                    continue
+                for i in range(count):
+                    at = e.target + 8 + 80 * i
+                    name_at = v.v.pointers.get(('bin', at + 24))
+                    if name_at is None or not v.string(name_at) or not any(v.bin[at + 40:at + 48]):
+                        continue
+                    # Races with no Skate 2 markers keep the race_dwtn_01 template's (Skate 3 Downtown locators,
+                    # not in New San Van: nothing to draw).
+                    if v.string(name_at).startswith('race_dwtn_01_'):
+                        continue
+                    colour = bytes(v.bin[at + 64:at + 72])
+                    assert colour != default and any(colour), (path, v.string(name_at), colour.hex())
+                    marked += 1
+    assert marked >= 900, marked
+    return marked
+
+
+GONZ_GAP_LUA = r"""
+function _G.InitVars( table, name, value ) if( table[ name ] == nil ) then table[ name ] = value; end end
+-- round 434: the held line end asks for a manual in the frames after a landing (none here)
+Manual = { IsManualing = function() return false end, IsNoseManualing = function() return false end,
+           IsTailManualing = function() return false end }
+S = {}
+ObjectiveTrigger = { IsInVolume = function(id, name)
+    if name:find('_vol_01', 1, true) then return S.launch == true end
+    if name:find('_vol_03', 1, true) then return S.land == true end
+    if name:find('_fail', 1, true) then return S.gap == true end
+    error('unexpected volume ' .. tostring(name)) end }
+Tricks = { DidSpecificTrickGroupThisFrame = function(g) return g == 'fliptricks' and S.flip == true end }
+ObjectiveLocomotion = { SequenceCompleted = function() return S.done == true end,
+                        WentOffBoard = function() return false end, IsInSequence = function() return false end }
+Wipeout = { IsWipingOut = function() return false end }
+ObjectiveSessionMarker = { JustUsedSessionMarker = function() return false end }
+ObjectivePoints = { AwardSequencePointsImmediately = function() end }
+ObjectiveInfo = { NumUniqueTrickDone = function() return S.unique or 0 end }
+function run_part(src, unique, gap)
+    local f, e = loadstring('function h_test( vars ) \n' .. src .. '\n end', 'c')
+    if not f then return 'compile: ' .. e end
+    f()
+    local vars, ok, r = {}
+    for _, frame in ipairs({ {launch = true}, {flip = true}, {land = true, done = true, gap = gap, unique = unique} }) do
+        S = frame
+        ok, r = pcall(h_test, vars)
+        if not ok then return 'error: ' .. tostring(r) end
+    end
+    -- round 434: the frames after the landing (an every-frame part holds a line end until no manual follows)
+    for i = 1, TAIL do
+        if r == true then return r end
+        S = {}
+        ok, r = pcall(h_test, vars)
+        if not ok then return 'error: ' .. tostring(r) end
+    end
+    return r
+end
+"""
+
+
+def check_gonz_gap_flips(files, manifest):
+    """Round 412 (user: 'Fix the broken goal to have the intended behavior'): Gonz Gap's parts 1-3 each need a flip
+    launched in vol_01 and landed in vol_03 (not in the gap), and k different flips; Skate 2's text tests that with
+    'if( not ObjectiveInfo.NumUniqueTrickDone() >= k )', a Lua error Skate 2 and 3 count as met, so the first clean
+    flip met all three. Run under Lua 5.1 with Skate 3's own InitVars and stand-in game calls, each packaged part is
+    met by a clean flip once k different flips count (ObjectiveInfo.NumUniqueTrickDone), never in the gap; Skate 2's
+    own reading errors."""
+    try:
+        import lupa.lua51 as lua51
+    except ImportError:
+        print('skip: lupa (Lua 5.1) not installed, Gonz Gap conditions not run')
+        return 0
+    row = next(x for x in manifest.get('films', {}).get('goals', []) if x['name'] == 'nsv_flm_2x02_park_02')
+    assert any(n.startswith('Skate 2 conditions read as meant') for n in row.get('notes', [])), row.get('notes')
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+    import skate2_photo_goals as photo
+    rt = lua51.LuaRuntime()
+    rt.execute(GONZ_GAP_LUA)
+    rt.execute(f'TAIL = {2 * photo.MANNY_LINK_FRAMES}')
+    run = rt.globals().run_part
+    for k in (1, 2, 3):
+        e = next(e for e in recs[(goals.OBJ, h64(f'nsv_flm_2x02_park_02_p{k}'))].entries if e.key == goals.A_OBJ_DEF)
+        t = bank.pointers[('bin', e.target)]
+        text = bank.bin[t:bank.bin.find(b'\0', t)].decode('latin1')
+        assert f'not (ObjectiveInfo.NumUniqueTrickDone() >= {k})' in text, (k, text)
+        for unique in range(4):
+            assert run(text, unique, False) is (unique >= k), (k, unique, run(text, unique, False))
+            assert run(text, unique, True) is False, (k, unique, 'landed in the gap')
+        skate2 = text.replace(f'not (ObjectiveInfo.NumUniqueTrickDone() >= {k})',
+                              f'not ObjectiveInfo.NumUniqueTrickDone() >= {k}')
+        assert str(run(skate2, 0, False)).startswith('error: '), (k, run(skate2, 0, False))
+    return 3
+
+
+RAINBOW_LUA = r"""
+function _G.InitVars( table, name, value ) if( table[ name ] == nil ) then table[ name ] = value; end end
+-- round 434: the held line end asks for a manual in the frames after a landing (none here)
+Manual = { IsManualing = function() return false end, IsNoseManualing = function() return false end,
+           IsTailManualing = function() return false end }
+S = {}
+Committed, Pending = {}, nil
+Grind = { IsGrindingGUID = function(id) return S.rail == true end,
+          GetMaxGrindLengthInSequence = function() return S.length or 0 end }
+ObjectiveLocomotion = { SequenceCompleted = function() return S.done == true end,
+                        IsInSequence = function() return false end }
+Wipeout = { IsWipingOut = function() return false end }
+ObjectiveSessionMarker = { JustUsedSessionMarker = function() return false end }
+ObjectivePoints = { AwardSequencePointsImmediately = function() end }
+ObjectiveInfo = { NumUniqueTrickDone = function() return #Committed + (Pending and 1 or 0) end }
+function make_parts(a, b, c)
+    Committed, Pending = {}, nil
+    local parts = {}
+    for i, src in ipairs({a, b, c}) do
+        local f, e = loadstring('return function( vars ) \n' .. src .. '\n end', 'p' .. i)
+        if not f then error('compile: ' .. e) end
+        parts[i] = { run = f(), vars = {}, done = false }
+    end
+    return parts
+end
+local function pass(parts, completed)
+    for i, p in ipairs(parts) do
+        if not p.done and p.run(p.vars) == true then p.done = true; completed[#completed + 1] = i end
+    end
+end
+local function commit(completed)
+    -- the objective-complete handler (queued: after the pass) commits the line's pending trick
+    if #completed > 0 and Pending then Committed[#Committed + 1] = Pending; Pending = nil end
+end
+-- One line: two grind frames (on the goal's rail or not), one in the air, the landing (grind length, the line's
+-- grind trick), the frame after. frame_first: the every-frame pass runs before the group's line handler
+-- (sub_82C6DB50: the line's first trick not yet counted becomes the pending one) in the landing frame.
+function ride(parts, on_rail, length, trick, frame_first)
+    local completed = {}
+    for _, frame in ipairs({ {rail = on_rail}, {rail = on_rail}, {} }) do S = frame; pass(parts, completed) end
+    S = { done = true, length = length }
+    if frame_first then pass(parts, completed) end
+    local known = false
+    for _, t in ipairs(Committed) do if t == trick then known = true end end
+    Pending = nil
+    if not known then Pending = trick end
+    pass(parts, completed)
+    commit(completed)
+    -- round 434: the frames after the landing (a held line end completes when its window passes)
+    for i = 1, TAIL do
+        S = {}
+        pass(parts, completed)
+        commit(completed)
+    end
+    local out = {}
+    for i, n in ipairs(completed) do out[i] = tostring(n) end
+    return table.concat(out, ',')
+end
+"""
+
+
+def check_rainbow_grinds(files, manifest):
+    """Round 430 (user: Over The Rainbow counted one grind, then completed on the second): its three grind parts carry
+    Skate 2's one condition (a 10 m grind on the rainbow rail, NumUniqueTrickDone() >= 1), so the first new grind met
+    all three in one pass, in Skate 2 too (the trick is committed by the queued objective-complete handler); Skate 2's
+    count (objective 0) runs on event 4 and completed on that same line, ours on the next. Now part k needs k
+    different grinds, each on the rail (the trick check's latch ends after the landing frame), and objective 0 keeps
+    event 4. No other packaged goal has identical new-trick parts. Returns (film / team film parts with event 4,
+    goals checked for identical new-trick parts)."""
+    import ast
+    import skate2_film_goals as film
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+
+    def entry(name, key):
+        return next((e for e in recs[(goals.OBJ, h64(name))].entries if e.key == key), None)
+
+    def text(name):
+        t = bank.pointers[('bin', entry(name, goals.A_OBJ_DEF).target)]
+        return bank.bin[t:bank.bin.find(b'\0', t)].decode('latin1')
+
+    def events(name):
+        e = entry(name, film.P.A_TRIGGERS)
+        return [i for i in range(16) if bank.bin[e.target + i]]
+
+    n = 'nsv_flm_4m01_rattray_cole_2'
+    row = next(x for x in manifest['films']['goals'] if x['name'] == n)
+    assert any(s.startswith('Skate 2 parts read as meant') and '(3, 3)' in s for s in row['notes']), row['notes']
+    assert any(s.startswith('Skate 2 objective-completed pass (event 4) kept on parts [0]') for s in row['notes'])
+    assert events(n + '_p0') == [1, 4, 12], events(n + '_p0')
+    texts = []
+    for k in (1, 2, 3):
+        t = text(f'{n}_p{k}')
+        assert f'NumUniqueTrickDone() >= {k}' in t and 'IsGrindingGUID' in t, (k, t)
+        assert t.count('vars.GrindedLong = false') == 1, k
+        assert events(f'{n}_p{k}') == [1, 12], (k, events(f'{n}_p{k}'))
+        texts.append(t)
+    duffy = 'nsv_flm_3a01_duffy'
+    assert film.EVENT_OBJECTIVE_COMPLETED in events(duffy + '_p0'), events(duffy + '_p0')
+    # every film / team film part has event 4 exactly where its Skate 2 objective has it (manifest note)
+    with4 = 0
+    rows = [(x, 'films') for x in manifest['films']['goals']] + \
+        [(x, 'anywhere_films') for x in manifest.get('anywhere_films', {}).get('goals', [])]
+    for x, _ in rows:
+        note = next((s for s in x.get('notes', []) if s.startswith('Skate 2 objective-completed pass')), None)
+        noted = ast.literal_eval(note[note.index('['):]) if note else []
+        for i in range(x['parts']):
+            ev = events(f"{x['name']}_p{i}")
+            assert (film.EVENT_OBJECTIVE_COMPLETED in ev) == (i in noted), (x['name'], i, ev, noted)
+            with4 += i in noted
+    # identical conditions with a new-trick count complete together: none left in one objective group
+    checked = 0
+    groups = [[f"{x['name']}_p{i}" for i in range(x['parts'])] for x, _ in rows]
+    for x in manifest.get('photos', {}).get('goals', []):
+        for sfx in ('_0', '_2'):
+            groups.append([x['name'] + sfx] + [f"{x['name']}{sfx}_p{i}" for i in range(1, x.get('sequence', 0) + 1)])
+    for names in groups:
+        seen = {}
+        for name in names:
+            t = text(name)
+            if 'NumUniqueTrickDone' in t:
+                assert t not in seen, (name, seen.get(t))
+                seen[t] = name
+        checked += 1
+    try:
+        import lupa.lua51 as lua51
+    except ImportError:
+        print('skip: lupa (Lua 5.1) not installed, Over The Rainbow grinds not run')
+        return with4, checked
+    import skate2_photo_goals as photo
+    rt = lua51.LuaRuntime()
+    rt.execute(RAINBOW_LUA)
+    rt.execute(f'TAIL = {2 * photo.MANNY_LINK_FRAMES}')
+    g = rt.globals()
+    skate2 = [t.replace(f'NumUniqueTrickDone() >= {k}', 'NumUniqueTrickDone() >= 1') for k, t in zip((1, 2, 3), texts)]
+    no_latch = [t.replace('\t\tif( not ObjectiveLocomotion.SequenceCompleted() )then\n\t\t\tvars.GrindedLong = false\n'
+                          '\t\tend\n', '') for t in texts]
+    assert all('GrindedLong = false' not in t for t in no_latch)
+    for frame_first in (False, True):
+        parts = g.make_parts(*texts)
+        # (on the rainbow rail, grind length, the line's grind trick) -> parts completed on that line
+        for line, want in (((True, 12, 'fs_50_50'), '1'), ((True, 12, 'fs_50_50'), ''), ((False, 12, 'bs_smith'), ''),
+                           ((True, 12, 'bs_smith'), '2'), ((True, 6, 'fs_crooked'), ''), ((True, 12, 'fs_crooked'), '3')):
+            got = g.ride(parts, *line, frame_first)
+            assert got == want, (frame_first, line, got, want)
+        # Skate 2's reading: the first new grind on the rail meets all three
+        assert g.ride(g.make_parts(*skate2), True, 12, 'fs_50_50', frame_first) == '1,2,3', frame_first
+        # 1 / 2 / 3 without ending the latch: a new grind on another rail counts after a repeated one on the rail
+        parts = g.make_parts(*no_latch)
+        assert [g.ride(parts, *line, frame_first) for line in (
+            (True, 12, 'fs_50_50'), (True, 12, 'fs_50_50'), (False, 12, 'bs_smith'))] == ['1', '', '2'], frame_first
+    return with4, checked
+
+
+ONE_AWARD_LUA = r"""
+function _G.InitVars( t, n, v ) if( t[ n ] == nil ) then t[ n ] = v; end end
+-- round 434: the held line end asks for a manual in the frames after a landing (none here)
+Manual = { IsManualing = function() return false end, IsNoseManualing = function() return false end,
+           IsTailManualing = function() return false end }
+S, G = {}, nil
+Committed, Pending = {}, nil
+Grind = { DidSpecificGrind = function(id) return S.grind == true end }
+ObjectiveLocomotion = { SequenceCompleted = function() return S.done == true end,
+                        IsInSequence = function() return false end }
+Wipeout = { IsWipingOut = function() return false end }
+ObjectiveSessionMarker = { JustUsedSessionMarker = function() return false end }
+ObjectiveGameInfo = { SetFractionValue = function(v) end }
+ObjectiveInfo = {
+    NumUniqueTrickDone = function() return #Committed + (Pending and 1 or 0) end,
+    -- sub_82C6F5A8: the group's completed objectives (no master here)
+    GetTotalNumCompletedObjectives = function(a, b)
+        local n = 0
+        for _, o in ipairs(G.objs) do if o.done then n = n + 1 end end
+        return n
+    end }
+ObjectivePoints = {
+    AwardSequencePointsImmediately = function() G.award = true end,
+    IsSequenceNewlyCompletePoints = function() return S.newly == true end,
+    GetGroupAccumulatedPoints = function() return G.total end,
+    GetGroupPointsRequirement = function() return G.need end }
+function new_group(need) Committed, Pending = {}, nil; return { need = need, total = 0, objs = {} } end
+function add(g, name, src, pv, events)
+    local f, e = loadstring('return function( vars ) \n' .. src .. '\n end', name)
+    if not f then error('compile ' .. name .. ': ' .. e) end
+    local v, e2 = loadstring('return function( vars ) \n' .. pv .. '\n end', name .. ' PointsValid')
+    if not v then error('compile ' .. name .. ' PointsValid: ' .. e2) end
+    local ev = {}
+    for x in string.gmatch(events, '%d+') do ev[tonumber(x)] = true end
+    g.objs[#g.objs + 1] = { name = name, run = f(), pv = v(), vars = {}, ev = ev, done = false }
+end
+-- one group evaluation (sub_82C6E4B0) on event ev: the open objectives in order; a completion's immediate award
+-- (sub_82C752A8) adds the landed line
+local function pass(g, ev, newly)
+    G = g
+    local any = false
+    for _, o in ipairs(g.objs) do
+        if not o.done and o.ev[ev] then
+            g.award = false
+            if o.run(o.vars) == true then
+                o.done, any = true, true
+                if newly then newly[#newly + 1] = o end
+                if g.award then g.total = g.total + (S.line or 0) end
+            end
+        end
+    end
+    return any
+end
+-- a message handler: its own pass, then (sub_82C6DB50 only) the line-end award (sub_82C6F2B8) to the objectives
+-- completed in that pass, then the objective-completed pass (event 4) when anything completed
+local function handle(groups, ev, line_end)
+    local any = false
+    for _, g in ipairs(groups) do
+        local newly = {}
+        local done = pass(g, ev, newly)
+        if line_end then
+            S.newly = true
+            for _, o in ipairs(newly) do
+                G = g
+                if o.pv(o.vars) == true then g.total = g.total + S.line end
+            end
+            S.newly = nil
+        end
+        if done then pass(g, 4) end
+        any = any or done
+    end
+    return any
+end
+-- one landed line on the rail: two grind frames, the landing frame (the every-frame pass before or after the
+-- landing message, whose handler sets the line's pending trick), the queued objective-complete handler (commits
+-- the pending trick), the next frame. Returns each group's total and completed objectives.
+function land(groups, line, trick, frame_first)
+    local any = false
+    S = { grind = true }
+    any = handle(groups, 12) or any
+    any = handle(groups, 12) or any
+    S = { grind = true, done = true, line = line }
+    if frame_first then any = handle(groups, 12) or any end
+    local known = false
+    for _, t in ipairs(Committed) do if t == trick then known = true end end
+    Pending = nil
+    if not known then Pending = trick end
+    any = handle(groups, 1, true) or any
+    if not frame_first then any = handle(groups, 12) or any end
+    if any and Pending then Committed[#Committed + 1] = Pending; Pending = nil end
+    -- round 434: the frames after the landing, the landed line's points still the skater's until the next line;
+    -- a held line end completes when its window passes and takes them then
+    for i = 1, TAIL do
+        S = { line = line }
+        if handle(groups, 12) and Pending then Committed[#Committed + 1] = Pending; Pending = nil end
+    end
+    S = {}
+    handle(groups, 12)
+    local out = {}
+    for _, g in ipairs(groups) do
+        local names = {}
+        for _, o in ipairs(g.objs) do if o.done then names[#names + 1] = o.name end end
+        out[#out + 1] = g.total .. ' ' .. table.concat(names, ',')
+    end
+    return table.concat(out, ' | ')
+end
+"""
+
+
+def check_one_award(files, manifest):
+    """Round 431 (user, log 524: Duffy's Rail Termination, Over The Rainbow and Gonz Gap banked most tricks twice and
+    Kill It came after two): Duffy's built parts, kt line and their events and PointsValid run through both groups'
+    passes (every frame, the landing message with its line-end award, the objective-completed pass) under Lua 5.1:
+    each grind line counts once in each group; the counter completes with the third grind in both groups (not with
+    the Killed it line in the Kill It group) and awards nothing. Returns the number of runs, or 0 without lupa."""
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+    import skate2_film_goals as film
+    A_POINTS_VALID = 0x41CBF3F0889DE6B3
+
+    def text(name, key):
+        e = next(e for e in recs[(goals.OBJ, h64(name))].entries if e.key == key)
+        t = bank.pointers[('bin', e.target)]
+        return bank.bin[t:bank.bin.find(b'\0', t)].decode('latin1')
+
+    def events(name):
+        e = next(e for e in recs[(goals.OBJ, h64(name))].entries if e.key == film.P.A_TRIGGERS)
+        return ','.join(str(i) for i in range(16) if bank.bin[e.target + i])
+
+    n = 'nsv_flm_3a01_duffy'
+    kt = next(x for x in manifest['films']['goals'] if x['name'] == n)['killed_it_points']
+    try:
+        import lupa.lua51 as lua51
+    except ImportError:
+        print('skip: lupa (Lua 5.1) not installed, one award per part not run')
+        return 0
+    runs = 0
+    for frame_first in (False, True):
+        import skate2_photo_goals as photo
+        rt = lua51.LuaRuntime()
+        rt.execute(ONE_AWARD_LUA)
+        rt.execute(f'TAIL = {2 * photo.MANNY_LINK_FRAMES}')
+        g = rt.globals()
+        need = 1000                                  # met after two lines here (Duffy's own: 2000)
+        killed, owned = g.new_group(need), g.new_group(0)
+        kt_pv = text(n + '_kt', A_POINTS_VALID)
+        g.add(killed, 'kt', text(n + '_kt', goals.A_OBJ_DEF), kt_pv, events(n + '_kt'))
+        for group in (killed, owned):
+            for i in range(4):
+                part = f'{n}_p{i}'
+                g.add(group, f'p{i}', text(part, goals.A_OBJ_DEF), text(part, A_POINTS_VALID), events(part))
+        groups = rt.eval('function(a, b) return {a, b} end')(killed, owned)
+        want = [('fs_50_50', 600, '600 p1 | 600 p1'),
+                ('bs_smith', 700, '1300 kt,p1,p2 | 1300 p1,p2'),
+                ('bs_smith', 900, '1300 kt,p1,p2 | 1300 p1,p2'),
+                ('fs_crooked', 800, '2100 kt,p0,p1,p2,p3 | 2100 p0,p1,p2,p3')]
+        for trick, line, expect in want:
+            got = g.land(groups, line, trick, frame_first)
+            assert got == expect, (frame_first, trick, line, got, expect)
+        runs += 1
+    assert kt == 2000, kt
+    return runs
 
 
 def check_objective_rows(files, manifest):
@@ -800,6 +1664,8 @@ def check_objective_rows(files, manifest):
                         d = attr(goals.OBJ, o, goals.A_OBJ_DEF)
                         t = bank.pointers.get(('bin', d.target + 12)) if d is not None else None
                         label = (bank.string(t) if t is not None else '') or ''
+                        if label == 'ID_CHALLENGE_SIGNUP_KILLEDIT':
+                            continue        # the Kill It target line: Skate 3's own Global label
                         if not label or not english.get(dlc.label_id(label)):
                             empty.append(f"{x['name']}: {o:016X}")
                         if fraction(o) > 1:
@@ -842,7 +1708,7 @@ def check_skate_boundaries(files, manifest):
         rec = next(r for r in local.records() if r.collection == h64(x['name']))
         e = next(e for e in rec.entries if e.key == skate.A_INTRO)
         assert struct.unpack_from('>H', local.bin, e.target)[0] == 0, f"{x['name']}: intro list not empty"
-    check_skate_routes(files, rows)
+    authored_paths = check_skate_routes(files, rows)
     # Each game streams its own hull(s): RequiredChallengeHull names them, not the template's skate_dwtn_02.
     bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
     gd = {r.collection: r for r in bank.records() if r.cls == goals.GD}
@@ -851,7 +1717,7 @@ def check_skate_boundaries(files, manifest):
         count = struct.unpack_from('>H', bank.bin, e.target)[0]
         hulls = [bank.string(bank.pointers[('bin', e.target + 8 + 4 * i)]) for i in range(count)]
         assert hulls == [h['name'] for h in x['hulls']], (x['name'], hulls)
-    return len(generated), len(introless)
+    return len(generated), len(introless), authored_paths
 
 
 def check_skate_routes(files, rows):
@@ -864,7 +1730,7 @@ def check_skate_routes(files, rows):
     gd = {r.collection: r for r in bank.records() if r.cls == goals.GD}
     routed = [x for x in rows if x.get('ai_route')]
     assert len(routed) >= 5, [x['name'] for x in rows]
-    # Round 404: a game without Skate 2 AI paths is left out (Elementary S.K.A.T.E.: the pro stood still).
+    # Round 404: a game without AI paths is left out (its pro would stand still); round 414 authors Elementary's.
     assert routed == rows, [x['name'] for x in rows if not x.get('ai_route')]
     for x in routed:
         nn = int(x['ai_route'].rsplit('_', 1)[1])
@@ -884,6 +1750,54 @@ def check_skate_routes(files, rows):
                  if space == 'bin' and e.target <= o < e.target + 8 + 808 and local.string(t)]
         assert len(names) == x['ai_paths'] and all(n.startswith(f"{x['ai_route']}_") for n in names), (x['name'], names)
         assert struct.unpack_from('>HHH', local.bin, e.target) == (1, 1, 808), x['name']
+    return check_authored_skate_route(files, rows)
+
+
+def check_authored_skate_route(files, rows):
+    """Round 414: Elementary S.K.A.T.E. (School DLC t_1x_02) ships Ryan Smith's authored route: one path per
+    recorded flatground trick, in order, each with that trick as its one primary event (what AI.FollowTrickPattern
+    matches the player's trick against), every path starting at the same spot (the spawn) with a run-in of plain
+    rolling, the landings together (the marker), velocities consistent with node spacing, and an export id no other
+    shipped route file uses."""
+    import numpy as np
+    import skate2_authored_skate_route as A
+    import skate2_photo_goals as photo
+    (x,) = [x for x in rows if x['source'] == A.SOURCE]
+    data = files[f"{photo.ROUTE_DIR}/AIPATH_Challenge_{x['ai_route']}.rx2"]
+    paths = A.read_paths(data)
+    assert len(paths) == len(A.SEGMENTS) == x['ai_paths'], (len(paths), x['ai_paths'])
+    starts, landings = [], []
+    for i, ((rec_at, rec, nodes), seg) in enumerate(zip(paths, A.SEGMENTS)):
+        assert data[rec_at + 0x2F] == i and rec[16] == 0, i
+        primary = [(k, struct.unpack_from('>h', n['ev'], 0x24)[0], n['ev'][0x26]) for k, n in enumerate(nodes)
+                   if n['ev'] is not None and n['ev'][0x27] & 1]
+        # Spin 0: the Lua passes the setter's completed 180 count (Stored180SpinCount) as the spin to match.
+        assert [(t, s) for _, t, s in primary] == [(A.TRICK_INDEX[seg[0]], 0)], (i, primary)
+        pop = primary[0][0]
+        assert nodes[0]['d'] >> 24 == 0 and all(n['d'] >> 24 for n in nodes[1:]), i
+        assert not any(n['e'] & A.AIRBORNE or n['ev'] is not None for n in nodes[:pop]), i
+        land = next(k for k in range(pop + 1, len(nodes)) if nodes[k - 1]['e'] & A.AIRBORNE and
+                    not nodes[k]['e'] & A.AIRBORNE)
+        assert abs(nodes[land]['p'][1] - nodes[pop]['p'][1]) < 0.15, i          # flat ground
+        for k in range(1, pop):                                                 # the run-in: steps match velocity
+            step = np.linalg.norm(nodes[k]['p'] - nodes[k - 1]['p'])
+            expect = (np.linalg.norm(nodes[k]['v']) + np.linalg.norm(nodes[k - 1]['v'])) / 2 * (nodes[k]['d'] >> 24)
+            assert abs(step - expect) < 0.5, (i, k, step, expect)
+        starts.append(nodes[0]['p'])
+        landings.append(nodes[land]['p'])
+    assert max(np.linalg.norm(p - starts[0]) for p in starts) < 1e-3
+    centre = np.mean(landings, 0)
+    assert max(np.linalg.norm(p - centre) for p in landings) < 2.0, landings
+    ids = {}
+    for path, d in files.items():
+        if path.startswith(photo.ROUTE_DIR + '/') and path.endswith('.rx2'):
+            count, dic = struct.unpack_from('>I', d, 0x20)[0], struct.unpack_from('>I', d, 0x30)[0]
+            for i in range(count):
+                off, _, _, _, _, typ = struct.unpack_from('>6I', d, dic + i * 0x18)
+                if typ == A.EXPORTS:
+                    ids.setdefault(struct.unpack_from('>Q', d, off + 0x1C)[0], []).append(path)
+    assert len(ids[A.EXPORT_ID]) == 1, ids[A.EXPORT_ID]
+    return len(paths)
 
 
 def check_cameras(files, manifest):
@@ -908,6 +1822,10 @@ def check_cameras(files, manifest):
                 assert photo.A_CAMERA_FLAG not in entries or entries[photo.A_CAMERA_FLAG].value in (0, None), \
                     x['name']
                 cleared += 1
+            # Round 429 (user, log 520: San Van-A-Slamma's sign-up showed a void): no fixed camera stands in an area
+            # the sign-up does not load (the stadium interior, reached by teleport from the giver).
+            if x['name'] == 'nsv_jam_3a01_mega':
+                assert not x.get('camera') and any('reached by teleport' in n for n in x.get('notes', [])), x['notes']
     # Class check: no package goal's fixed camera resolves (through its parent records, the package's then
     # Skate 3's challengebanks/main) to the flag on with the default (0, 0, 0) position.
     native = ROOT / 'game' / 'data' / 'big' / 'db.big'
@@ -933,31 +1851,50 @@ def check_cameras(files, manifest):
             if got.get('flag') and got.get('pos', (0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0):
                 origin.append(name)
         assert not origin, f'fixed camera on at the world origin: {sorted(origin)}'
-    # The photo editor's camera (objective attribute, logs 375-380: Downtown's spot) is the goal's own.
+    # The photo reel's cameras (objective HighlightDefinition, logs 375-380: Downtown's spot; log 516: Gold Medal
+    # Air's 8 shots looked from the world origin, Skate 3's Downtown) are the goal's own. A slot with
+    # POSITION_USED stands at its position; one without plays its scene's own eye (Skate 3's photo_generic_*
+    # keep theirs at the scene origin). Either way within 60 m of the goal's fixed camera.
     objectives = {r.collection: r for r in bank.records() if r.cls == goals.OBJ}
-    shots = 0
+    src = goals.Source(files['data/db/challengebanks/dlc_nsvgoals.vlt'],
+                       files['data/db/challengebanks/dlc_nsvgoals.bin'], 'pkg')
+    scene_ids = {goals.intros.scene_name(r): goals.intros.scene_id(r)
+                 for r in goals.intros.read_scene_table(files[goals.SCENE_FILE])[0]}
+    ice_objects = {goals.intros.object_id(o): o for _, objs in goals.intros.read_ice(files[goals.ICE_FILE]) for o in objs}
+    shots = reels = 0
     for x in manifest.get('photos', {}).get('goals', []):
         for sfx in ('_0', '_1', '_2'):
             e = next((e for e in objectives[h64(x['name'] + sfx)].entries if e.key == photo.A_SHOT_CAMERA), None)
             if e is None:
                 continue
-            pos = struct.unpack_from('>3f', bank.bin, e.target + photo.SHOT_CAMERA_POSITION_AT)
-            # Skate 2's own shot camera, near the goal's spot (not Downtown's 231.4, 27.7, 33.7).
-            # (zeros: Skate 2 sets no shot position there; the game's default framing, as photo_univ_01)
-            assert pos == (0.0, 0.0, 0.0) or x.get('camera') and \
-                sum((a - b) ** 2 for a, b in zip(pos, x['camera']['position'])) < 60 ** 2, (x['name'] + sfx, pos)
-            # Each slot names a replay scene (log 385: without one no shot sequence ran).
-            src = goals.Source(files['data/db/challengebanks/dlc_nsvgoals.vlt'],
-                               files['data/db/challengebanks/dlc_nsvgoals.bin'], 'pkg')
             hl = next(h for h in src.records[(goals.OBJ, h64(x['name'] + sfx))].entries if h.key == photo.A_SHOT_CAMERA)
             names = dict(src.entry_value(hl)[1].ptrs)
-            assert all(names.get(slot) for slot in photo.SHOT_SLOTS), (x['name'] + sfx, names)
-            # Skate 3 reads the slot's second vector as a unit direction (or zero), not Skate 2's look-at point.
             for slot in photo.SHOT_SLOTS:
+                where = (x['name'] + sfx, f'{slot:#x}', names.get(slot))
+                # Each slot names a replay scene the game has (log 385: without one no shot sequence ran).
+                assert names.get(slot) in scene_ids, where
+                flags = struct.unpack_from('>I', bank.bin, e.target + slot + 4)[0]
+                if flags & photo.POSITION_USED:
+                    pos = struct.unpack_from('>3f', bank.bin, e.target + slot + 0x10)
+                else:
+                    pos = goals.intros.scene_eye(ice_objects[scene_ids[names[slot]]])
+                    reels += 1
+                assert pos is not None and x.get('camera') and \
+                    sum((a - b) ** 2 for a, b in zip(pos, x['camera']['position'])) < 60 ** 2, (*where, pos)
+                # Skate 3 reads the slot's second vector as a unit direction (or zero), not Skate 2's look-at point.
                 way = struct.unpack_from('>3f', bank.bin, e.target + slot + 0x20)
-                assert way == (0.0, 0.0, 0.0) or abs(sum(c * c for c in way) - 1.0) < 1e-3, (x['name'] + sfx, way)
+                assert way == (0.0, 0.0, 0.0) or abs(sum(c * c for c in way) - 1.0) < 1e-3, (*where, way)
             shots += 1
-    assert shots, 'no photo editor camera written'
+    assert shots and reels, ('no photo reel camera written', shots, reels)
+    # Round 431 (user: No Mugshots Please offered one shot; Skate 3's photo_generic_wide is a single shot): its slots
+    # name Skate 2's own photo_out_ / photo_killed_m_1a_05_photo_rail, played from their own eye. Round 436 (user's
+    # call): their single-shot copies, nsv_photo_out_ / nsv_photo_killed_m_1a_05_photo_rail.
+    for sfx in ('_0', '_2'):
+        hl = next(h for h in src.records[(goals.OBJ, h64('nsv_pho_1a05_rail' + sfx))].entries
+                  if h.key == photo.A_SHOT_CAMERA)
+        names = dict(src.entry_value(hl)[1].ptrs)
+        assert (names.get(0x10), names.get(0x50)) == ('nsv_photo_out_m_1a_05_photo_rail',
+                                                      'nsv_photo_killed_m_1a_05_photo_rail'), (sfx, names)
     # volumes.txt (src/ goal volume trace): every package goal hull volume, once.
     rows = (STAGE / 'volumes.txt').read_text(encoding='ascii').splitlines()
     ids = [r.split()[0] for r in rows if r]
@@ -1219,6 +2156,83 @@ def check_dmo_reset(files, manifest):
     return len(have), len(listed)
 
 
+# Round 440: the movable-object model ids of a stream's definition strings ('<name>_<n>_0x..:0x<model>03e38703:
+# 0x<definition>03e38707') and of an EB001D movable's record text (+0x7C).
+DMO_MODEL = re.compile(rb':0x([0-9a-f]{8})03e38703:0x([0-9a-f]{8})03e38707')
+# Package hull props whose model is in neither Skate 2's set nor DMO_Global (not found yet in Skate 2's
+# missions.big / worldmisc.big cPres or the DLC archives): BrokenBench 19AC2, CardBoardBox 19AC3, DumpsterGrunge
+# 19AC4, KickerRampMedium 1912E, MetalKeg 19AC5, NewsStack 19AC6, PatioTable 19AC7, Pylon 19AC8,
+# QuarterPipeSmall 1463D, Wooden_Palette 19AC9, launchramp_medium 19ACA.
+DMO_MODELS_NOT_FOUND = {0x19AC2, 0x19AC3, 0x19AC4, 0x1912E, 0x19AC5, 0x19AC6, 0x19AC7, 0x19AC8, 0x1463D, 0x19AC9,
+                        0x19ACA}
+
+
+def dmo_set_models(xsf):
+    from inspect_sfil import assets
+    return {int(m.group(1), 16) for _, _, (arena, _) in assets(xsf) for m in DMO_MODEL.finditer(arena)}
+
+
+def hull_dmo_models(xsf):
+    """{model id: count} of a mission cSim cell's movable objects (EB001D records, text pointer +0x7C)."""
+    from inspect_sfil import assets, dictionary
+    out = {}
+    for _, _, (arena, _) in assets(xsf):
+        for e in dictionary(arena):
+            if e['kind'] != 0xEB001D:
+                continue
+            blk = arena[e['pointer']:e['pointer'] + e['size']]
+            count, first = struct.unpack_from('>I', blk, 4)[0], struct.unpack_from('>I', blk, 12)[0]
+            for i in range(count):
+                at = struct.unpack_from('>I', blk, first + i * 0x80 + 0x7C)[0]
+                m = DMO_MODEL.search(blk[at:blk.index(b'\0', at)])
+                if m:
+                    model = int(m.group(1), 16)
+                    out[model] = out.get(model, 0) + 1
+    return out
+
+
+def check_dmo_banks(files, manifest):
+    """Round 440 (user, TEST 439: The Streets Are Calling's picnic table never appeared; log 535 had it spawned,
+    enabled, at its spot): a movable object draws with a model from its world's DMO banks, and a Skate 2 map
+    borrowed its template district's (DMO_Global + DMO_Downtown: 277 of the package hulls' 557 props without a
+    model). The package ships Skate 2's set (data/content/world/dmo/DMO, unchanged) and a world record whose
+    DMOBanks lists Skate 3's DMO_Global and that set; goals.txt names it for src/ (sub_828A0AC8)."""
+    import build_skate2_goals as builder
+    ours = {p: d for p, d in files.items() if p.startswith(builder.DMO_SET_PREFIX)}
+    source = dict(builder.skate2_dmo_files(builder.REPO.parent / 'Skate 2' / 'data'))
+    assert ours == source, "the package's Skate 2 DMO set differs from Skate 2's worldmisc.big"
+    fw = goals.vault_pair(files, f'data/db/{goals.FRAMEWORK_VAULT}', 'package framework')
+    bank = fw.record('dmo_banks', goals.DMO_BANK)
+    assert fw.entry_value(next(e for e in bank.entries if e.key == goals.A_DMO_BANK_NAME)) == ('str', goals.DMO_SET)
+    kind, blob = fw.entry_value(next(e for e in fw.record('world', goals.DMO_WORLD).entries
+                                     if e.key == goals.A_DMO_BANKS))
+    raw = blob.raw
+    assert kind == 'blob' and struct.unpack_from('>HHH', raw) == (2, 2, 24), raw.hex()
+    listed = [struct.unpack_from('>QQ', raw, 8 + 24 * i) for i in range(2)]
+    assert listed == [(h64('dmo_banks'), 0x316A03931530B5E6), (h64('dmo_banks'), h64(goals.DMO_BANK))], listed
+    line = [x.split() for x in (STAGE / 'goals.txt').read_text(encoding='ascii').splitlines()
+            if x.startswith('dmobanks ')]
+    assert line == [['dmobanks', f'{h64(goals.DMO_WORLD):016X}', goals.DMO_WORLD, goals.DMO_SET]], line
+    available = dmo_set_models(ours[builder.DMO_SET_PREFIX + 'cPres_Global.xsf'])
+    native = ROOT / 'game' / 'data' / 'content' / 'worlddmo.big'
+    global_set = {e.name.replace('\\', '/'): e for e in goals.entries(native.read_bytes())}
+    raw_dmo = native.read_bytes()
+    g = next(e for n, e in global_set.items() if n.endswith('DMO_Global/cPres_Global.xsf'))
+    available |= dmo_set_models(goals.decode_archive_payload(raw_dmo[g.offset:g.offset + g.size]))
+    props, missing = 0, {}
+    for path, data in files.items():
+        parts = path.split('/')
+        if path.startswith('data/content/missions/') and len(parts) == 5 and parts[4] == 'cSim_Global.xsf':
+            for model, n in hull_dmo_models(data).items():
+                props += n
+                if model not in available:
+                    missing[model] = missing.get(model, 0) + n
+    assert props > 500, props
+    assert set(missing) == DMO_MODELS_NOT_FOUND, sorted(f'{m:05X}' for m in set(missing) ^ DMO_MODELS_NOT_FOUND)
+    assert 0x14641 in available, "The Streets Are Calling's picnic table (model 14641) has no model"
+    return props, sum(missing.values())
+
+
 def dmo_keys(xsf):
     """DMO manager map keys (EB001D record +96) of a cSim cell's movable objects."""
     from inspect_sfil import assets, dictionary
@@ -1313,6 +2327,132 @@ def check_intro_lists(files, manifest):
             n += len(events)
             assert all(s in appended for k, s, _ in events if k == 5), (x['name'], events)
     return n
+
+
+def check_contest_scoring(files, manifest):
+    """Skate 2 scores a contest cumulatively when its challenge chain says so (ContestCumulativeScoring: every jam,
+    bowl series and demo, and the street GvR); Skate 3's contest_shared reads CumulativeScoring per round
+    (UpdateScore: each landed line adds to the round score, else only the best line counts). Round 429 (user):
+    San Van-A-Slamma's solo runs counted one trick, so the pros' 10500-17500 could not be beaten."""
+    key, cls = h64('CumulativeScoring'), h64('challenge_contest_round')
+    on = off = 0
+    for x in manifest['contests']['goals']:
+        local = vault(files, f'data/db/challenge_local_data/{x["name"]}')
+        rounds = {r.collection: r for r in local.records() if r.cls == cls}
+        for i in range(x['rounds']):
+            e = next((e for e in rounds[h64(f"{x['name']}_r{i}")].entries if e.key == key), None)
+            assert e is not None and e.value == (1 << 24 if x['cumulative'] else 0), (x['name'], i)
+        on, off = on + x['cumulative'], off + (not x['cumulative'])
+    flag = {x['name']: x['cumulative'] for x in manifest['contests']['goals']}
+    for n in ('nsv_jam_3a01_mega', 'nsv_jam_7a02_monster_public_pa', 'nsv_jam_1a01_series', 'nsv_demo_6p01_first_job',
+              'nsv_bt_3a01_street_gvr'):
+        assert flag[n], n
+    for n in ('nsv_bt_1a01_street', 'nsv_bt_2a02_street', 'nsv_bt_bt02_ot_cityhall'):
+        assert not flag[n], n
+    return on, off
+
+
+def check_kill_targets(manifest):
+    """Round 439 (user, TEST 438: Megalo-Manual's 5000, Creativity Rules' 6000 and Pad Hopping's 3000 impossible;
+    PJ's Stair Session's 2000 reasonable): a film or team film's Kill It target is Skate 2's KilledItScore capped at
+    skate2_film_goals.KILL_IT_PER_LINE a part that banks a line, to the nearest 50 (Skate 2's Parkade films, the
+    only ones it scored one line per part, ask at most 833). Returns (films, capped)."""
+    import skate2_film_goals as film
+    rows = {x['name']: x for s in ('films', 'anywhere_films') for x in manifest.get(s, {}).get('goals', [])}
+    capped = 0
+    for name, x in rows.items():
+        s2, target = x['skate2_killed_it_points'], x['killed_it_points']
+        assert target <= s2 and target % 50 == 0 or target == s2, (name, s2, target)
+        capped += target < s2
+    want = {'nsv_flm_1x21_scho': (5000, 3350), 'nsv_flm_4i01_barbee': (6000, 2500), 'nsv_flm_1x43_comm': (3000, 850),
+            'nsv_flm_3a02_ladd': (2000, 2000), 'nsv_flm_2x03_park_03': (2500, 2500),
+            'nsv_flm_2x01_park_01': (2500, 2500), 'nsv_flm_1x44_comm': (0, 0)}
+    for name, (s2, target) in want.items():
+        assert (rows[name]['skate2_killed_it_points'], rows[name]['killed_it_points']) == (s2, target), \
+            (name, rows[name]['skate2_killed_it_points'], rows[name]['killed_it_points'])
+    assert film.KILL_IT_PER_LINE == 833 and capped >= 15, capped
+    return len(rows), capped
+
+
+def check_photo_selection(files, manifest):
+    """Round 437 (user: No Mugshots Please offered one photo after 8 single shots): photo_skate2 opens the photo
+    selection with NIS.GetPhotoNISCount of objective 0 of the group whose objective completed last (slot +0x10 of
+    its HighlightDefinition, the FREEZE_CMD 4 keys of that scene). Every group of every photo with a reel: its first
+    objective resolves, through its own record and the goal's, the reel's single shots, before the photo group's
+    generic highlight."""
+    import skate2_photo_goals as photo
+    src = goals.Source(files['data/db/challengebanks/dlc_nsvgoals.vlt'],
+                       files['data/db/challengebanks/dlc_nsvgoals.bin'], 'pkg')
+    group_cls = h64('challenge_objectives_group')
+    scene_ids = {goals.intros.scene_name(r): goals.intros.scene_id(r)
+                 for r in goals.intros.read_scene_table(files[goals.SCENE_FILE])[0]}
+    ice_objects = {goals.intros.object_id(o): o for _, objs in goals.intros.read_ice(files[goals.ICE_FILE]) for o in objs}
+
+    def highlight(key):
+        while (goals.OBJ, key) in src.records and key != h64(photo.GROUP):
+            r = src.records[(goals.OBJ, key)]
+            e = next((e for e in r.entries if e.key == photo.A_SHOT_CAMERA and e.target is not None), None)
+            if e is not None:
+                return dict(src.entry_value(e)[1].ptrs).get(0x10)
+            key = r.parent
+        return None
+
+    goals_checked = groups = 0
+    counts = {}
+    for x in manifest.get('photos', {}).get('goals', []):
+        n = x['name']
+        if highlight(h64(n + '_0')) is None:
+            continue
+        goals_checked += 1
+        for sfx in ('_0', '_1', '_2'):
+            g = src.records[(group_cls, h64(n + sfx))]
+            e = next(e for e in g.entries if e.key == h64('Objectives'))
+            raw = src.entry_value(e)[1].raw
+            size = struct.unpack_from('>H', raw, 4)[0]
+            first = struct.unpack_from('>Q', raw, 8 + 8)[0]
+            assert size == 24 and struct.unpack_from('>H', raw, 0)[0] >= 1, (n + sfx, raw[:8].hex())
+            scene = highlight(first)
+            assert scene in scene_ids, (n + sfx, f'{first:016X}', scene)
+            shots = goals.intros.freeze_commands(ice_objects[scene_ids[scene]]).count(goals.intros.FREEZE_SINGLE_SHOT)
+            assert shots > 1, (n + sfx, scene, shots)
+            counts[n] = shots
+            groups += 1
+    assert counts.get('nsv_pho_1a05_rail') == 8, counts.get('nsv_pho_1a05_rail')
+    assert goals_checked >= 20, goals_checked
+    return goals_checked, groups
+
+
+def check_online_solo_runs(files, manifest):
+    """Round 436 (user, TEST 435: alone in round 1 of Fun Track Jam and the other online-only contests): Skate 2's six
+    online-only contests play every round as a solo run (Skate 3's contest_shared: RunType SoloRun / SoloRunCycle in
+    single player, each pro a random score from SoloRunAIScoreMin..Max), against pros of a Skate 2 contest."""
+    keys = {h64(k): k for k in ('RunType', 'SoloRunNum', 'SoloRunAIScoreMin', 'SoloRunAIScoreMax', 'RoundTime')}
+    cls = h64('challenge_contest_round')
+    rows = {x['source']: x for x in manifest['contests']['goals']}
+    online = {'ol_bt_01_dt_atthemovies', 'ol_bt_02_ot_cityhall', 'ol_bt_03_svm_oldspillway', 'ol_jam_01_pj_jamslappy',
+              'ol_jam_02_svm_junglejam', 'ol_jam_03_svm_newmega'}
+    rounds = 0
+    for source in sorted(online):
+        x = rows[source]
+        assert len(x['competitors']) >= 3 and len(x['solo_runs']) == x['rounds'], (source, x['competitors'])
+        local = vault(files, f'data/db/challenge_local_data/{x["name"]}')
+        recs = {r.collection: r for r in local.records() if r.cls == cls}
+        for i, run in enumerate(x['solo_runs']):
+            v = {keys[e.key]: e.value for e in recs[h64(f"{x['name']}_r{i}")].entries if e.key in keys}
+            assert v['RunType'] == run['run_type'] in (1, 2), (source, i, v)
+            assert v['SoloRunNum'] >> 16 == run['runs'] >= 1 and v['RoundTime'] >> 16 == run['seconds'] >= 30, (source, i, v)
+            assert 0 < v['SoloRunAIScoreMin'] >> 16 == run['score'][0] < run['score'][1] == v['SoloRunAIScoreMax'] >> 16, \
+                (source, i, v)
+            rounds += 1
+    fun = rows['ol_jam_03_svm_newmega']['solo_runs']
+    assert [r['run_type'] for r in fun] == [1, 1, 2] and fun[2]['runs'] == 4 and fun[2]['seconds'] == 45, fun
+    # Round 438 (user, TEST 437: the pros too easy to beat, 2.5x): Fun Track Jam's 120 s jam rounds 13350-20000, its
+    # 45 s runs 5000-12500; At the Movies' best line 3650-5150. Every range fits the int16 fields.
+    assert fun[0]['score'] == [13350, 20000] and fun[2]['score'] == [5000, 12500], fun
+    assert rows['ol_bt_01_dt_atthemovies']['solo_runs'][0]['score'] == [3650, 5150]
+    assert all(r['score'][1] <= 32767 for s in online for r in rows[s]['solo_runs'])
+    assert not any(x['solo_runs'] for s, x in rows.items() if s not in online)
+    return len(online), rounds
 
 
 def check_props(files, manifest):
@@ -1426,6 +2566,66 @@ def check_zones(files, manifest):
     return len(rows), spawned
 
 
+# Skate 2's trick-for-time races (RaceType 1) and their trick points per second (RaceTrickForTimeMultiplier, 16-bit
+# high half): the skatepark series.
+TRICK_FOR_TIME = {'nsv_rce_2_04_sp_series_1': 0x410000, 'nsv_rce_2a_05_skatepark_series': 0x320000,
+                  'nsv_rce_2a_06_skatepark_series': 0x320000}
+
+
+def check_ftl_objectives(files, manifest):
+    """Round 432 (user, log 525: Busenitz Blitz had no end marker and could not be completed; every FTL goal
+    inherited Skate 3's ftl_dwtn_01_0, whose condition and marker name Downtown's finish): each FTL goal's
+    ObjectivesOwned names its own group <goal>_0, which lists its own objective <goal>_0; that objective enters
+    the local data's finish volume, fails past Skate 2's FollowMeLimit and marks the finish with a trigger
+    indicator (flag 1, the finish volume, no locator); nothing of it names Downtown's FTL."""
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+    og, obj = h64('challenge_objectives_group'), h64('challenge_objective')
+
+    def entry(rec, key):
+        return next((e for e in rec.entries if e.key == key), None)
+
+    def texts(e, size):         # raw: conditions hold tabs and newlines (bank.string reads them as None)
+        return {o - e.target: bank.bin[t:bank.bin.index(b'\0', t)].decode('latin1')
+                for (where, o), t in bank.pointers.items() if where == 'bin' and e.target <= o < e.target + size}
+
+    def refs(e):
+        n = struct.unpack_from('>H', bank.bin, e.target)[0]
+        return [struct.unpack_from('>QQ', bank.bin, e.target + 8 + 24 * i) for i in range(n)]
+
+    limits = {}
+    for x in manifest.get('ftl', {}).get('goals', []):
+        n = x['name']
+        local = vault(files, f'data/db/challenge_local_data/{n}')
+        ld = next(r for r in local.records() if r.cls == h64('challenge_local_data') and r.collection == h64(n))
+        fe = entry(ld, 0x2C472E95B68241D5)
+        finish = struct.unpack_from('>Q', local.bin, fe.target + 8)[0]
+        limit = x['heats'][0]['follow_limit']
+        gd = recs[(h64('challenge_global_data'), h64(n))]
+        assert refs(entry(gd, 0xBE84E2494E2FC3AA)) == [(og, h64(n + '_0'))], (n, 'ObjectivesOwned')
+        assert refs(entry(recs[(og, h64(n + '_0'))], h64('Objectives'))) == [(obj, h64(n + '_0'))], (n, 'group')
+        o = recs[(obj, h64(n + '_0'))]
+        cond = texts(entry(o, 0xE13D9C326E4D98D5), 20)
+        assert f'ObjectiveTrigger.EnteredVolume("{finish}", ' in cond[0] and 'ftl_dwtn_01' not in cond[0], (n, cond)
+        assert cond[12] == 'ID_CHALLENGE_FTL_FAILURE' and cond[16] == str(limit), (n, cond)
+        fail = texts(entry(o, 0x40D40861DD9A6CC6), 28)
+        assert f'Leader.GetDistanceToNearestAISkater() >= {limit};' in fail[8], (n, fail)
+        vi = entry(o, h64('VisualIndicators'))
+        count, _, size = struct.unpack_from('>HHH', bank.bin, vi.target)
+        flag = struct.unpack_from('>I', bank.bin, vi.target + 8)[0]
+        vid = struct.unpack_from('>Q', bank.bin, vi.target + 24)[0]
+        assert (count, size, flag, vid) == (1, 80, 1, finish), (n, count, size, flag, f'{vid:016X}')
+        assert not any('ftl_dwtn_01' in s for s in texts(vi, 88).values()), (n, texts(vi, 88))
+        assert entry(o, 0xE73C9CF0F75A6FCD) is None, (n, 'race_final at the Downtown locator kept')
+        ev = entry(o, 0xD404BA3319E2C389)
+        assert struct.unpack_from('>HI', bank.bin, ev.target)[0] == 1 and \
+            struct.unpack_from('>I', bank.bin, ev.target + 8)[0] == 0x15, (n, 'presentation events')
+        limits[n] = limit
+    assert limits.get('nsv_ftl_4j01_busenitz') == 50 and limits.get('nsv_ftl_4h01_appleyard') == 30, limits
+    assert len(limits) == 6, sorted(limits)
+    return limits
+
+
 def check_races_hom(files, manifest):
     """Races: every gate volume of the course (local vault) is in the goal's packaged hulls. FTL: the
     finish volume is. Hall of Meat: each goal has its objectives and a title without placeholders."""
@@ -1473,6 +2673,8 @@ def check_races_hom(files, manifest):
                 limit = values.get(h64('TimeLimit'))
                 assert limit and values.get(h64('TimeLimitWarning')) == limit, (x['name'], limit, values.get(
                     h64('TimeLimitWarning')))
+                # Round 408 (user): Own It only, no Kill It time (race_shared's 'Killed It Time' box and award).
+                assert not values.get(h64('KilledItTime')), (x['name'], 'Kill It time', values.get(h64('KilledItTime')))
                 # Skate 2's start cutscene (every race has one) and end cutscene, each a scene the game loads.
                 for key, required in ((h64('NISFlythroughDefinition'), True), (h64('NISOutroDefinition'), False)):
                     e = next((e for e in r.entries if e.key == key), None)
@@ -1500,6 +2702,33 @@ def check_races_hom(files, manifest):
             assert all(i in vols for i in split_ids), (x['name'], [f'{i:016X}' for i in split_ids if i not in vols])
         if x in races:
             assert legs, (x['name'], 'race without legs')
+            # Round 407: Skate 2's run_heat reads a gate's Time_Bonus as an attribute, through its parent chain.
+            # King of the Mountain 2's gates hold only a volume and inherit 10 s each (were 0); the skatepark
+            # series races (Dueling Snakerace) give none on any gate.
+            bonus = [e.value for r in local.records() if r.cls == h64('challenge_race_gates')
+                     and r.collection not in (h64(x['name']), h64('races'), h64('default'))
+                     for e in r.entries if e.key == h64('Time_Bonus')]
+            expect = {'nsv_rce_3_2_kotm_2': 10, 'nsv_rce_2_04_sp_series_1': 0}.get(x['name'])
+            assert expect is None or (len(bonus) >= 10 and set(bonus) == {expect}), (x['name'], bonus)
+            # Round 409: Skate 2's race type on the local data. The skatepark series are trick-for-time
+            # (RaceType 1): a trick sequence started in a gate adds floor(points / RaceTrickForTimeMultiplier)
+            # seconds and the gates open in order (RaceGateSkipable false). The rest are standard races
+            # (0, race_shared's 10, race_based's skippable gates).
+            ld = next(r for r in local.records() if r.cls == h64('challenge_local_data')
+                      and r.collection == h64(x['name']))
+            got = {e.key: e.value for e in ld.entries}
+            have = tuple(got.get(h64(k)) for k in ('RaceType', 'RaceTrickForTimeMultiplier', 'RaceGateSkipable'))
+            want = (1, TRICK_FOR_TIME[x['name']], 0) if x['name'] in TRICK_FOR_TIME else (0, 0xA0000, 0x1000000)
+            assert have == want, (x['name'], 'race type', [hex(v) if v is not None else v for v in have])
+    assert TRICK_FOR_TIME.keys() <= {x['name'] for x in races}, 'a trick-for-time race is missing'
+    # Round 408 (user: "Own It only, remove the Kill It line too"): the sign-up copy of the Kill It time
+    # (challenge_global_data 59D3D4996319A190) is 0.0 on every race, which sub_82641F58's override reads as none
+    # (no "Win The Race In Under" line, no Kill It tier); left out it would inherit Skate 3's 'races' 120.
+    gd = {r.collection: r for r in vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}').records()
+          if r.cls == h64('challenge_global_data')}
+    for x in races:
+        e = next((e for e in gd[h64(x['name'])].entries if e.key == 0x59D3D4996319A190), None)
+        assert e is not None and e.value == 0, (x['name'], 'sign-up Kill It time', e and e.value)
     # Round 390 (user): Skate 2's career Hall of Meat is left out (background goals in Skate 2, Global 2):
     # no goal, group or marker of ours, all 60 listed as left out.
     homs = manifest.get('hom', {}).get('goals', [])
@@ -1523,29 +2752,60 @@ def main():
     routes = check_routes(files, manifest)
     zone_count, guards = check_zones(files, manifest)
     n_races, n_ftl, n_gates, n_hom = check_races_hom(files, manifest)
+    ftl_limits = check_ftl_objectives(files, manifest)
+    print(f'{len(ftl_limits)} follow-the-leader objectives on their own finish (fail past '
+          f'{sorted(set(ftl_limits.values()))} m, trigger indicator on the finish)')
     skaters = check_scene_anims(files)
     texts = check_objectives(files, manifest)
     n_afilms = check_anywhere_films(files, manifest)
     print(f'{n_afilms} anywhere team films (Skate 3 team film parts, Team filter)')
     print(f'{check_photo_sequences(files, manifest)} multi-objective photos (each objective in own it and killed it)')
+    t_land, t_frame, t_other = check_photo_triggers(files, manifest)
+    print(f'photo objectives evaluated on Skate 2\'s own events: {t_land} when the line lands, {t_frame} every frame '
+          f'(each checks SequenceCompleted or volumes), {t_other} on other events (The Bank Job: the line lands '
+          'only)')
     print(f'{check_unique_trick_groups(files, manifest)} photos/films carry their Skate 2 unique-trick group')
+    print(f'{check_film_markers(files, manifest)} films carry their Skate 2 challenge markers (local data)')
+    print(f'{check_marker_colours(files)} named markers in a Skate 2 colour (none in Skate 3\'s blue default)')
+    print(f'{check_gonz_gap_flips(files, manifest)} Gonz Gap parts need 1 / 2 / 3 different flips (Lua 5.1 run)')
+    with4, unique_groups = check_rainbow_grinds(files, manifest)
+    print(f'Over The Rainbow: parts need 1 / 2 / 3 different grinds on the rail (Lua 5.1 run); {with4} film / team '
+          f'film parts keep Skate 2\'s objective-completed pass (event 4); {unique_groups} objective groups without '
+          'identical new-trick parts')
+    if check_one_award(files, manifest):
+        print("Duffy's Rail Termination: each grind line counts once in Own It and Kill It (Lua 5.1 run of the built "
+              "parts through the game's passes); its counter completes with the third grind and awards nothing")
     n_hidden, n_counting = check_objective_rows(files, manifest)
     print(f'{n_hidden} Skate 2 helper objectives hidden (DisplayInHUD), {n_counting} counting objectives keep their '
           'FractionTotal; every listed photo/film objective has text')
-    n_gen, n_introless = check_skate_boundaries(files, manifest)
+    n_gen, n_introless, n_authored = check_skate_boundaries(files, manifest)
     print(f'{n_gen} S.K.A.T.E. boundaries generated from Skate 2 boundary files, {n_introless} game(s) without an intro')
+    print(f'Elementary S.K.A.T.E.: {n_authored} authored AI paths (recorded flatground tricks, one primary trick each, '
+          'same start, landings together, unique export id)')
     markers = check_teleports(files, manifest)
     placed = check_goal_placements(files)
     props, clearance = check_props(files, manifest)
     dmo_resets, mission_dmos = check_dmo_reset(files, manifest)
+    dmo_props, dmo_props_unfound = check_dmo_banks(files, manifest)
     check_no_team_challenges(files)
     contest_rounds, unvoiced = check_intro_line_channels(manifest)
     intro_events = check_intro_lists(files, manifest)
     print(f'{intro_events} contest intro presentation events (challenge and round lists)')
+    cumulative, best_line = check_contest_scoring(files, manifest)
+    print(f'contest scoring as Skate 2: {cumulative} contests add every landed line, {best_line} keep the best line')
+    solo_contests, solo_rounds = check_online_solo_runs(files, manifest)
+    print(f'{solo_contests} online-only contests play their {solo_rounds} rounds as solo runs against pros')
+    kill_films, kill_capped = check_kill_targets(manifest)
+    print(f'{kill_films} films / team films: Kill It at most {833} a scoring part ({kill_capped} below Skate 2\'s)')
+    selection_goals, selection_groups = check_photo_selection(files, manifest)
+    print(f'{selection_goals} photos offer their reel\'s single shots from the first objective of all '
+          f'{selection_groups} groups')
     print(f'{dmo_resets} goals reset or take out their movable objects (Skate 2 tDMOResetInfo), '
           f'{mission_dmos} mission-hull movable objects kept through a take-out; '
           f'{contest_rounds} contest round intros, each with its announcer line but the {unvoiced} '
           f'online-event rounds (no line in their scenes)')
+    print(f'{dmo_props} mission-hull props: Skate 2\'s DMO set + DMO_Global give each a model but '
+          f'{dmo_props_unfound} (models not found yet)')
     check_uninstall(files, manifest)
     if '--rebuild' in sys.argv:
         check_rebuild(files)

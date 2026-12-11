@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import struct
 import sys
+import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,7 +29,7 @@ import build_skate2_audio as audio  # noqa: E402
 from vlt64 import h64  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-ROOT = REPO / 'out' / 'build' / 'relwithdebinfo'
+ROOT = Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo')
 SKATE2 = REPO.parent / 'Skate 2' / 'data'
 PACKS = ('audio-v1', 'livingworld-v1')
 REFSPEC = h64('Attrib::RefSpec')

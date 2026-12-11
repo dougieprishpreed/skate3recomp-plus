@@ -359,14 +359,22 @@ float4 ShadeSkate2Transparent(VSOut i, float4 albedo, float fog_a,
   clip(a2 - 15.5 / 255.0);
   float3 n = dot(i.nrm, i.nrm) > 0.01 ? normalize(i.nrm)
                                       : normalize(cross(ddx(i.rpos), ddy(i.rpos)));
-  float s = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy),
-                SampleStaticSun(i.rpos + cam_pos.xyz, i.nrm, i.pos.xy));
+  float s_csm = SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy);
+  float s = min(s_csm, SampleStaticSun(i.rpos + cam_pos.xyz, i.nrm, i.pos.xy));
   float mono2 = 0.0;
   float3 lmg = SampleWorldLightmap(i.uv2, mono2);
   float3 lml = tint.r > 0.0 ? min(lmg * lmg, s + sh_color.rgb) : lmg * lmg;
   float3 lin = 0.5 * lml * albedo.rgb * albedo.rgb * albedo.a;
   if (overlay.x > 0.5) {
-    float sil = dot(n, sh_sun.xyz) > 0.0 ? s : 1.0;
+    // The PS's shadow_inv_lerp = N.L > 0 ? CSM_ShadowMap_PS : 1: the CSM term
+    // ONLY (dynamic casters, as on the console); static shade reaches the
+    // spec through lum = the baked shadowed lightmap. Our native static sun
+    // map has no place in this gate: on glass edge-on to the sun (Oliver
+    // Elementary's transom faces (0.707, 0, 0.707) under New San Van's
+    // (-0.48, 0.74, 0.48) sun, N.L = +2e-5) the static map's receive runs
+    // along its own texel grid, and the gate switched the x18 phong and the
+    // cube reflection on and off in crawling stripes ("TV snow", round 417).
+    float sil = dot(n, sh_sun.xyz) > 0.0 ? s_csm : 1.0;
     float lum = lerp(min(mono2, 0.04), mono2, sil);
     lin += Skate2SpecTerm(decal_art.Sample(smp, i.uv).rgb, n, -normalize(i.rpos), lum,
                           overlay.y > 0.5);
@@ -671,9 +679,9 @@ float4 ShadePixel(VSOut i) {
       float night_sun = 0.0, night_open = 0.0, headroom = 0.0;
       float s_static = SampleStaticSunStrengthNight(i.rpos + cam_pos.xyz, i.nrm, i.pos.xy,
                                                     nsm_strength, night_sun, night_open, headroom);
-      float s = min(SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy,
-                                        CsmCeilingLimit(headroom)),
-                    s_static);
+      float s_csm = SampleCsmShadowSoft(i.rpos + cam_pos.xyz, 0.0, i.nrm, i.pos.xy,
+                                        CsmCeilingLimit(headroom));
+      float s = min(s_csm, s_static);
       // Lightmap fetch = the console's semantics: BILINEAR, CLAMPED, mip 0.
       // The composed atlas pages are single-level on console and the fetch
       // constants carry clamp_x/clamp_y = 2. Sampling them with the aniso-8
@@ -864,7 +872,10 @@ float4 ShadePixel(VSOut i) {
                                 : spec2_map.Sample(smp, i.uv).rgb;
           bool raw_masks = (fam < 1.5 && misc.y > 0.0) || overlay.z <= 0.0;
           float3 mk = raw_masks ? sm : 2.0 * sm * ov;
-          float sil = dot(wn, sh_sun.xyz) > 0.0 ? s : 1.0;
+          // shadow_inv_lerp takes the CSM term only (dynamic casters), not
+          // the native static sun map: see ShadeSkate2Transparent (round 417,
+          // walls edge-on to the 45-degree sun).
+          float sil = dot(wn, sh_sun.xyz) > 0.0 ? s_csm : 1.0;
           float lum = lerp(min(lm_mono2, 0.04), lm_mono2, sil);
           lin += Skate2SpecTerm(mk, wn, -normalize(i.rpos), lum, misc.x > -3.5);
         }

@@ -8,7 +8,8 @@ Skate 3's race_dwtn_01 family under nsv_goals_races: global data takes Skate 2's
 locators, mission hulls (the race hull and its props hull), competitors Skate 3 has, character spawns
 and its own AI route (Skate 2 aipaths r_<N>a_<NN>_deathrace, shipped as ch_race_dwtn_NN); the local
 vault takes Skate 2's start locator, visual indicators (same tVisualEditorData in both games) and the
-course, its gates as Skate 3 'Gates' with RaceGateSkipable set, as Skate 3's own races.
+course, its gates as Skate 3 'Gates', and Skate 2's RaceType / RaceTrickForTimeMultiplier / RaceGateSkipable
+(the skatepark series are trick-for-time races; see A_RACE_TYPE).
 
 FOLLOW THE LEADER (follow_the_leader, type 23): the pro skates his Skate 2 route (aipaths
 m_<N><x>_<NN>_follow -> ch_ftl_dwtn_NN) and the player follows to the finish volume. Skate 3's FTL
@@ -41,6 +42,36 @@ A_TIME_BONUS = h64('Time_Bonus')
 A_TIME_LIMIT = h64('TimeLimit')
 A_TIME_LIMIT_WARNING = h64('TimeLimitWarning')
 A_END_TIME_BONUS = h64('EndTimeBonus')
+# Kill It (round 408, user: "Own It only, remove the Kill It line too"). Skate 3's race_shared shows a 'Killed It
+# Time' box (ID_CHALLENGE_RACE_KILLED_IT_TIME) and awards Kill It for a win within the heat's KilledItTime when
+# it is above 0; the sign-up lists "Win The Race In Under" + the challenge_global_data copy 59D3D4996319A190
+# (sub_82641F58, ChallengeType 19). Every Skate 3 race sets both (race_dwtn_01: 90 s on a 180 s clock); Skate 2's
+# races have no Kill It time (no KilledItTime in its data, its race script never reads one: not found yet), so
+# our races showed race_dwtn_01's 1:30 on every Skate 2 race (user, 407: read as Dueling Snakerace's limit).
+# Ours set both to 0.0: no box, no Kill It award (Own It = win, as race_shared's 'races' heat default 0.0);
+# the sign-up copy is inherited from Skate 3's 'races' group (120) when absent, so skate3_world_loading's
+# sub_82641F58 override reports a Kill It time of 0 as none: no Kill It line and no Kill It tier.
+A_KILLED_IT_TIME = h64('KilledItTime')
+A_SIGNUP_KILLED_IT_TIME = 0x59D3D4996319A190      # challenge_global_data (name not found yet)
+# Race type (round 409, user: Dueling Snakerace "I'm always in first place ... yet I can never complete the
+# objective"). Both games' race_shared read three race attributes from the challenge (Skate 3: its
+# challenge_local_data record; Skate 2: the challenge record), same type hashes and inline encoding in both:
+#   RaceType (Race.eRaceType: StandAlone 0, TrickForTime 1, ...): TrickForTime marks each gate a trick spot
+#     (run_heat OnTriggerEnterCollision stores TrickSpotTick / InTrickSpot) and OnSequenceComplete adds
+#     floor(SequenceScore / RaceTrickForTimeMultiplier) seconds to the clock ("+X added!") for a trick sequence
+#     started in a gate (Skate 2 ChallengeCore chunk 476.0, Skate 3 race_shared chunk 33.0, the same code).
+#   RaceTrickForTimeMultiplier (16-bit, high half): trick points per second, race_shared default 10.
+#   RaceGateSkipable (Bool): false = a leg starts with only its first gate open (HeatGateFlags) and each gate hit
+#     opens the next, so the gates count in order; a trick sequence pays only in an open gate.
+# The skatepark series are trick-for-time: Bonus Dueling Snakerace 1 / 65 / false, Lighthouse Rally and
+# Slappy's Circuit 1 / 50 / false; their clocks (75, 60, 83 s) leave no time for the course without tricks
+# (Skate 2's own AI recordings of Dueling Snakerace: about 96 s at their fastest). The other 11 resolve to
+# race_shared's 0 / 10 and race_based's true. Our races cloned race_dwtn_01's local data (0 / 10 / true), so
+# the series ran as plain races and no trick ever added time. Each race now carries Skate 2's resolved values.
+A_RACE_TYPE = h64('RaceType')
+A_TRICK_FOR_TIME_MULTIPLIER = h64('RaceTrickForTimeMultiplier')
+A_GATE_SKIPABLE = h64('RaceGateSkipable')
+RACE_SETUP = (A_RACE_TYPE, A_TRICK_FOR_TIME_MULTIPLIER, A_GATE_SKIPABLE)
 A_INCLUDE_321 = h64('Include321')
 A_NIS_START = h64('NISFlythroughDefinition')
 A_NIS_END = h64('NISOutroDefinition')
@@ -50,6 +81,27 @@ A_PREFILM_TIME = h64('PrefilmTime')
 COUNTDOWN_321 = 0x40400000                      # 3.0f: race_shared's CountdownTime (Include321)
 A_SPLIT_TRIGGERS = h64('SplitTimeTriggers')
 A_FTL_FINISH = 0x2C472E95B68241D5
+# Follow the leader (round 432; user, log 525: Busenitz Blitz had no end marker and could not be completed). Every
+# FTL goal inherited Skate 3's ftl_dwtn_01_0 objective (the global data's ObjectivesOwned names its group), whose
+# condition is ObjectiveTrigger.EnteredVolume on Downtown's ftl_dwtn_01_spotvolume_01 and whose marker stands at
+# Downtown's locator ftl_dwtn_01_vi_01: neither is in New San Van, so reaching our finish (logged in the volume)
+# never completed the goal and it failed when the leader's finish timer ran out. Skate 2's follow mode
+# (race_shared FollowMe) wins on the finish split trigger, fails past FollowMeLimit metres from the leader and
+# marks the finish with VisualIndicators.AddTriggerIndicator on that trigger (eChallengeIndicators.FollowMeTarget).
+# Each goal now owns a copy of the objective (<goal>_0, its own objectives group) on Skate 2's finish volume and
+# limit, marked by a trigger indicator on the finish (Skate 3's indicator element with a volume and no locator,
+# as tut_sksc_01's gate); the template's race_final events at the Downtown locator are left out.
+A_FOLLOW_LIMIT = h64('FollowMeLimit')                   # Skate 2 heat: fail past this distance from the leader
+A_FOLLOW_TIMER = h64('FollowMeRemainingTimelimit')      # Skate 2 heat: seconds left once the leader finishes
+A_OBJ_FAILURE = 0x40D40861DD9A6CC6                      # challenge_objective failure condition (Lua at +8)
+A_OBJ_EVENTS_A = 0xE73C9CF0F75A6FCD     # objective presentation events (ftl_dwtn_01_0: 0x42 race_final at its locator)
+A_OBJ_EVENTS_B = 0xD404BA3319E2C389     # objective presentation events (ftl_dwtn_01_0: 0x15, 0x43 race_final)
+A_FTL_DISTANCE = 0xDB80C761B8EBE94D     # FTL local data float (name not found yet): 40.0 = ftl_dwtn_01_0's failure
+FTL_OBJECTIVE = 'ftl_dwtn_01_0'
+FTL_FINISH_CALL = 'ObjectiveTrigger.EnteredVolume("3202084649600222137", "DIST_DownTown|ftl_dwtn_01_spotvolume_01" )'
+FTL_FAILURE = 'Leader.GetDistanceToNearestAISkater() >= 40;'
+INDICATOR_SIZE = 80                     # tVisualEditorData element: +0 1 = on a trigger volume, +8 its debug name,
+                                        # +16 its id, +24 locator name, +32 indicator type
 A_ROUTE_DIGIT = 0xB017C5144A4BE44F           # Skate 2 local: route number (high byte)
 A_ROUTE_LETTER = 0x7C99551D913FCB8F          # Skate 2 local: route letter ('j'), default 'a'
 A_ROUTE_INDEX = 0xED61FAD882B39551
@@ -103,12 +155,12 @@ COURSE_DEFAULTS = [(CLS_HEATS, 'races', None), (CLS_LEGS, 'races', None), (CLS_G
 class Race(P.Photo):
     kind: str = 'race'
     heats: list = field(default_factory=list)       # [{'time': int|None, 'start': str, 'legs': [[(vid, debug, bonus)]]}]
-    random_gates: bool = False
     finish: tuple = None                            # (volume id, debug name): FTL finish
     s2_competitors: list = field(default_factory=list)
     visual: object = None                           # Skate 2 tVisualEditorData Blob
     s2_route: str = ''
     intro_event: object = None                      # Skate 2 IntroPresentationEvents Blob (one event)
+    race_setup: list = field(default_factory=list)  # [(key, type, flags, raw value)] (RACE_SETUP, resolved)
     dlc: str = 'race'
 
 
@@ -207,7 +259,7 @@ def s2_races(s2, missions, kind):
         if missing:
             left_out[source] = f'mission hull(s) {missing} not in Skate 2 missions'
             continue
-        heats, random_gates, finish = [], False, None
+        heats, finish = [], None
         for hpair in refs(he):
             heat = record(hpair)
             if heat is None:
@@ -219,17 +271,22 @@ def s2_races(s2, missions, kind):
             for lpair in (refs(le) if le is not None else []):
                 leg = record(lpair)
                 ge = entry(leg, A_GATES) or entry(leg, A_RANDOM_GATES)
-                random_gates |= entry(leg, A_RANDOM_GATES) is not None
                 gates = []
+                # race_shared's run_heat reads GateVolume and Time_Bonus as attributes, which resolve through the
+                # gate's parent chain: King of the Mountain 2's gates hold only a volume and inherit Time_Bonus 10
+                # from the race's own gate record. A gate whose volume resolves to 0 (race_shared's default; one in
+                # KOTM 5) can't be hit and is left out.
                 for gpair in (refs(ge) if ge is not None else []):
                     gate = record(gpair)
-                    vol = entry(gate, A_GATE_VOLUME)
+                    vol = inherited(gate, A_GATE_VOLUME)
                     if vol is None:
                         continue
                     blob = s2.entry_value(vol)[1]
-                    bonus = entry(gate, A_TIME_BONUS)
-                    gates.append((struct.unpack_from('>Q', blob.raw, 8)[0], dict(blob.ptrs).get(0, ''),
-                                  bonus.value if bonus is not None else 0))
+                    vid = struct.unpack_from('>Q', blob.raw, 8)[0]
+                    if not vid:
+                        continue
+                    bonus = inherited(gate, A_TIME_BONUS)
+                    gates.append((vid, dict(blob.ptrs).get(0, ''), bonus.value if bonus is not None else 0))
                 # SplitTimeTriggers: {debug name pointer, u64 volume id} x n; the last one is the leg's finish.
                 split = entry(leg, A_SPLIT_TRIGGERS)
                 leg_splits = []
@@ -246,7 +303,10 @@ def s2_races(s2, missions, kind):
                 end_bonus.append(eb.value if eb is not None else 0)
             i321 = inherited(heat, A_INCLUDE_321)
             nis = {k: inherited(heat, k) for k in (A_NIS_START, A_NIS_END)}
+            follow = {name: inherited(heat, key) for name, key in (('follow_limit', A_FOLLOW_LIMIT),
+                                                                    ('follow_timer', A_FOLLOW_TIMER))}
             heats.append(dict(time=tl.value if tl is not None else None,
+                              **{name: e.value if e is not None else None for name, e in follow.items()},
                               start=s2.string(hs.target) if hs is not None and hs.target is not None else start,
                               legs=legs, splits=splits, end_bonus=end_bonus,
                               include321=bool(i321 is not None and i321.value),
@@ -320,13 +380,20 @@ def s2_races(s2, missions, kind):
                 intro, intro_event = dict(blob.ptrs)[12], blob
             elif count:
                 raise ValueError(f'{source}: unexpected intro presentation events')
+        setup = []
+        if kind == 'race':
+            for key in RACE_SETUP:
+                e = attr(coll, key)
+                if e is None or e.value is None:
+                    raise ValueError(f'{source}: no inline {key:016X} in its challenge chain')
+                setup.append((key, e.type, e.flags, e.value))
         g = Race(source=source, name=race_name(source, k['prefix']), title_label=title, desc_label=desc,
                  location=location, start_location=start, hull_sources=hulls,
                  boundary=(finish[0] if finish else gates[-1][0], finish[1] if finish else gates[-1][1]),
                  spawn=s2.entry_value(spawn)[1] if spawn is not None else None, photographer=None,
                  intro=intro, indicators=vnames, lua='', killed=0, missions=missions, kind=kind, heats=heats,
-                 random_gates=random_gates, finish=finish, s2_competitors=comps, visual=visual, s2_route=route,
-                 intro_event=intro_event)
+                 finish=finish, s2_competitors=comps, visual=visual, s2_route=route,
+                 intro_event=intro_event, race_setup=setup)
         g.dlc = kind
         if stray_note:
             g.notes.append(stray_note)
@@ -364,6 +431,51 @@ def assign_routes(goals, routes, kind):
         g.notes.append(f'Skate 2 AI route {g.s2_route} shipped as ch_{kind}_dwtn_{index:02d}')
         index += 1
     return files
+
+
+def ftl_objective(main, g, n):
+    """[objective, objectives group] <n>_0 for an FTL goal: Skate 3's ftl_dwtn_01_0 on Skate 2's finish volume
+    and FollowMeLimit, marked by a trigger indicator on the finish (see A_FOLLOW_LIMIT)."""
+    limit = g.heats[0].get('follow_limit') if g.heats else None
+    if g.finish is None or limit is None or not 0 < limit < 1000:
+        raise ValueError(f'{n}: no finish volume or FollowMeLimit ({limit})')
+    vid, debug = g.finish
+    name = debug if debug.count('|') < 2 else debug.rsplit('|', 1)[0]     # 'stream|volume', as Skate 3 writes it
+    entries = {e.key: e for e in main.record('challenge_objective', FTL_OBJECTIVE).entries}
+    od = main.entry_value(entries[G.A_OBJ_DEF])[1]
+    texts = dict(od.ptrs)
+    if texts.get(0, '').count(FTL_FINISH_CALL) != 1 or texts.get(16) != '40':
+        raise ValueError(f'{FTL_OBJECTIVE}: unexpected condition {texts}')
+    texts[0] = texts[0].replace(FTL_FINISH_CALL, f'ObjectiveTrigger.EnteredVolume("{vid}", "{name}" )')
+    texts[16] = str(limit)
+    fail = main.entry_value(entries[A_OBJ_FAILURE])[1]
+    fail_texts = dict(fail.ptrs)
+    if fail_texts.get(8, '').count(FTL_FAILURE) != 1:
+        raise ValueError(f'{FTL_OBJECTIVE}: unexpected failure condition {fail_texts}')
+    fail_texts[8] = fail_texts[8].replace(FTL_FAILURE, f'Leader.GetDistanceToNearestAISkater() >= {limit};')
+    vi = main.entry_value(entries[h64('VisualIndicators')])[1]
+    raw = bytearray(vi.raw)
+    if (struct.unpack_from('>HHH', raw) != (1, 1, INDICATOR_SIZE) or len(raw) != 8 + INDICATOR_SIZE
+            or dict(vi.ptrs) != {16: '', 32: 'ftl_dwtn_01_vi_01'}):
+        raise ValueError(f'{FTL_OBJECTIVE}: unexpected visual indicators {vi}')
+    struct.pack_into('>I', raw, 8, 1)
+    struct.pack_into('>Q', raw, 8 + 16, vid)
+    events = main.entry_value(entries[A_OBJ_EVENTS_B])[1]
+    if struct.unpack_from('>HHHHI', events.raw) != (2, 2, 16, 0, 0x15) or dict(events.ptrs).get(28) != 'race_final':
+        raise ValueError(f'{FTL_OBJECTIVE}: unexpected presentation events {events}')
+    obj = main.clone('challenge_objective', FTL_OBJECTIVE, f'{n}_0', h64(n), set_={
+        h64('Name'): G.v_str(f'{n}_0'),
+        G.A_OBJ_DEF: ('blob', G.Blob(bytes(od.raw), [(o, texts[o]) for o, _ in od.ptrs])),
+        A_OBJ_FAILURE: ('blob', G.Blob(bytes(fail.raw), [(o, fail_texts[o]) for o, _ in fail.ptrs])),
+        h64('VisualIndicators'): ('blob', G.Blob(bytes(raw), [(16, debug), (32, '')])),
+        A_OBJ_EVENTS_B: ('blob', G.Blob(struct.pack('>HHHH4I', 1, 1, 16, 0, 0x15, 0, 0, 0), [(12, ''), (16, '')]))},
+        drop={A_OBJ_EVENTS_A})
+    group = G.Rec('challenge_objectives_group', f'{n}_0', h64(n), [
+        (h64('Objectives'), *next((e.type, e.flags) for e in main.records[(G.OG, h64(FTL_OBJECTIVE))].entries
+                                  if e.key == h64('Objectives')),
+         G.refspec_array([('challenge_objective', f'{n}_0')]))], source=f'Skate 3 {FTL_OBJECTIVE} group')
+    g.notes.append(f'objective {n}_0: finish {vid:016X} ({name}), fail past {limit} m, trigger indicator on the finish')
+    return [obj, group]
 
 
 def build_race_records(main, framework, local_template, goals, kind, ai_characters=frozenset(), known=None,
@@ -432,6 +544,12 @@ def build_race_records(main, framework, local_template, goals, kind, ai_characte
                 g.notes.append('Skate 2 character spawns left out (a character not in Skate 3)')
         if g.route_index:
             set_[A_ROUTE_INDEX] = G.v_int(g.route_index << 24)
+        if kind == 'race':
+            set_[A_SIGNUP_KILLED_IT_TIME] = G.v_float(0)     # no Kill It (see A_KILLED_IT_TIME)
+        if kind == 'ftl':
+            if G.A_OWN_GROUP not in gd_t:
+                raise ValueError(f'{T} global data has no ObjectivesOwned')
+            set_[G.A_OWN_GROUP] = G.refspec_array([('challenge_objectives_group', f'{n}_0')])
         # The fixed camera (the walk-up sign-up's background): Skate 3 authors one per race; the template's
         # vectors are dropped (GD_DROP) and its flag kept, so the camera stood at the world origin (log 453:
         # Skate 3's Downtown behind the sign-up). Ours looks at the race's first gates, else the flag is off.
@@ -455,12 +573,15 @@ def build_race_records(main, framework, local_template, goals, kind, ai_characte
             bank.append(main.clone('challenge_objective', T, n, h64(GROUP), set_={h64('Name'): G.v_str(n)}))
         if (G.OG, h64(T)) in main.records:
             bank.append(main.clone('challenge_objectives_group', T, n, h64(GROUP)))
+        if kind == 'ftl':
+            bank += ftl_objective(main, g, n)
         # Local vault: the goal's local data and (races) its course.
         lset = {h64('StartLocation'): G.v_str(g.start_location)}
         ldrop = set(LD_DROP) & set(ld_t)
         ladd = []
         if g.visual is not None and h64('VisualIndicators') in ld_t:
-            lset[h64('VisualIndicators')] = ('blob', G.Blob(bytes(g.visual.raw), list(g.visual.ptrs)))
+            lset[h64('VisualIndicators')] = ('blob', G.Blob(G.skate2_marker_colours(g.visual.raw),
+                                                            list(g.visual.ptrs)))
         # Skate 2's intro cutscene (merged by build_intros, which may have renamed it): its own event.
         if g.intro:
             if A_INTRO_EVENTS not in ld_t:
@@ -482,8 +603,14 @@ def build_race_records(main, framework, local_template, goals, kind, ai_characte
         recs = []
         if kind == 'race':
             lset[A_RACE_HEATS] = G.refspec_array([(CLS_HEATS, f'{n}_h{i}') for i in range(len(g.heats))])
-            if g.random_gates and h64('RaceGateSkipable') in ld_t:
-                lset[h64('RaceGateSkipable')] = G.v_int(G.BOOL_TRUE)
+            # Skate 2's race type, trick points per second and gate skipping (see A_RACE_TYPE).
+            for key, typ, flags, value in g.race_setup:
+                if key in ld_t:
+                    if ld_t[key].type != typ:
+                        raise ValueError(f'{n}: {key:016X} type {typ:#x}, Skate 3 {ld_t[key].type:#x}')
+                    lset[key] = G.v_int(value)
+                else:
+                    ladd.append((key, typ, flags, G.v_int(value)))
             for cls, coll, parent in COURSE_DEFAULTS:
                 if parent is None:
                     recs.append(local_template.clone(cls, coll, coll, 0))
@@ -498,6 +625,8 @@ def build_race_records(main, framework, local_template, goals, kind, ai_characte
                 time_limit = heat['time'] or 0
                 hset[A_TIME_LIMIT] = G.v_int(time_limit)
                 hadd = []
+                if A_KILLED_IT_TIME in heat_keys:
+                    hset[A_KILLED_IT_TIME] = G.v_float(0)        # no Kill It (see A_KILLED_IT_TIME)
                 if A_TIME_LIMIT_WARNING in heat_keys:
                     hset[A_TIME_LIMIT_WARNING] = G.v_int(time_limit)
                 else:
@@ -540,5 +669,8 @@ def build_race_records(main, framework, local_template, goals, kind, ai_characte
                             source='Skate 2 gate'))
         elif g.finish is not None and A_FTL_FINISH in ld_t:
             lset[A_FTL_FINISH] = G.trigger(*g.finish)
+            # The template's 40.0 beside its failure distance 40: Skate 2's limit in both places.
+            if A_FTL_DISTANCE in ld_t:
+                lset[A_FTL_DISTANCE] = G.v_float(struct.unpack('>I', struct.pack('>f', float(g.heats[0]['follow_limit'])))[0])
         locals_[n] = [local_template.clone(G.LD, T, n, h64(GROUP), set_=lset, drop=ldrop, add=ladd)] + recs
     return bank, fw, locals_

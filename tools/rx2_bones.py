@@ -23,6 +23,8 @@ import struct
 
 MODEL = 0x00EB0001
 MESH = 0x00EB0023
+INDEX_BUFFER = 0x000200EB
+BLOB = 0x00010031
 MATRIX = 64
 
 
@@ -187,4 +189,38 @@ def remap(data: bytes, targets: dict, rig: dict) -> bytes:
             if any(p >= count for p in slots):
                 raise ValueError('palette names a bone past the model')
             struct.pack_into(f'>{n}H', out, s[0] + at, *(moved[p] for p in slots))
+    return bytes(out)
+
+
+def index_blobs(data: bytes):
+    """[(file offset, byte size)] of the model's index data. An index buffer object (type 0x000200EB) holds at
+    +0x18 the dictionary index of its blob (type 0x00010031, whose offset counts from the resource block: header
+    0x44 = main block size), +0x1C the byte size (the indices padded to 16 bytes), +0x20 the index count (16- or
+    32-bit indices)."""
+    secs = sections(data)
+    res = struct.unpack_from('>I', data, 0x44)[0]
+    out = []
+    for s in secs:
+        if s[5] != INDEX_BUFFER:
+            continue
+        blob, size, count = struct.unpack_from('>3I', data, s[0] + 0x18)
+        if blob >= len(secs) or secs[blob][5] != BLOB or secs[blob][2] != size or \
+                not any(0 <= size - width * count < 16 for width in (2, 4)):
+            raise ValueError(f'index buffer at 0x{s[0]:x} does not name a matching blob')
+        at = res + secs[blob][0]
+        if at + size > len(data):
+            raise ValueError(f'index buffer at 0x{s[0]:x} runs past the file')
+        out.append((at, size))
+    return out
+
+
+def zero_indices(data: bytes) -> bytes:
+    """The model with every index zeroed: each triangle is degenerate (all three corners vertex 0), so the model
+    draws nothing while its bone table, inverse binds and palettes stay as they were."""
+    blobs = index_blobs(data)
+    if not blobs:
+        raise ValueError('no index buffer')
+    out = bytearray(data)
+    for at, size in blobs:
+        out[at:at + size] = bytes(size)
     return bytes(out)

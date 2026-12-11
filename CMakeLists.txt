@@ -540,6 +540,22 @@ if(SKATE3_STAGE_INSTALLER)
     add_dependencies(skate3 skate3_stage_nsv_installer)
 endif()
 
+# Dev tree only (empty for CI and release builds): skate3 and everything staged beside it link into
+# <SKATE3_DEV_STAGE_DIR>/bin, and tools/dev_stage.py places the changed files into this build folder,
+# where the dev game runs from. While that skate3.exe is running, a hidden watcher places them the
+# moment it closes, so builds never wait on (or break) a running game. settings.toml is never copied.
+set(SKATE3_DEV_STAGE_DIR "" CACHE PATH "Dev builds: stage folder for skate3 (see tools/dev_stage.py)")
+if(SKATE3_DEV_STAGE_DIR)
+    set_target_properties(skate3 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${SKATE3_DEV_STAGE_DIR}/bin")
+    add_custom_target(skate3_dev_deploy ALL
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/dev_stage.py" deploy-build
+            --bin "$<TARGET_FILE_DIR:skate3>"
+            --stage "${SKATE3_DEV_STAGE_DIR}"
+            --run "${CMAKE_CURRENT_BINARY_DIR}"
+        VERBATIM)
+    add_dependencies(skate3_dev_deploy skate3)
+endif()
+
 if(WIN32)
     add_executable(skate3_content_tool EXCLUDE_FROM_ALL
         tools/skate3_content_tool.cpp src/skate3_iso_installer.cpp src/skate3_nsv_installer.cpp

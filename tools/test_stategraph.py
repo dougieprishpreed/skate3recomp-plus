@@ -1,5 +1,6 @@
 """tools/stategraph.py reproduces every compiled Skate 3 pedestrian stategraph from its XML source."""
 import sys
+import os
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -11,7 +12,7 @@ PED = 'data/state/livingworldentities/pedestrian/'
 
 
 def main():
-    misc = REPO / 'out' / 'build' / 'relwithdebinfo' / 'game' / 'data' / 'big' / 'miscload.big'
+    misc = Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo') / 'game' / 'data' / 'big' / 'miscload.big'
     if not misc.is_file():
         print('stategraph: no Skate 3 miscload.big; skipped')
         return

@@ -4,6 +4,7 @@ import struct
 import mmap
 import hashlib
 import re
+import os
 from pathlib import Path
 
 from attrib_vault import Vault
@@ -11,7 +12,7 @@ from build_nsv_dlc import build_vault, audio_records, livingworld_records, load_
 from vlt64 import h64
 from world_archive import entries
 
-ROOT = Path(__file__).resolve().parent.parent/'out/build/relwithdebinfo'
+ROOT = Path(os.environ.get('SKATE3_DEV_ROOT') or Path(__file__).resolve().parent.parent/'out/build/relwithdebinfo')
 OUT = ROOT/'mods/skate2/livingworld-v1'
 RESEARCH = ROOT.parents[1]/'research/skate2_livingworld/validation'
 

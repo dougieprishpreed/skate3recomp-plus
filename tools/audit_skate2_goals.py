@@ -24,6 +24,7 @@ import mmap
 import re
 import struct
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,7 +37,7 @@ from vlt64 import h64                           # noqa: E402
 
 TEMPLATE_TEXT = ('ID_CHALLENGE_PHOTO_DWTN', 'ID_CHALLENGE_FILM_DWTN', 'ID_CHALLENGE_FILM_FILM')
 
-ROOT = HERE.parent / 'out' / 'build' / 'relwithdebinfo'
+ROOT = Path(os.environ.get('SKATE3_DEV_ROOT') or HERE.parent / 'out' / 'build' / 'relwithdebinfo')
 NATIVE = ROOT / 'game' / 'data'
 STAGE = ROOT / 'mods' / 'skate2' / goals.STAGE
 CONTENT = ROOT / '0000000000000000' / '454108E6' / '00000002'

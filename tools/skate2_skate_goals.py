@@ -12,6 +12,7 @@ from __future__ import annotations
 import struct
 
 import build_skate2_goals as G
+import skate2_authored_skate_route as authored
 import skate2_photo_goals as P
 from vlt64 import h64
 
@@ -188,6 +189,7 @@ def s2_skates(s2, missions, local_keys, roots=None, package='', boundary_polygon
                      intro=s2.string(s2.v.pointers[('bin', intro.target + 12)]) if intro is not None else '',
                      indicators=vnames, lua='', killed=0, missions=missions)
         game.dlc = 'skate'
+        game.indicator_kinds = G.indicator_kinds(s2, vis)
         game.local = {k: (EMPTY_EVENTS if intro_less and k == A_INTRO else s2.entry_value(attr(coll, k)))
                       for k in local_keys}
         if intro_less:
@@ -218,10 +220,23 @@ def s2_skates(s2, missions, local_keys, roots=None, package='', boundary_polygon
             value = s2.entry_value(paths)
             game.skate_paths = (paths.type, paths.flags, value[1])
             game.path_names = [n for _, n in value[1].ptrs if n]
+        if not getattr(game, 'path_names', None) and source == authored.SOURCE and paths:
+            # Round 414 (user: restore it; "a flat ground trick" at the marker on the bowl's floor): Elementary
+            # S.K.A.T.E. (San Van Classic t_1x_02, Ryan Smith) keeps Skate 2's SkateChallengePaths element (200
+            # empty name slots) and no package ships a t_1x_02 route, so Ryan stood still (rounds 403/404 left it
+            # out). Its route is authored from Skate 2's own recorded flatground tricks
+            # (skate2_authored_skate_route); its names fill the element's first slots.
+            names = authored.path_names()
+            _, _, blob = game.skate_paths
+            game.skate_paths = (paths.type, paths.flags, G.Blob(bytes(blob.raw), [
+                (o, names[i] if i < len(names) else n) for i, (o, n) in enumerate(blob.ptrs)]))
+            game.path_names = names
+            game.authored_route = True
+            game.notes.append(f'Skate 2 names no AI paths and ships no route: {len(names)} paths authored from Skate 2 '
+                              'recordings of flatground tricks (round 414)')
         if not getattr(game, 'path_names', None):
             # Round 404 (user: "remove the inactive goal"): the pro sets every letter by running one of these
-            # paths. Elementary S.K.A.T.E. (San Van Classic t_1x_02, Ryan Smith) names none, no package ships a
-            # t_1x_02 route, and no Skate 2 progression or script ever activated it (round 403): Ryan stood still.
+            # paths; a game naming none, with no route shipped, leaves its pro standing still.
             left_out[source] = 'no AI paths (SkateChallengePaths empty, no route shipped): the pro cannot set ' \
                                'tricks; Skate 2 never activated it'
             continue
@@ -336,7 +351,7 @@ def build_skate_records(main, framework, local_template, games, ai_characters=fr
         local_set = {}
         for k, value in x.local.items():
             if k == h64('VisualIndicators'):
-                local_set[k] = G.visual_indicators(vi_template, x.indicators)
+                local_set[k] = G.visual_indicators(vi_template, x.indicators, x.indicator_kinds)
             elif k == h64('IntroPresentationEvents'):
                 local_set[k] = G.intro_event(intro_template, x.intro) if x.intro else EMPTY_EVENTS
             else:

@@ -34,6 +34,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -88,7 +89,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--source', type=Path,
                     help='folder holding the Skate 2 DLC packages (searched recursively)')
-    ap.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
+    ap.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo'))
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--native-data', type=Path)
     ap.add_argument('--nav-baker', type=Path, default=HERE/'nsv_nav_bake.exe')

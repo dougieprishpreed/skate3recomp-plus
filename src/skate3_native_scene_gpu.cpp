@@ -1609,6 +1609,26 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
           std::memcpy(&dst[v * 14 + 7], &packed, 4);
         }
       }
+    } else if (item.s2_trans_zwrite && !item.skinned && item.uv2_fmt == 26) {
+      // Skate 2 environment.transparent (transparentenvironment defaultVS,
+      // VS_IN pos / uv / lm_norm): the vertex normal rides lm_norm.zw like
+      // the world families above, Out.vNormal.z = signs.y * sqrt(1 -
+      // min(0.999, xy^2)). Its PS lights from that normal: GetSpecularTerm's
+      // fresnel and phong, and the N.L > 0 gate on the shadow. These meshes
+      // (material family 0) used to decode NO normal, so ShadeSkate2-
+      // Transparent fell back to the screen-derivative face normal, which
+      // points INTO the glass: the fresnel lookup clamped to its 5x maximum,
+      // the sun gate inverted, the phong rode per-quad derivative rounding,
+      // and the shadow receive lost its slope bias. The Oliver Elementary
+      // entrance transom crawled with moving snow under the sun (round 416).
+      const uint8_t* q = src_vb + size_t(v) * item.stride + item.uv2_offset;
+      const int16_t sy = int16_t(SwapU16(*reinterpret_cast<const uint16_t*>(q + 2)));
+      const int16_t nx = int16_t(SwapU16(*reinterpret_cast<const uint16_t*>(q + 4)));
+      const int16_t ny = int16_t(SwapU16(*reinterpret_cast<const uint16_t*>(q + 6)));
+      n3[0] = nx / 32767.0f;
+      n3[1] = ny / 32767.0f;
+      const float xylen = std::min(n3[0] * n3[0] + n3[1] * n3[1], 0.999f);
+      n3[2] = (sy > 0 ? 1.0f : -1.0f) * std::sqrt(1.0f - xylen);
     } else if (item.normal_fmt == 16) {
       // (Vehicle meshes: the game's VS derives cross(tangent, binormal)
       // instead, but the stored usage-3 normal MATCHES it on every vertex
@@ -2342,12 +2362,21 @@ bool EnsureGuestTextureFromWords(const NativeGuestOutputRenderContext& context,
   // is the source of the grass "TV static" and flickering floor/window
   // lines. Power-of-two sizes only (everything the game ships) so BC block
   // alignment holds on every level.
+  // EVERY level the fetch constant declares, down to 1x1, as the Xenos
+  // samples it. The chain used to stop at 4 texels, which left densely
+  // tiled art unable to minify: Oliver Elementary's entrance glass
+  // (environment.transparent glass_window01) repeats its 128x256 diffuse and
+  // 32x32 spec mask 26-92 times per metre, so the 4x8 / 4x4 floor levels
+  // still put 1.4-3 texels in every pixel at 15 m, and the panes crawled
+  // with moving "TV snow" (round 415). BC levels below one block (2x2, 1x1)
+  // are one padded guest block each, uploaded with block-aligned copy
+  // footprints like the cube and jumbotron chains.
   const bool pow2 = (width & (width - 1)) == 0 && (height & (height - 1)) == 0;
   uint32_t mip_count = 1;
   if (pow2 && info.memory.mip_address != 0 &&
       REXCVAR_GET(skate3_native_render_scene_tex_mips)) {
     const uint32_t avail = std::min(info.mip_levels(), info.GetMaxMipLevels());
-    while (mip_count < avail && (width >> mip_count) >= 4 && (height >> mip_count) >= 4) {
+    while (mip_count < avail) {
       uint32_t ox = 0, oy = 0;
       if (info.GetMipLocation(mip_count, &ox, &oy, true) == 0) {
         break;
@@ -2663,16 +2692,17 @@ bool EnsureGuestTextureFromWords(const NativeGuestOutputRenderContext& context,
     ComposeSrvSwizzle(fetch.swizzle, host.host_swizzle, sc.swizzle);
     sc.mip_count = std::min<uint32_t>(mip_count, 16);
     for (uint32_t m = 0; m < sc.mip_count; ++m) {
-      sc.mips[m] = {plans[m].offset, plans[m].pitch, std::max(host_width >> m, 1u),
-                    std::max(host_height >> m, 1u)};
+      // Block-aligned footprint (D3D12 rule; the Vulkan backend clamps the
+      // extent to the real mip size for sub-block BC levels).
+      sc.mips[m] = {plans[m].offset, plans[m].pitch, plans[m].cols * block_w,
+                    plans[m].rows * block_h};
     }
   } else {
     // Record the upload copies into the deferred command list.
     for (uint32_t m = 0; m < mip_count; ++m) {
       const MipPlan& p = plans[m];
       context.cmd->CopyBufferToTexture(out.texture, m, 0, out.upload, p.offset,
-                                       p.pitch, std::max(host_width >> m, 1u),
-                                       std::max(host_height >> m, 1u), 1);
+                                       p.pitch, p.cols * block_w, p.rows * block_h, 1);
     }
     context.cmd->Barrier(out.texture, nrhi::ResourceState::kCopyDest,
                          nrhi::ResourceState::kPixelShaderResource);

@@ -43,6 +43,21 @@ int PackageTeleportExit(const std::string& locator, std::string& teleport, std::
 bool PackageGoalStartElsewhere(const std::string& locator, std::string& goal, std::string& stream,
                                std::array<float, 16>& matrix);
 bool IsSkate2Gameplay();
+// Round 411 intro camera trace: the Skate 2 scene's camera as last sampled from its ICE channels (eye = channels
+// 1, 2, 0; look = 4, 5, 3, the order the ICE camera hands them on; shake = SHAKE_AMPLITUDE 23 and
+// SHAKE_FREQUENCY 24). False unless `scene` is the Skate 2 scene playing and a camera object sampled all six;
+// samples counts that object's EYE_X samples (it stops moving once the scene's camera is no longer evaluated).
+bool Skate2SceneCameraSample(uint32_t scene, float eye[3], float look[3], float shake[2], uint32_t& samples);
+// Round 412 intro camera trace (goals log): Skate 3's ICE camera update for the playing Skate 2 scene, stage by
+// stage (guest 4x4 matrices, rows, in ICE axes: row 3 = the position as channels 0, 1, 2; row 0 = look - eye
+// normalised): built = sub_828F3450's output (from the keys), shaken = after sub_828F2410 (camera shake),
+// final_matrix = after sub_828F2B58 (collision avoidance); eye / look = the vectors handed to the builder (after
+// the space transform); calls = builder calls (stops growing once the scene's camera is no longer updated).
+struct Skate2IceCameraStages {
+  float built[16] = {}, shaken[16] = {}, final_matrix[16] = {}, eye[3] = {}, look[3] = {};
+  uint32_t scene = 0, calls = 0;
+};
+bool Skate2SceneCameraStages(uint32_t scene, Skate2IceCameraStages& out);
 // New San Van goal start black screen (round 371, skate3_skate2_goal_start_black): true while the native frame
 // shows black under its 2D UI instead of the world: from an in-city goal start until its sign-up screen is up
 // (ui_up: 2D UI drawn without the popup blur), and from gameplay resuming after the sign-up until the renderer

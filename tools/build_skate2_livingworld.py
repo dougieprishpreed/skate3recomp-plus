@@ -17,6 +17,7 @@ import mmap
 import re
 import struct
 import sys
+import os
 from pathlib import Path
 
 from attrib_vault import Vault
@@ -562,7 +563,7 @@ def prepare_traffic_audio(source, out, native_data):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--source', type=Path, default=REPO.parent/'Skate 2/data')
-    ap.add_argument('--root', type=Path, default=REPO/'out/build/relwithdebinfo')
+    ap.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO/'out/build/relwithdebinfo'))
     ap.add_argument('--native-data', type=Path, help='Skate 3 data directory (default: <root>/game/data)')
     ap.add_argument('--bam-stream', type=Path, help='Prepared BAM stream (default: <root>/mods/skate2/world-support-gvr-v1)')
     args = ap.parse_args()

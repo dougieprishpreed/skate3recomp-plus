@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <functional>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -1247,8 +1248,9 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_caster_trace, false, "Skate 3",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_stretch_guard_dump, false, "Skate 3",
                     "On a stretch veto, dump the full bone palette and probe "
-                    "verts to logs/stretch_*.txt (first 6 trips) for offline "
-                    "diagnosis of which rows are junk")
+                    "verts to logs/stretch_f<family>_<n>_<mesh>.txt (first 6 "
+                    "trips of each character family) for offline diagnosis "
+                    "of which rows are junk")
     .debug_only()
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_lm_dump, false, "Skate 3",
@@ -1416,6 +1418,17 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_postfx_log, false, "Skate 3",
                     "Log the game's post-effect chain: per-episode pass rows and "
                     "fetches, draw order and character copies (native-pfx-*), and "
                     "the 2D shader census (native-shader-seen)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_photo_sequence_log, false, "Skate 3",
+                    "Log the characters each frame draws for 30 s after a goal scene starts and while the "
+                    "photo flow is up (native-photo-seq: every copy of each character mesh with its root "
+                    "position). Diagnoses sequence shots (FREEZE_CMD 5 scenes: No Mugshots Please, round 432)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(skate3_native_render_scene_exact_ctx_pairing, true, "Skate 3",
+                    "Pair each deferred draw the sort-list dispatcher issues (sub_827FAEA8, one MeshContext per call) "
+                    "with the pending capture of that same MeshContext. Off: position / submit-order pairing only "
+                    "(same-mesh copies standing within 3 m of each other can take each other's draws: the "
+                    "sequence photo's exposures, round 435)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_capture_log, false, "Skate 3",
                     "Log scene-capture diagnostics: the per-second capture and "
@@ -6233,6 +6246,13 @@ uint32_t CaptureDynamicState(uint8_t* base, uint32_t ctx, bool world_path,
 // The game's particle pass (sub_82D9BEA0, hooked at the end of this file) is running on this thread: its
 // DrawVertices are the lionREC quad lists (CaptureParticleDraw).
 static thread_local bool t_particle_pass = false;
+// Round 435: the MeshContext the sort-list dispatcher (sub_827FAF50) is drawing on this thread: its per-entry draw
+// sub_827FAEA8(r3 = MeshContext*) runs once per single-pass entry and once per remaining pass of a multi-pass one,
+// and every draw it issues belongs to that context (hooked at the end of this file). 0 outside it.
+static thread_local uint32_t t_draw_list_ctx = 0;
+// Deferred skinned/rigid fixups paired by that exact context / by the older position and submit-order rules while
+// a list context was known (it matched no pending capture), for the photo sequence trace.
+static std::atomic<uint32_t> g_exact_ctx_pairs{0}, g_list_ctx_fallbacks{0}, g_exact_ctx_refused{0};
 
 uint32_t CaptureClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6,
                           uint32_t r7, uint32_t* out_key) {
@@ -8028,8 +8048,42 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   // jump, tripping the smoothing ring's discontinuity reset (the traffic
   // judder). The refresh entry is only retired by a perspective-bank
   // (z/main-pass) capture.
+  // Round 435 (No Mugshots Please, log 530): the sequence photo's exposures are same-mesh copies 1-5 m apart,
+  // each with its own MeshContext, and the GPU draws them in a different order from their capture. The position
+  // rule below (cached pose within 3 m, else submit order) gave one exposure's draw to another: a copy took a
+  // draw whose own capture had already resolved, and the exposure whose draw was taken lost that piece (the
+  // missing head part), while another piece appeared twice. The dispatcher names the context it is drawing, so a
+  // pending capture of exactly that context takes the draw; a resolved one keeps it (caster refresh only) and no
+  // other copy can.
+  auto exact = range.second;
+  if (t_draw_list_ctx != 0 && REXCVAR_GET(skate3_native_render_scene_exact_ctx_pairing)) {
+    for (auto it = range.first; it != range.second; ++it) {
+      if (it->second < g_frame_dynitems.size() && g_frame_dynitems[it->second].ctx == t_draw_list_ctx &&
+          (exact == range.second || g_frame_dynitems[it->second].pending)) {
+        exact = it;
+      }
+    }
+    if (exact == range.second) {
+      g_list_ctx_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   auto oldest = range.second;
-  for (auto it = range.first; it != range.second; ++it) {
+  bool caster_refresh = false;
+  if (exact != range.second) {
+    const DrawItem& e = g_frame_dynitems[exact->second];
+    if (e.pending) {
+      oldest = exact;
+    } else if (e.caster_bank && e.skinned &&
+               (!e.ropa || REXCVAR_GET(skate3_native_render_scene_caster_refresh_all))) {
+      oldest = exact;
+      caster_refresh = true;
+    } else {
+      g_exact_ctx_refused.fetch_add(1, std::memory_order_relaxed);
+      return;  // this context's capture is already resolved; the draw is nobody else's
+    }
+    g_exact_ctx_pairs.fetch_add(1, std::memory_order_relaxed);
+  }
+  for (auto it = range.first; exact == range.second && it != range.second; ++it) {
     if (it->second >= g_frame_dynitems.size() ||
         !g_frame_dynitems[it->second].pending) {
       continue;
@@ -8038,8 +8092,7 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
       oldest = it;
     }
   }
-  bool caster_refresh = false;
-  if (oldest == range.second) {
+  if (exact == range.second && oldest == range.second) {
     if (REXCVAR_GET(skate3_native_render_scene_caster_refresh_all)) {
       // Pick the refresh target by PALETTE IDENTITY, across every
       // caster-sourced skinned candidate, including skinned-published ROPA
@@ -8112,7 +8165,7 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   // few frames) matches this draw's bone 0. Instances with no known
   // position (first sight) keep FIFO; a draw matching none of the known
   // waiting instances, with no unknown one left, pairs with nobody.
-  if (!caster_refresh && oldest->second < g_frame_dynitems.size() &&
+  if (!caster_refresh && exact == range.second && oldest->second < g_frame_dynitems.size() &&
       g_frame_dynitems[oldest->second].skinned) {
     const uint32_t pb_id = BankPaletteBase(base, bank);
     if (pb_id != 0) {
@@ -8205,7 +8258,7 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   // stays the fallback for first-sight clones with no history. Movables stay
   // matchable: they drift well under the 0.5 m bound per frame and the cache
   // re-stamps on every resolved draw.
-  if (!caster_refresh && oldest->second < g_frame_dynitems.size() &&
+  if (!caster_refresh && exact == range.second && oldest->second < g_frame_dynitems.size() &&
       !g_frame_dynitems[oldest->second].skinned) {
     float w[16];
     if (!BankIsAuxPerspective(base, bank) && BankRigidWorld(base, bank, w)) {
@@ -8265,6 +8318,8 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
     probe.caster_bank = BankIsOrtho(base, bank);
     probe.pending = false;
     probe.dbg_src = 2;
+    probe.dbg_exact = exact != range.second;
+    probe.dbg_draw = static_cast<uint32_t>(g_draw_seq.load(std::memory_order_relaxed));
     d = std::move(probe);
     if (d.char_family != 0 && g_frame_char_refresh.size() < 256) {
       g_frame_char_refresh.emplace(key, oldest->second);
@@ -8327,6 +8382,8 @@ void OnDrawDone(uint8_t* base, uint32_t func, uint32_t r4, uint32_t r5, uint32_t
   }
   d.pending = false;
   d.dbg_src = 2;
+  d.dbg_exact = exact != range.second;
+  d.dbg_draw = static_cast<uint32_t>(g_draw_seq.load(std::memory_order_relaxed));
   if (d.char_family != 0 && g_frame_char_refresh.size() < 256) {
     g_frame_char_refresh.emplace(key, oldest->second);
   }
@@ -8413,6 +8470,32 @@ void QuatSlerp(const float a[4], const float b_in[4], float t, float out[4]) {
   }
   const float inv = n2 > 1e-12f ? 1.0f / std::sqrt(n2) : 1.0f;
   for (int i = 0; i < 4; ++i) out[i] *= inv;
+}
+
+// Camera world position from a guest view matrix (row-vector convention: rows 0..2 the rotation, row 3 the
+// translation t): the point the view maps to the origin, c = -t * R^-1. The exact inverse, not -t * R^T: the ICE
+// camera shake (Skate 3 sub_828F2410 = Skate 2 8283B8F0, the same code) builds its rotation from a quaternion
+// whose w is sqrt(1 - |v|) instead of sqrt(1 - |v|^2), so a shaken camera's rotation is a few tenths of a percent
+// off orthonormal. The game draws with that view as it is (camera exactly at the authored eye); -t * R^T put it
+// off by the error times the distance from the world origin (round 413, log 502: Gonz Gap's WalkForward intro
+// 2.7 km out 5-8 m, Girl S.K.A.T.E.'s 3-4.5 m into a wall), and the smoothing rebuilt the view there. Costs a
+// 3x3 determinant (~30 flops) per call. A singular rotation keeps the transpose.
+void CameraPosFromView(const float v[16], float c[3]) {
+  const double m00 = v[0], m01 = v[1], m02 = v[2], m10 = v[4], m11 = v[5], m12 = v[6], m20 = v[8],
+               m21 = v[9], m22 = v[10];
+  const double c00 = m11 * m22 - m12 * m21, c01 = m12 * m20 - m10 * m22, c02 = m10 * m21 - m11 * m20;
+  const double det = m00 * c00 + m01 * c01 + m02 * c02;
+  if (!(std::fabs(det) > 1e-9)) {
+    for (int j = 0; j < 3; ++j) c[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+    return;
+  }
+  const double inv[3][3] = {
+      {c00 / det, (m02 * m21 - m01 * m22) / det, (m01 * m12 - m02 * m11) / det},
+      {c01 / det, (m00 * m22 - m02 * m20) / det, (m02 * m10 - m00 * m12) / det},
+      {c02 / det, (m01 * m20 - m00 * m21) / det, (m00 * m11 - m01 * m10) / det}};
+  for (int k = 0; k < 3; ++k) {
+    c[k] = float(-(v[12] * inv[0][k] + v[13] * inv[1][k] + v[14] * inv[2][k]));
+  }
 }
 
 struct CamPose {
@@ -9034,11 +9117,9 @@ bool UpdateFreecam(FrameScene& scene, const float cam_view[16], double now) {
     const float f0[3] = {cam_view[2], cam_view[6], cam_view[10]};
     fc.yaw = std::atan2(double(f0[0]), double(f0[2]));
     fc.pitch = std::asin(std::clamp(double(f0[1]), -1.0, 1.0));
-    for (int j = 0; j < 3; ++j) {
-      fc.pos[j] = -(cam_view[12] * cam_view[j * 4 + 0] +
-                    cam_view[13] * cam_view[j * 4 + 1] +
-                    cam_view[14] * cam_view[j * 4 + 2]);
-    }
+    float pos0[3];
+    CameraPosFromView(cam_view, pos0);
+    for (int j = 0; j < 3; ++j) fc.pos[j] = pos0[j];
     // Right candidate cross(world_up, forward) = (f.z, 0, -f.x): its sign
     // against the live right column fixes the basis handedness.
     fc.sign_right = f0[2] * cam_view[0] - f0[0] * cam_view[8] >= 0.0f ? 1.0f : -1.0f;
@@ -9506,9 +9587,7 @@ bool SmoothCamera(const float view[16], const float proj[16], const float raw_vp
     CamPose p;
     p.t = t;
     QuatFromView(v, p.q);
-    for (int j = 0; j < 3; ++j) {
-      p.c[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
-    }
+    CameraPosFromView(v, p.c);
     return p;
   };
 
@@ -11859,12 +11938,22 @@ void DumpNsvSubmissions(uint8_t* base, const SubmitRecord* records, size_t count
 constexpr int32_t kCameraTraceFrames = 90;
 std::atomic<int32_t> g_camera_trace_frames{0};
 std::atomic<uint32_t> g_camera_trace_scene{0};
+// Round 411/412: a Skate 2 scene is also traced through its whole length (every 10th frame, at most 60 s) against
+// Skate 3's ICE camera update for it (world_loading::Skate2SceneCameraStages) and its sampled keys; the trace ends
+// 60 frames after that camera stops being updated.
+constexpr int32_t kSkate2CameraTraceFrames = 3600;
+std::atomic<int32_t> g_skate2_camera_trace_frames{0};
+// Round 432: frames left of the sequence-photo character trace (skate3_native_photo_sequence_log), 30 s per scene.
+constexpr int32_t kSequenceTraceFrames = 1800;
+std::atomic<int32_t> g_sequence_trace_frames{0};
 }  // namespace
 
 void TraceCutsceneCamera(uint32_t scene_id) {
   g_hair_trace_reset.store(true, std::memory_order_relaxed);
   g_camera_trace_scene.store(scene_id, std::memory_order_relaxed);
   g_camera_trace_frames.store(kCameraTraceFrames, std::memory_order_relaxed);
+  g_skate2_camera_trace_frames.store(kSkate2CameraTraceFrames, std::memory_order_relaxed);
+  g_sequence_trace_frames.store(kSequenceTraceFrames, std::memory_order_relaxed);
 }
 
 void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
@@ -12061,7 +12150,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     float v[16];
     for (int k = 0; k < 16; ++k) v[k] = LoadGuestF32(base, cam + uint32_t(k) * 4);
     float pos[3];
-    for (int j = 0; j < 3; ++j) pos[j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+    CameraPosFromView(v, pos);
     const float m00 = LoadGuestF32(base, cam + 0x60), m11 = LoadGuestF32(base, cam + 0x60 + 5 * 4);
     view_trace += fmt::format(" [view {:08X} cam {:08X} pos ({:.1f}, {:.1f}, {:.1f}) w {:.2f} aspect {:.2f}]", r.c,
                               cam, pos[0], pos[1], pos[2], LoadGuestF32(base, cam + 0x60 + 11 * 4),
@@ -13089,18 +13178,14 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
   }
   // Camera position from the view matrix (+0x20, row-vector convention):
-  // cam = -t * R^T.
+  // cam = -t * R^-1 (CameraPosFromView: a shaken camera's R is not orthonormal).
   float cam_view[16];
   for (int i = 0; i < 16; ++i) {
     cam_view[i] = LoadGuestF32(base, viewcam + 0x20 + i * 4);
   }
   const double cam_view_t =
       std::chrono::duration<double>(PerfClock::now().time_since_epoch()).count();
-  for (int j = 0; j < 3; ++j) {
-    scene.cam_pos[j] =
-        -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-          cam_view[14] * cam_view[j * 4 + 2]);
-  }
+  CameraPosFromView(cam_view, scene.cam_pos);
   skate3::actor_history::Camera(scene, cam_view, cam_view_t);
   // The game's projection uses a negative x scale which already yields
   // correct D3D NDC orientation; use the view*proj matrix as captured.
@@ -13630,10 +13715,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
     }
     if (n < 12 || n % 6 == 0) {
       float guest_pos[3];
-      for (int j = 0; j < 3; ++j) {
-        guest_pos[j] = -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-                         cam_view[14] * cam_view[j * 4 + 2]);
-      }
+      CameraPosFromView(cam_view, guest_pos);
       REXLOG_INFO(
           "native-scene: cutscene {:08X} camera frame {}: guest pos ({:.2f}, {:.2f}, {:.2f}) forward "
           "({:.2f}, {:.2f}, {:.2f}) up ({:.2f}, {:.2f}, {:.2f}); drawn pos ({:.2f}, {:.2f}, {:.2f}){} "
@@ -13642,6 +13724,73 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
           guest_pos[2], cam_view[2], cam_view[6], cam_view[10], cam_view[1], cam_view[5], cam_view[9],
           scene.cam_pos[0], scene.cam_pos[1], scene.cam_pos[2], retime_entities ? " smoothed" : "",
           viewcam, LoadGuestF32(base, viewcam + 0x60), LoadGuestF32(base, viewcam + 0x60 + 5 * 4));
+    }
+  }
+  // Round 411/412 (user: intro camera movement weird in several goals; logs 500/501, Gonz Gap: the drawn camera
+  // 6 m from the eye the scene sampled, 5 m above the ground, drifting +z where the eye moves -z): every 10th
+  // frame, the drawn camera against Skate 3's ICE camera update stages for the scene (built from the keys, after
+  // the shake, after the collision avoidance: ICE axes, shown as world (1, 2, 0), the order the lens path hands
+  // them on) and the keys it last sampled. A drawn camera equal to 'final' puts the cause before or in the
+  // update; one that is not puts it after (the camera manager). Round 411 stopped at the first repeat of the
+  // key count, which only changes at a key fetch (log 501: frame 0 only); now it ends 60 frames after the
+  // scene's camera stops being updated.
+  if (const int32_t left = g_skate2_camera_trace_frames.load(std::memory_order_relaxed); left > 0) {
+    g_skate2_camera_trace_frames.store(left - 1, std::memory_order_relaxed);
+    const int32_t n = kSkate2CameraTraceFrames - left;
+    static uint32_t s_last_calls = 0;
+    static int32_t s_idle_frames = 0;
+    if (n == 0) s_last_calls = 0, s_idle_frames = 0;
+    const uint32_t traced = g_camera_trace_scene.load(std::memory_order_relaxed);
+    skate3::world_loading::Skate2IceCameraStages st;
+    const bool staged = skate3::world_loading::Skate2SceneCameraStages(traced, st);
+    if (staged && st.calls != s_last_calls) {
+      s_last_calls = st.calls;
+      s_idle_frames = 0;
+    } else if (s_last_calls && ++s_idle_frames > 60) {
+      g_skate2_camera_trace_frames.store(0, std::memory_order_relaxed);  // the scene's camera stopped
+    }
+    float eye[3] = {}, look[3] = {}, shake[2] = {};
+    uint32_t samples = 0;
+    if (n % 10 == 0 && staged && s_idle_frames == 0) {
+      skate3::world_loading::Skate2SceneCameraSample(traced, eye, look, shake, samples);
+      // Round 413: drawn = the exact camera position (CameraPosFromView); the old transpose read and the view
+      // rotation's departure from orthonormal (max |R R^T - I|) follow the trace, and 'shown' is the camera the
+      // frame is drawn from (after the smoothing).
+      float pos[3], transposed[3];
+      CameraPosFromView(cam_view, pos);
+      for (int j = 0; j < 3; ++j)
+        transposed[j] = -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
+                          cam_view[14] * cam_view[j * 4 + 2]);
+      float skew = 0.0f;
+      for (int r = 0; r < 3; ++r) {
+        for (int s = 0; s < 3; ++s) {
+          const float dot = cam_view[r * 4] * cam_view[s * 4] + cam_view[r * 4 + 1] * cam_view[s * 4 + 1] +
+                            cam_view[r * 4 + 2] * cam_view[s * 4 + 2];
+          skew = std::max(skew, std::fabs(dot - (r == s ? 1.0f : 0.0f)));
+        }
+      }
+      const auto row = [](const float* m, int r) {
+        return std::array<float, 3>{m[r * 4 + 1], m[r * 4 + 2], m[r * 4 + 0]};
+      };
+      const auto built_p = row(st.built, 3), built_f = row(st.built, 0);
+      const auto shaken_p = row(st.shaken, 3), shaken_f = row(st.shaken, 0);
+      const auto final_p = row(st.final_matrix, 3), final_f = row(st.final_matrix, 0),
+                 final_u = row(st.final_matrix, 1);
+      const float off[3] = {pos[0] - final_p[0], pos[1] - final_p[1], pos[2] - final_p[2]};
+      REXLOG_INFO(
+          "native-scene: Skate 2 scene {:08X} frame {} (ICE updates {}): drawn ({:.2f}, {:.2f}, {:.2f}) fwd ({:.2f}, "
+          "{:.2f}, {:.2f}) up ({:.2f}, {:.2f}, {:.2f}) | built ({:.2f}, {:.2f}, {:.2f}) fwd ({:.2f}, {:.2f}, {:.2f}) | "
+          "shaken ({:.2f}, {:.2f}, {:.2f}) fwd ({:.2f}, {:.2f}, {:.2f}) | final ({:.2f}, {:.2f}, {:.2f}) fwd ({:.2f}, "
+          "{:.2f}, {:.2f}) r1 ({:.2f}, {:.2f}, {:.2f}) | drawn - final ({:+.2f}, {:+.2f}, {:+.2f}) | builder eye "
+          "({:.2f}, {:.2f}, {:.2f}) look ({:.2f}, {:.2f}, {:.2f}) | keys eye ({:.2f}, {:.2f}, {:.2f}), shake {:.3f} / "
+          "{:.3f} | shown ({:.2f}, {:.2f}, {:.2f}) | transpose read ({:.2f}, {:.2f}, {:.2f}), skew {:.5f}",
+          traced, n, st.calls, pos[0], pos[1], pos[2], cam_view[2], cam_view[6], cam_view[10], cam_view[1],
+          cam_view[5], cam_view[9], built_p[0], built_p[1], built_p[2], built_f[0], built_f[1], built_f[2],
+          shaken_p[0], shaken_p[1], shaken_p[2], shaken_f[0], shaken_f[1], shaken_f[2], final_p[0], final_p[1],
+          final_p[2], final_f[0], final_f[1], final_f[2], final_u[0], final_u[1], final_u[2], off[0], off[1],
+          off[2], st.eye[0], st.eye[1], st.eye[2], st.look[0], st.look[1], st.look[2], eye[0], eye[1], eye[2],
+          shake[0], shake[1], scene.cam_pos[0], scene.cam_pos[1], scene.cam_pos[2], transposed[0], transposed[1],
+          transposed[2], skew);
     }
   }
 
@@ -14060,11 +14209,7 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         for (int i = 0; i < 16; ++i) {
           g_synpan_proj0[i] = LoadGuestF32(base, viewcam + 0x60 + i * 4);
         }
-        for (int j = 0; j < 3; ++j) {
-          g_synpan_c0[j] =
-              -(cam_view[12] * cam_view[j * 4 + 0] + cam_view[13] * cam_view[j * 4 + 1] +
-                cam_view[14] * cam_view[j * 4 + 2]);
-        }
+        CameraPosFromView(cam_view, g_synpan_c0);
         g_synpan_t0 = syn_now;
         g_synpan_step_phase = 0.0;
         g_synpan_ema_dt = 0.0;
@@ -14453,6 +14598,74 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       }
     }
   }
+  // Round 432 (user, log 526: No Mugshots Please's Kill It photo showed several copies of the skater, then
+  // glitched; the editor's model kept jumping back and forth): Skate 2's m_1a_05 photo scenes key FREEZE_CMD 5,
+  // the sequence shot (Skate 3's photo_generic_seq_* key the same; single shots key 4). Every 20th frame for
+  // 30 s after a goal scene starts and while the photo flow is up: each character mesh the frame draws, with
+  // every copy's context, entity and root position, so a run shows how the game draws a sequence's copies.
+  {
+    const int32_t seq_left = g_sequence_trace_frames.load(std::memory_order_relaxed);
+    if (seq_left > 0) {
+      g_sequence_trace_frames.store(seq_left - 1, std::memory_order_relaxed);
+    }
+    const bool seq_flow = g_photo_flow_frame.load(std::memory_order_relaxed);
+    // Round 434 (log 529): goal-start traces used up the 400 lines; the photo flow has 200 of its own.
+    static int s_seq_lines = 0, s_flow_lines = 0;
+    if ((seq_left > 0 || seq_flow) && g_guest_frame % 20 == 0 &&
+        (seq_flow ? s_flow_lines < 200 : s_seq_lines < 400) && REXCVAR_GET(skate3_native_photo_sequence_log)) {
+      ++(seq_flow ? s_flow_lines : s_seq_lines);
+      std::unordered_map<uint32_t, int> per_mesh;
+      for (const DrawItem& it : scene.items) {
+        if (it.char_family != 0) ++per_mesh[it.mesh];
+      }
+      // Round 434 (log 529 listed only the first copy of each mesh within its 1800 characters): every copy, grouped
+      // by mesh (most copies first): its context, entity, source, the GPU draw a deferred capture paired it with
+      // (relative to the first copy's), a checksum of its palette and its root, so a run shows whether each
+      // exposure keeps its own pose from frame to frame or the copies trade poses.
+      std::vector<std::pair<int, uint32_t>> order;
+      for (const auto& [mesh, n] : per_mesh)
+        if (n >= 2) order.emplace_back(n, mesh);
+      std::sort(order.begin(), order.end(), std::greater<>());
+      std::string copies;
+      int listed = 0;
+      for (const auto& [n, mesh] : order) {
+        if (copies.size() > 16000) break;
+        copies += fmt::format(" {{{:08X} x{}:", mesh, n);
+        uint32_t first_draw = 0;
+        for (const DrawItem& it : scene.items) {
+          if (it.char_family == 0 || it.mesh != mesh) continue;
+          if (first_draw == 0) first_draw = it.dbg_draw;
+          uint32_t pose = 2166136261u;
+          for (const float f : it.bones) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            pose = (pose ^ u) * 16777619u;
+          }
+          char b[160];
+          std::snprintf(b, sizeof(b), " [ctx=%08X ent=%08X src=%d%s draw=%+d pose=%04X at=(%.2f,%.2f,%.2f)]", it.ctx,
+                        it.lw_entity, int(it.dbg_src), it.dbg_exact ? "x" : "",
+                        it.dbg_draw ? int(it.dbg_draw - first_draw) : -9999,
+                        (pose ^ (pose >> 16)) & 0xFFFFu, it.bones.size() >= 12 ? it.bones[3] : it.world[12],
+                        it.bones.size() >= 12 ? it.bones[7] : it.world[13],
+                        it.bones.size() >= 12 ? it.bones[11] : it.world[14]);
+          copies += b;
+          ++listed;
+        }
+        copies += " }";
+      }
+      int char_items = 0;
+      for (const auto& [mesh, n] : per_mesh) char_items += n;
+      // Round 435: deferred fixups over the last 20 frames paired by the dispatcher's exact context ('x' on a
+      // copy's source), refused (that context already resolved), and left to the position / submit-order rules
+      // while a list context was known.
+      REXLOG_INFO("native-photo-seq: frame={} scene {:08X} trace left {} photo flow {} editor {} char items {} "
+                  "meshes {} with copies {} (exact-context pairs {}, refused {}, unmatched {}):{}",
+                  g_guest_frame, g_camera_trace_scene.load(std::memory_order_relaxed), seq_left, seq_flow,
+                  pfx_editor, char_items, per_mesh.size(), listed, g_exact_ctx_pairs.exchange(0),
+                  g_exact_ctx_refused.exchange(0), g_list_ctx_fallbacks.exchange(0),
+                  copies.empty() ? std::string(" none") : copies);
+    }
+  }
   if (pfx_editor || pfx_gameplay) {
     const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                PerfClock::now().time_since_epoch())
@@ -14637,12 +14850,21 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
             probe.fp == item.fingerprint ? 1 : 0, item.bones[3],
             item.bones[7], item.bones[11]);
       }
-      if (ln < 6 && REXCVAR_GET(skate3_native_render_scene_stretch_guard_dump)) {
+      // Dump quota per character family (round 428: the select screen's fam 3
+      // vetoes used up a global 6 before a Hall of Meat hand, fam 8, could
+      // write one).
+      static std::atomic<uint32_t> s_stretch_dumped[256];
+      const uint32_t dn =
+          REXCVAR_GET(skate3_native_render_scene_stretch_guard_dump)
+              ? s_stretch_dumped[item.char_family].fetch_add(
+                    1, std::memory_order_relaxed)
+              : 6u;
+      if (dn < 6) {
         // Full palette + probe dump for offline diagnosis (which rows are
         // junk, which bones the stretched samples weight to).
         char path[128];
-        std::snprintf(path, sizeof(path), "logs/stretch_%u_%08X.txt", ln,
-                      item.mesh);
+        std::snprintf(path, sizeof(path), "logs/stretch_f%u_%u_%08X.txt",
+                      unsigned(item.char_family), dn, item.mesh);
         if (FILE* f = std::fopen(path, "wb")) {
           std::fprintf(f,
                        "mesh=%08X fam=%u ropa=%d src=%u caster=%d spread=%f "
@@ -15010,4 +15232,15 @@ extern "C" REX_FUNC(sub_82D9BEA0) {
   ns::t_particle_pass = true;
   __imp__sub_82D9BEA0(ctx, base);
   ns::t_particle_pass = outer;
+}
+
+// Round 435: the sort-list dispatcher's per-entry draw, sub_827FAEA8(r3 = MeshContext*, r4 = its effect's +100),
+// called by sub_827FAF50 for each entry it draws (r31 = the entry's MeshContext; multi-pass entries once per
+// remaining pass). Marks this thread with the context so OnDrawDone pairs the draws with that exact capture.
+extern "C" REX_FUNC(sub_827FAEA8) {
+  namespace ns = skate3::native_scene;
+  const uint32_t outer = ns::t_draw_list_ctx;
+  ns::t_draw_list_ctx = ctx.r3.u32;
+  __imp__sub_827FAEA8(ctx, base);
+  ns::t_draw_list_ctx = outer;
 }

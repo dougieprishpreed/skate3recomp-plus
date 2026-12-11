@@ -237,6 +237,51 @@ def run_scenarios(scene_text, work):
     return out
 
 
+SKEW_DRIVER = r'''
+// Round 413 (logs 500-502: Skate 2 intros with the WalkForward shake drawn metres off): the ICE shake builds its
+// rotation from a quaternion with w = sqrt(1 - |v|) (Skate 3 sub_828F2410 = Skate 2 8283B8F0), so the view the game
+// draws with is not orthonormal. The camera position read from it must still be the eye the view maps to the origin.
+int main() {
+  const double a = 0.078, w = std::sqrt(1.0 - a);  // ~8.6 deg of WalkForward pitch, as in log 502
+  const double S[3][3] = {{1, 0, 0}, {0, 1 - 2 * a * a, 2 * w * a}, {0, -2 * w * a, 1 - 2 * a * a}};
+  const double yaw = 1.2, cs = std::cos(yaw), sn = std::sin(yaw);
+  const double Y[3][3] = {{cs, 0, -sn}, {0, 1, 0}, {sn, 0, cs}};
+  const float eye[3] = {-217.81f, -60.45f, 2709.33f};  // Gonz Gap's intro camera, 2.7 km from the origin
+  float view[16] = {};
+  for (int r = 0; r < 3; ++r)
+    for (int k = 0; k < 3; ++k) view[r * 4 + k] = float(S[r][0] * Y[0][k] + S[r][1] * Y[1][k] + S[r][2] * Y[2][k]);
+  for (int k = 0; k < 3; ++k)
+    view[12 + k] = -(eye[0] * view[0 * 4 + k] + eye[1] * view[1 * 4 + k] + eye[2] * view[2 * 4 + k]);
+  view[15] = 1;
+  float c[3], transposed[3];
+  CameraPosFromView(view, c);
+  for (int j = 0; j < 3; ++j)
+    transposed[j] = -(view[12] * view[j * 4 + 0] + view[13] * view[j * 4 + 1] + view[14] * view[j * 4 + 2]);
+  double exact = 0, old = 0;
+  for (int j = 0; j < 3; ++j) {
+    exact += double(c[j] - eye[j]) * (c[j] - eye[j]);
+    old += double(transposed[j] - eye[j]) * (transposed[j] - eye[j]);
+  }
+  std::printf("%.6f %.6f\n", std::sqrt(exact), std::sqrt(old));
+  return 0;
+}
+'''
+
+
+def camera_position_errors(scene_text, work):
+    """(exact read error, transpose read error) in metres for a shaken Skate 2 intro view 2.7 km out."""
+    compiler = os.environ.get('CXX') or shutil.which('clang++-20') or shutil.which('clang++') or shutil.which('c++')
+    if not compiler:
+        raise RuntimeError('Install the build compiler before the camera smoothing check')
+    helpers = section(scene_text, '// Standard 3x3 <-> quaternion pair', '// Shared playback clock')
+    source = work / 'camera_position.cpp'
+    source.write_text(PRELUDE + helpers + SKEW_DRIVER, encoding='utf8')
+    binary = work / ('camera_position.exe' if os.name == 'nt' else 'camera_position')
+    subprocess.run([compiler, '-std=c++20', '-O2', '-I', str(ROOT / 'src'), str(source), '-o', str(binary)], check=True)
+    exact, old = subprocess.run([str(binary)], capture_output=True, text=True, check=True).stdout.split()
+    return float(exact), float(old)
+
+
 def largest_difference(a, b):
     return max(sum((p - q) ** 2 for p, q in zip(ra[1], rb[1])) ** .5 for ra, rb in zip(a, b))
 
@@ -245,6 +290,16 @@ OUTLIER, RING_JUMP, RING_TURN = 512, 16, 32
 
 
 class CameraSmoothingTest(unittest.TestCase):
+    def test_skewed_view_position(self):
+        with tempfile.TemporaryDirectory(prefix="camera position user's ") as temp:
+            exact, old = camera_position_errors((ROOT / 'src/skate3_native_scene.cpp').read_text(encoding='utf8'),
+                                                Path(temp))
+        # The exact inverse finds the eye (float rounding at 2.7 km: millimetres); the transpose read was metres off.
+        self.assertLess(exact, 0.01, exact)
+        self.assertGreater(old, 1.0, old)
+        print(f'PASS camera position: a shaken view 2.7 km out reads {exact * 1000:.1f} mm from the eye '
+              f'(the transpose read: {old:.2f} m)')
+
     def test_stray_camera_samples(self):
         with tempfile.TemporaryDirectory(prefix="camera smoothing user's ") as temp:
             runs = run_scenarios((ROOT / 'src/skate3_native_scene.cpp').read_text(encoding='utf8'), Path(temp))

@@ -480,6 +480,63 @@ def skate3_channel_layout(obj: bytes):
     return bytes(out), len(out) - len(obj)
 
 
+def scene_eye(obj: bytes):
+    """The first key of an ICE object's EYE_X / EYE_Y / EYE_Z channels in game axes, or None when it keys no eye.
+    Scene axes are Z-up: game (x, y, z) = scene (Y, Z, X) (Skate 2's photo_out_m_1a_05_photo_rail eye
+    (-518.4, 1674.2, 102.3) against its HighlightDefinition position (1670.4, 103.1, -521.5))."""
+    obj, _ = skate3_channel_layout(obj)
+    at, blocks = ice_channel_blocks(obj)
+    eye = {}
+    for name, size in blocks:
+        if name in ('EYE_X', 'EYE_Y', 'EYE_Z') and size:
+            eye[name] = struct.unpack_from('<f', obj, at)[0]
+        at += size
+    if len(eye) != 3:
+        return None
+    return eye['EYE_Y'], eye['EYE_Z'], eye['EYE_X']
+
+
+# FREEZE_CMD key values of a photo reel scene's flashes (Skate 2's ice_000.bin; Skate 3's photo_generic_* key the
+# same): 4 a single shot, 5 one exposure of a sequence shot (the skater frozen several times in one picture).
+FREEZE_SINGLE_SHOT, FREEZE_SEQUENCE_SHOT = 4, 5
+
+
+def freeze_commands(obj: bytes):
+    """The FREEZE_CMD key values of an ICE object in Skate 3's channel layout (4 bits a key, high nibble first:
+    Skate 2's photo_out_m_2e_05_tm_burnett 05 55 .. reads 0 then eight 4s, photo_out_m_1a_05_photo_rail eight 5s)."""
+    at, blocks = ice_channel_blocks(obj)
+    keys = struct.unpack_from('<HH', obj, ICE_OBJECT_AT + 20 + 4 * 34)[0]
+    for name, size in blocks:
+        if name == 'FREEZE_CMD':
+            return [(obj[at + i // 2] >> (0 if i & 1 else 4)) & 0xF for i in range(keys)] if size else []
+        at += size
+    return []
+
+
+def single_shots(obj: bytes):
+    """(object, keys changed): an ICE object (Skate 3's channel layout) whose sequence-shot flashes
+    (FREEZE_SEQUENCE_SHOT) become single shots, every other byte unchanged. Round 436 (user, log 531: No Mugshots
+    Please's sequence photo still showed disconnected body parts glitching across the exposures, and no cover):
+    the native renderer cannot hold a sequence shot's frozen copies of the skater apart (rounds 432-435), so the
+    user chose Skate 2's same camera and timing with eight single shots, the photo ending every other photo has
+    (No Mugshots Please showed its magazine cover with a single shot, round 431)."""
+    at, blocks = ice_channel_blocks(obj)
+    keys = struct.unpack_from('<HH', obj, ICE_OBJECT_AT + 20 + 4 * 34)[0]
+    for name, size in blocks:
+        if name == 'FREEZE_CMD':
+            break
+        at += size
+    else:
+        return obj, 0
+    out, changed = bytearray(obj), 0
+    for i in range(keys if size else 0):
+        shift = 0 if i & 1 else 4
+        if (out[at + i // 2] >> shift) & 0xF == FREEZE_SEQUENCE_SHOT:
+            out[at + i // 2] = (out[at + i // 2] & ~(0xF << shift) & 0xFF) | (FREEZE_SINGLE_SHOT << shift)
+            changed += 1
+    return bytes(out), changed
+
+
 def odd_anims(scene_assets):
     """Animation paths of a merged scene's assets that port_asset left in place (outside scene/anim/)."""
     paths = [asset_field(a, ASSET_PATH_AT, ASSET_PATH_SIZE) for a in scene_assets]
@@ -487,7 +544,7 @@ def odd_anims(scene_assets):
 
 
 def merge(native_scene: bytes, native_ice: bytes, s2_scene: bytes, s2_ice: bytes, names, renamed=None,
-          recipes=None):
+          recipes=None, single=()):
     """Native scene table and ICE plus the named Skate 2 scenes, appended.
 
     renamed {name: new name}: scenes Skate 3 still ships under the Skate 2 name and id, but with
@@ -495,6 +552,9 @@ def merge(native_scene: bytes, native_ice: bytes, s2_scene: bytes, s2_ice: bytes
     intro crashed in the animation database, sub_82D19DE8, on the stub). Skate 3's own copy of the
     record and ICE object (Skate 3's format) is appended under the new name and its name's id
     (scene_name_id).
+
+    single: names of appended scenes whose sequence-shot flashes play as single shots (single_shots); a
+    renamed one's copy (Skate 3's object) too.
 
     Every appended scene's assets go through port_asset (animation files renamed RENAMED_PREFIX,
     female skater copies, actors retyped to the recipe kind Skate 3 ships); the caller ships Skate 2's
@@ -566,10 +626,14 @@ def merge(native_scene: bytes, native_ice: bytes, s2_scene: bytes, s2_ice: bytes
             records.append(bytes(new))
             copy = bytearray(obj)
             struct.pack_into('<I', copy, 8, sid)
+            shots = 0
+            if name in single:
+                copy, shots = single_shots(bytes(copy))
             next(b for b in blocks if b[0] == kind)[1].append(bytes(copy))
             added.append(new_name)
             report[new_name] = dict(id=f'{sid:08X}', type=scene_type(rec), block=f'{kind:08X}',
                                     object_bytes=len(obj), renamed_from=name, native_id=f'{scene_id(rec):08X}',
+                                    single_shots=shots,
                                     anim_sources=sources, asset_notes=notes,
                                     anim_actors={p: actors[p] for p in sources},
                                     odd_anims=odd_anims(scene_assets),
@@ -603,11 +667,14 @@ def merge(native_scene: bytes, native_ice: bytes, s2_scene: bytes, s2_ice: bytes
         if target is None:
             raise ValueError(f'{name}: no native ICE block {kind:#x}')
         ported, inserted = skate3_channel_layout(obj)
+        shots = 0
+        if name in single:
+            ported, shots = single_shots(ported)
         target[1].append(restamp(ported, s2_stamp, stamp))
         added.append(name)
         report[name] = dict(id=f'{sid:08X}', type=new[4], block=f'{kind:08X}',
                             **({'retyped_from': retyped_from} if retyped_from else {}),
-                            object_bytes=len(ported), channel_bytes_added=inserted,
+                            object_bytes=len(ported), channel_bytes_added=inserted, single_shots=shots,
                             header_16=f'{struct.unpack_from("<I", obj, 16)[0]:08X}',
                             stamp=f'{s2_stamp:08X}->{stamp:08X}', anim_sources=sources, asset_notes=notes,
                             anim_actors={p: actors[p] for p in sources},

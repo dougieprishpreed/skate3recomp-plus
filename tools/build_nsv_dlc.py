@@ -56,6 +56,7 @@ import math
 import shutil
 import struct
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -235,6 +236,16 @@ PED_SOLE_TOLERANCE = 0.0015
 PED_FOOT_BONES = frozenset({'leftfoot', 'lefttoebase', 'rightfoot', 'righttoebase'})
 # Peds carry no board: each gets an ambient skater's SkateBoard comp (recipe bytes + model files), in turn.
 PED_BOARDS = tuple(f'ai_skater_{i:02d}' for i in range(1, 10))
+# Hall of Meat hands (round 428; user, playing a ped: broken bones "sometimes glitch", orange shards stretched).
+# The HoM bones (character.default_hom, dem_bones_hom) take the skater's pose rows by bone name (the HoM entity:
+# sub_82782178 -> sub_827A53A0 looks each name up in the marquee rig, sub_827A52C8 copies the rows). The pros'
+# Arm models name all 40 hand and forearm bones the Bones_Hand / Bones_Forearm pieces use; a ped's whole-body
+# Rostral lacks 12 a side (Index3, Middle1-3, Ring3, Pinky1-3, Thumb2-3, InHandRing, InHandPinky), and a bone no
+# part of the character names gives the HoM a row that is not its pose: a broken hand stretched 2.2-2.7 m (log 518,
+# vetoed only on the 19-bone hand piece; the 6-bone forearm pieces are below the veto's 12). Each ped gets an
+# ambient skater's Arm comp as a carrier of those bones, as the pros have one: the same inverse binds as the HoM
+# pieces and the rig source, its indices zeroed (rx2_bones.zero_indices) so it draws nothing.
+PED_ARM_DONOR = 'ai_skater_01'
 # PED_IDS (round 383c): every packaged ped model file is a copy (of a living-world ped's or a donor board's), and
 # two loaded files exporting the same ids share the game's records (the select screen crashed on Teen 1 straight
 # after Skater Girl 3: same donor board). Like retail's *_prop copies, each copy gets fresh ids: file name (arena
@@ -365,6 +376,32 @@ def ped_marquee_files(game_data, lw_root=None):
         boards.append((comp[0], [(a, mq_payload(f'data/content/marquee/model/{donor}/SkateBoard/0x{a:016x}.rx2'))
                                  for a in comp[0].arenas]))
 
+    # The hidden Arm carrier (PED_ARM_DONOR): every bone a dem_bones_hom piece's palette uses must be named by some
+    # part of each ped (checked per ped below), with the HoM pieces' own inverse binds.
+    hom_binds = {}
+    for path in sorted(mq_stored):
+        if path.startswith('data/content/marquee/model/dem_bones_hom/') and path.endswith('.rx2'):
+            hom = rx2_bones.bones(mq_payload(path))
+            for slots in rx2_bones.palettes(mq_payload(path)):
+                for slot in slots:
+                    hom_binds.setdefault(hom[slot][0].lower(), hom[slot][1])
+    if not hom_binds:
+        raise ValueError('marquee.big: no dem_bones_hom models')
+    arm = [c for c in marquee_recipe.parse(mq_payload(f'data/content/recipe/marquee/{PED_ARM_DONOR}.recipe')).comps
+           if c.name == 'Arm']
+    if len(arm) != 1:
+        raise ValueError(f'{PED_ARM_DONOR}: {len(arm)} Arm comps')
+    arm = arm[0]
+    arm_files = []
+    for a in arm.arenas:
+        data = rx2_bones.zero_indices(mq_payload(f'data/content/marquee/model/{PED_ARM_DONOR}/Arm/0x{a:016x}.rx2'))
+        named = {b.lower(): m for b, m in rx2_bones.bones(data)}
+        wrong = [b for b, m in named.items() if b in hom_binds and max(abs(x - y) for x, y in zip(
+            struct.unpack('>16f', m), struct.unpack('>16f', hom_binds[b]))) > 1e-4]
+        if wrong:
+            raise ValueError(f'{PED_ARM_DONOR} Arm 0x{a:016x}: inverse binds of {wrong} differ from the HoM pieces')
+        arm_files.append((a, data))
+
     # Sources: (key prefix, {name: recipe bytes}, model file lookup, texture file lookup).
     sources = []
     prefix = 'data/content/recipe/livingworld/'
@@ -393,14 +430,17 @@ def ped_marquee_files(game_data, lw_root=None):
             continue
         name = key_prefix + source_name
         recipe = marquee_recipe.derive(recipes[source_name](), PED_PREFIX + name, (), strict=not key_prefix)
-        if any(c.name == 'SkateBoard' for c in recipe.comps):
-            raise ValueError(f'{name}: the ped recipe has a SkateBoard comp already')
+        if any(c.name in ('SkateBoard', 'Arm') for c in recipe.comps):
+            raise ValueError(f'{name}: the ped recipe has a SkateBoard or Arm comp already')
         board, board_files = boards[len(out) % len(boards)]
         recipe.comps.append(board)
+        recipe.comps.append(arm)
         models = []
         for i, comp in enumerate(recipe.comps):
             if comp is board:
                 sources = dict(board_files)
+            elif comp is arm:
+                sources = dict(arm_files)
             else:
                 sources = {}
                 for arena in comp.arenas:
@@ -424,9 +464,12 @@ def ped_marquee_files(game_data, lw_root=None):
                     f'data/content/marquee/model/{PED_PREFIX}{name}/{comp.name}/0x{arena:016x}.rx2']) if t == rx2_ids.LOD]
                 if lods != [lod]:
                     raise ValueError(f'{salt}: recipe LOD id {lod:016x} does not match its file ({lods})')
+        ped_named = {b.lower() for path, data in models for b, _ in rx2_bones.bones(data)}
+        if not set(hom_binds) <= ped_named:
+            raise ValueError(f'{name}: no part names the HoM bones {sorted(set(hom_binds) - ped_named)}')
         files = [(f'data/content/recipe/marquee/{PED_PREFIX}{name}.recipe', marquee_recipe.build(recipe))] + models
         for comp in recipe.comps:
-            if comp.name == 'SkateBoard':
+            if comp.name in ('SkateBoard', 'Arm'):   # the donors' textures are marquee.big's
                 continue
             for texture in comp.textures:
                 file = f'0x{texture:016x}.rx2'
@@ -511,7 +554,7 @@ def ped_tint_lines(peds, palettes):
         files = dict(peds[name])
         recipe = marquee_recipe.parse(files[f'data/content/recipe/marquee/{PED_PREFIX}{name}.recipe'])
         for comp in recipe.comps:
-            if comp.name == 'SkateBoard':
+            if comp.name in ('SkateBoard', 'Arm'):   # the donors' comps (the Arm draws nothing)
                 continue
             for channel, texture in marquee_recipe.channels(comp):
                 if channel == 'diffuse' and texture not in seen:
@@ -1112,7 +1155,7 @@ def load_spawns():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--root', default=str(REPO / 'out' / 'build' / 'relwithdebinfo'))
+    ap.add_argument('--root', default=str(Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo')))
     ap.add_argument('--uninstall', action='store_true')
     # Where the audio and living-world records are read from (default --root): a
     # component update reads the installed copy of a component it does not rebuild.

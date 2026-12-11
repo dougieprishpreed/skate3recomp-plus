@@ -62,6 +62,7 @@ import shutil
 import struct
 import sys
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -73,7 +74,7 @@ import skate2_teleports as teleports              # noqa: E402  teleport trigger
 from attrib_vault import Vault as VaultReader     # noqa: E402
 from inspect_sfil import assets, dictionary       # noqa: E402
 from vlt64 import h64                             # noqa: E402
-from world_archive import decode_archive_payload, entries  # noqa: E402
+from world_archive import big_entries, decode_archive_payload, entries  # noqa: E402
 
 REPO = HERE.parent
 PACK = 'nsvgoals'
@@ -97,7 +98,25 @@ DLC_CONTENT_ID = 0                                    # 1 << id is the content m
 # Vers stamps of the retail Maloof vaults with the same role.
 STAMP_BANK = 0xF28330A780B82E96
 STAMP_FRAMEWORK = 0x3B58AE2DDE869217
-S2_GROUP = 'ownthespot_shared_mlui'                   # Skate 2 single-player OTS parent
+# Round 440 (user: The Streets Are Calling's picnic table never appears; log 535 has it spawned, enabled, at its
+# spot): New San Van's movable-object models. A world's DMO banks (world attribute DMOBanks, read only by the
+# world's DMO bank loader sub_828A0AC8 and its loaded/unload checks) name the data/content/world/dmo stream sets
+# whose models movable objects draw with. Skate 2's goal hulls carry no meshes for their props (their cPres holds
+# one material); Skate 2 loads one set, data/content/world/dmo/DMO (worldmisc.big, 93 models). A Skate 2 map borrows
+# its template district's banks, DMO_Global + DMO_<district>, which hold 49 of those (Global's other models are
+# Skate 3's own, the Object Dropper's among them; no Skate 3 set shares a model with another), so 277 of the
+# package's 557 hull props spawned without a model, and New San Van's own world props likewise (its 36 picnic
+# tables). The package ships Skate 2's set unchanged with a world record whose DMOBanks lists DMO_Global and it; src/
+# has a Skate 2 map's bank load read that record (goals.txt 'dmobanks'). The two sets share 53 texture GUIDs (none of
+# them byte-identical); retail already loads mission hulls whose textures share GUIDs with DMO_Global while it is
+# resident (missions.big: film_dwtn_08, street_dtwn_01 and 60 more).
+DMO_SET = 'DMO'                                       # data/content/world/dmo/DMO/DMO_Pres.xsm ...
+DMO_SET_PREFIX = f'data/content/world/dmo/{DMO_SET}/'
+DMO_BANK = 'nsv_skate2_dmo'                           # dmo_banks record naming the set
+DMO_WORLD = 'nsv_skate2_dmo_world'                    # world record whose DMOBanks lists only DMO_BANK
+A_DMO_BANK_NAME = 0xBE88128A30BE926E                  # dmo_banks: the set's folder and stream name (Text)
+A_DMO_BANKS = 0xD076621A896E5BFA                      # world: h64('DMOBanks'), RefSpec array of dmo_banks
+S2_GROUP ='ownthespot_shared_mlui'                   # Skate 2 single-player OTS parent
 S2_ONLINE_GROUP = 'spot_battle'
 # Skate 2 DLC map goals (reports/log268_skate2_dlc_goals.md). Each package carries its own vault
 # whose type groups are parented on base ChallengeCore groups; the goal records hold every value the
@@ -619,13 +638,82 @@ def world_ref(key):
     return ('blob', Blob(struct.pack('>QQ', key, 0)))
 
 
-def visual_indicators(template, names):
-    """Skate 3 indicator elements (ribbon arrow, default colour) at each Skate 2 locator."""
+VI_KIND_AT = 32, 72   # element RefSpecs: type (class 3297556BECB605E2) at +32, colour (F0DB8767D611AF94) at +56
+VI_TYPE_CLASS = bytes.fromhex('3297556BECB605E2')     # visual indicator type records ('arrow_small' ...)
+VI_COLOUR_CLASS = bytes.fromhex('F0DB8767D611AF94')   # visual indicator colour records ('default', 'orange' ...)
+
+
+def indicator_kinds(vault, entry):
+    """{locator name: the element's type / colour RefSpecs (+32..+72)} of a Skate 2 VisualIndicators entry, where
+    both are set. Round 440 (user, TEST 439: BLAOW's pool arrows clip through the surface and point nowhere
+    clear; Hold the Line's orange arrows differ from Skate 3's blue ones; some goals show Skate 3 arrows): each
+    marker keeps the type and colour of the Skate 2 record that names it (BLAOW's four pool markers: an orange
+    ground marker type; Hold the Line's: orange arrow_small), where the parts, Own the Spot goals, photos and
+    S.K.A.T.E. games took the Skate 3 template's arrow. Every type and colour Skate 2 uses is a skatercollections
+    record in Skate 3. Per record: 41 locator names carry different kinds in different Skate 2 records."""
+    lo, hi = VI_KIND_AT
+    out = {}
+    if entry is None or entry.target is None:
+        return out
+    for i in range(struct.unpack_from('>H', vault.bin, entry.target)[0]):
+        at = entry.target + 8 + 80 * i
+        name_at = vault.v.pointers.get(('bin', at + 24))
+        name = vault.string(name_at) if name_at is not None else ''
+        if not name:
+            continue
+        kind = bytearray(vault.bin[at + lo:at + hi])
+        if not (kind[:8] == VI_TYPE_CLASS and any(kind[8:16])):
+            kind[:24] = bytes(24)                # no type: the template's (visual_indicators keeps it)
+        if not (kind[24:32] == VI_COLOUR_CLASS and any(kind[32:40])) or kind[32:40] == VI_SKATE2_DEFAULT:
+            kind[24:40] = VI_COLOUR_CLASS + VI_SKATE3_FOR_DEFAULT
+        out[name] = bytes(kind)
+    return out
+
+
+# Round 441 (user, TEST 440: BLAOW's markers orange as in Skate 2, but the film parts' main / scoring arrows and
+# Still Flaring It's drop-ins are still Skate 3's blue arrow). Those are Skate 2 'arrow' elements in colour
+# 'default' (Still Flaring It's three challenge markers; elements with no colour take 'default' too). The colour
+# records share their names, not their looks: Skate 2's 'default' draws on visual_indicator_background (the one
+# background every Skate 2 colour inherits), Skate 3's 'default' names visual_indicator_bg_blue, the blue marker,
+# and each Skate 3 colour its own bg_<colour>. So Skate 2's default (and unset) colour becomes Skate 3's 'orange'
+# (bg_orange), the record BLAOW's chevrons use; named colours keep their record.
+VI_SKATE2_DEFAULT = struct.pack('>Q', h64('default'))
+VI_SKATE3_FOR_DEFAULT = struct.pack('>Q', h64('orange'))
+
+
+def skate2_marker_colours(raw):
+    """A Skate 2 VisualIndicators array copied whole (race local data, contest rounds), with each typed element's
+    'default' (or unset) colour as Skate 3's 'orange' (see VI_SKATE2_DEFAULT); elements with no type stay as they
+    are. Same layout in both games: count, count, stride 0x50; per element +40 type, +56 / +64 colour RefSpec."""
+    b = bytearray(raw)
+    count, _, stride = struct.unpack_from('>HHH', b, 0)
+    if count and stride != 0x50:
+        raise ValueError(f'visual indicators stride {stride:#x}')
+    for i in range(count):
+        at = 8 + 80 * i
+        colour = bytes(b[at + 64:at + 72])
+        if any(b[at + 40:at + 48]) and (colour == VI_SKATE2_DEFAULT or not any(colour)):
+            b[at + 56:at + 72] = VI_COLOUR_CLASS + VI_SKATE3_FOR_DEFAULT
+    return bytes(b)
+
+
+def visual_indicators(template, names, kinds=None):
+    """Skate 3 indicator elements (the template's type and colour, or kinds[name]: the Skate 2 element's
+    type / colour RefSpecs, bytes +32..+72; the same records in both games) at each Skate 2 locator."""
     head, elem = template.raw[:8], template.raw[8:88]
     elem_ptrs = [(o - 8, s) for o, s in template.ptrs if 8 <= o < 88]
     if struct.unpack_from('>HHH', head) [2] != 0x50 or [o for o, _ in elem_ptrs] != [8, 24]:
         raise ValueError('unexpected visual indicator template')
-    raw = struct.pack('>HHHH', len(names), len(names), 0x50, 0) + elem * len(names)
+    lo, hi = VI_KIND_AT
+
+    def kind(n):
+        k = kinds[n] if kinds and n in kinds else bytes(24) + elem[lo + 24:hi]
+        if k[32:40] == VI_SKATE2_DEFAULT:            # a Skate 2 marker in the template's default colour
+            k = k[:24] + VI_COLOUR_CLASS + VI_SKATE3_FOR_DEFAULT
+        return (k[:24] if any(k[:24]) else elem[lo:lo + 24]) + k[24:]
+
+    raw = struct.pack('>HHHH', len(names), len(names), 0x50, 0) + b''.join(
+        elem[:lo] + kind(n) + elem[hi:] for n in names)
     ptrs = []
     for i, name in enumerate(names):
         ptrs += [(8 + 80 * i + 8, elem_ptrs[0][1]), (8 + 80 * i + 24, name)]
@@ -710,6 +798,46 @@ def audio_record(collections):
              (A_AUD_DLC, flag.type, flag.flags, collections.entry_value(flag))])
 
 
+def skate2_dmo_files(source):
+    """Skate 2's movable-object set (worldmisc.big data/content/world/dmo/DMO), unchanged: [(path, bytes)]."""
+    out = []
+    with (Path(source) / 'content' / 'worldmisc.big').open('rb') as f, \
+            mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for e in big_entries(data, skip_wildcards=True):
+            name = e.name.replace('\\', '/')
+            if name.startswith(DMO_SET_PREFIX):
+                out.append((name, decode_archive_payload(bytes(data[e.offset:e.offset + e.size]))))
+    need = {'cPres_Global.xsf'} | {f'{DMO_SET}_{s}.{x}' for s in ('Pres', 'Sim', 'Tex')
+                                   for x in ('xmm', 'xsm', 'xss', 'xst')}
+    if {n[len(DMO_SET_PREFIX):] for n, _ in out} != need:
+        raise ValueError(f"worldmisc.big: Skate 2's {DMO_SET_PREFIX} set changed: {sorted(n for n, _ in out)}")
+    return sorted(out)
+
+
+def dmo_records(collections):
+    """The dmo_banks record naming Skate 2's set and the world record whose DMOBanks lists DMO_Global (the
+    template's own reference, copied from its record) and that set (both in the framework vault, like the audio
+    record; the world record is read for its banks only, never loaded)."""
+    bank = collections.clone('dmo_banks', 'downtown', DMO_BANK, h64('default_skate3'),
+                             set_={A_DMO_BANK_NAME: v_str(DMO_SET)})
+    keep = {h64('Name'), A_DMO_BANKS}
+    kind, template = collections.entry_value(
+        next(e for e in collections.record('world', WORLD).entries if e.key == A_DMO_BANKS))
+    count, capacity, size, _ = struct.unpack_from('>HHHH', template.raw)
+    refs = [template.raw[8 + i * 24:8 + (i + 1) * 24] for i in range(count)]
+    names = {collections.entry_value(next(e for e in collections.record(h64('dmo_banks'), coll).entries
+                                          if e.key == A_DMO_BANK_NAME))[1]: ref
+             for ref in refs for cls, coll in [struct.unpack_from('>QQ', ref)] if cls == h64('dmo_banks')}
+    if kind != 'blob' or template.ptrs or size != 24 or capacity != count or 'DMO_Global' not in names:
+        raise ValueError(f"Skate 3's {WORLD} DMOBanks changed shape: {sorted(names)}")
+    ours = struct.pack('>QQQ', h64('dmo_banks'), h64(DMO_BANK), 0)
+    banks = struct.pack('>HHHH', 2, 2, 24, 0) + names['DMO_Global'] + ours
+    world = collections.clone('world', WORLD, DMO_WORLD, h64('default_skate3'),
+                              set_={h64('Name'): v_str(DMO_WORLD), A_DMO_BANKS: ('blob', Blob(banks, []))},
+                              drop={e.key for e in collections.record('world', WORLD).entries} - keep)
+    return [bank, world]
+
+
 # ---- Skate 2 goals ----------------------------------------------------------------------
 @dataclass
 class Goal:
@@ -727,6 +855,7 @@ class Goal:
     indicators: list
     spot_volumes: list
     stream_source: str = ''
+    indicator_kinds: dict = field(default_factory=dict)  # {locator: Skate 2 type / colour} (indicator_kinds)
     twins: list = field(default_factory=list)
     locator_file: str = ''
     notes: list = field(default_factory=list)
@@ -869,6 +998,7 @@ def s2_goals(s2, missions, misc, group_name=S2_GROUP, online_group=S2_ONLINE_GRO
                     spot_volumes=[struct.unpack_from('>Q', s2.bin, spot.target + 8 + 16 * i + 8)[0]
                                   for i in range(struct.unpack_from('>H', s2.bin, spot.target)[0])]
                     if spot else [])
+        goal.indicator_kinds = indicator_kinds(s2, vis)
         # Stream tiles and boundary polygon: Skate 2 ships them for the online twin.
         # Prefer the online twin scoring in this goal's scoring volume, then the hull's own name.
         twins = sorted(set(online_by_volume.get(score[0], [])))
@@ -1020,7 +1150,7 @@ def build_records(main, framework, local_template, goals):
                      h64('IntroPresentationEvents'): intro_event(intro_template, g.intro)}
         drop = set()
         if g.indicators:
-            set_local[h64('VisualIndicators')] = visual_indicators(vi_template, g.indicators)
+            set_local[h64('VisualIndicators')] = visual_indicators(vi_template, g.indicators, g.indicator_kinds)
         else:
             drop.add(h64('VisualIndicators'))
         locals_[n] = local_template.clone('challenge_local_data', 'ots_dwtn_01', n, h64(TG),
@@ -1604,10 +1734,34 @@ def build_intros(source, goals, newest, s2_boot, dlc_scene=None, dlc_packs=None,
     # object, a new id) whose animations are Skate 2's, shipped under nsv_ file names.
     native_records, _ = intros.read_scene_table(scene_data)
     native_by_name = {intros.scene_name(r): r for r in native_records}
+    # Photo reel scenes (skate2_photo_goals.ReelScene, log 516): Skate 2's per-goal replay cameras, camera only
+    # (no assets, no lines), appended under their own names. One Skate 3 still ships (photo_out_m_1a_06_photo_puzzle)
+    # is Skate 3's copy, used as it is; one in no Skate 2 scene table is left to the photo builder (available False).
+    reels = [g for g in goals if g.dlc == 'reel']
+    goals = [g for g in goals if g.dlc != 'reel']
+    s2_scene_names = {intros.scene_name(r) for r in intros.read_scene_table(s2_scene)[0]}
+    for r in reels:
+        r.available = r.intro in native_by_name or r.intro in s2_scene_names
+    reel_scenes = sorted({r.intro for r in reels if r.available and r.intro not in native_by_name})
     renamed = {g.intro: intros.RENAMED_PREFIX + g.intro for g in goals
                if g.dlc in ('photo', 'film', 'skate', 'race', 'ftl') and g.intro in native_by_name}
-    scene, ice, report = intros.merge(scene_data, ice_data, s2_scene, s2_ice, [g.intro for g in goals], renamed,
-                                      recipes)
+    # Round 436 (user's call): Skate 2's sequence-shot reels (Security Jerks 2a01 / 2a03, Haslam's Thrasher, Pool
+    # Thrasher 4, the Park 04 spot photo) play their flashes as single shots (skate2_goal_intros.single_shots). A
+    # reel Skate 3 ships with sequence shots (No Mugshots Please's photo_out_ / photo_killed_m_1a_05_photo_rail,
+    # Skate 3's copies of Skate 2's) is appended again as nsv_<name>, Skate 3's own record and object with single
+    # shots, and the photo names that copy.
+    native_objects = {intros.object_id(o): o for _, objs in intros.read_ice(ice_data) for o in objs}
+    reel_singles = {r.intro: intros.RENAMED_PREFIX + r.intro for r in reels if r.available and r.intro in native_by_name
+                    and intros.FREEZE_SEQUENCE_SHOT in intros.freeze_commands(
+                        native_objects[intros.scene_id(native_by_name[r.intro])])}
+    scene, ice, report = intros.merge(scene_data, ice_data, s2_scene, s2_ice,
+                                      [g.intro for g in goals] + reel_scenes + sorted(reel_singles),
+                                      renamed | reel_singles, recipes, single=set(reel_scenes) | set(reel_singles))
+    for name in reel_scenes + sorted(reel_singles.values()):
+        if report[name]['lines'] or report[name]['assets']:
+            raise ValueError(f'photo reel scene {name} carries assets or lines')
+    for r in reels:
+        r.intro = reel_singles.get(r.intro, r.intro)
     for g in goals:
         g.intro = renamed.get(g.intro, g.intro)
     files = [(SCENE_FILE, scene), (ICE_FILE, ice)]
@@ -1755,7 +1909,13 @@ def build_intros(source, goals, newest, s2_boot, dlc_scene=None, dlc_packs=None,
         audio=dict(collection=AUDIO_COLLECTION, slot=AUDIO_SLOT, folder=AUDIO_FOLDER, resident=RESIDENT,
                    streams=len(streams)),
         animations=['data/' + a for a in anims],
-        goals={g.name: dict(scene=g.intro, **report[g.intro], audio=goal_lines[g.name]) for g in goals})
+        goals={g.name: dict(scene=g.intro, **report[g.intro], audio=goal_lines[g.name]) for g in goals},
+        reels={n: dict(source='skate2', id=report[n]['id'], bytes=report[n]['object_bytes'],
+                       single_shots=report[n]['single_shots']) for n in reel_scenes} |
+        {n: dict(source='skate3_single_shots', id=report[n]['id'], renamed_from=old,
+                 single_shots=report[n]['single_shots']) for old, n in reel_singles.items()} |
+        {r.intro: dict(source='skate3') for r in reels if r.intro in native_by_name},
+        reels_missing=sorted({r.intro for r in reels if not r.available}))
     return files, texts, manifest
 
 
@@ -1983,10 +2143,12 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
     DLC_FILM_ROOTS = ('dlc_spot_film_skate1_classic', 'dlc_community_center_spotfilms', 'dlc_school_spotfilm',
                       'dlc_spot_film_rob_fantasy_plaza', 'dlc_spot_films_rob_is_cameraman')
     for archive, pk in dlc_packs.items():
-        more, why = photo.s2_photos(pk['vault'], pk['missions'], DLC_PHOTO_ROOTS, archive)
+        # Objective attributes resolve through the base ChallengeCore too (round 421: spot_film's PointsValid).
+        inherit = VaultChain(pk['vault'], s2)
+        more, why = photo.s2_photos(pk['vault'], pk['missions'], DLC_PHOTO_ROOTS, archive, inherit=inherit)
         photos += more
         photos_left_out.update(why)
-        more, why = film.s2_films(pk['vault'], pk['missions'], DLC_FILM_ROOTS, archive)
+        more, why = film.s2_films(pk['vault'], pk['missions'], DLC_FILM_ROOTS, archive, inherit=inherit)
         # Superseded duplicates of m_1x_24 / m_1x_21 (same titles, locators and hulls; the School
         # unlock checks only m_1x_21..24): reports/log268_skate2_dlc_goals.md.
         for dup in ('m_1x_03_spotfilm_triplethreat_dlc', 'm_1x_04_spotfilm_techline_dlc'):
@@ -2054,8 +2216,10 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
     contest_scenes = contest.round_intros(contests)
     # A photo intro list's other scenes (m_2a_01's story cutscene before its photo intro) merge the same way.
     photo_extras = [e for p in photos for e in p.extra_intros]
+    # Photo reel scenes (log 516) merge the same way (build_intros keeps them apart from the intros).
+    photo_reels = [r for p in photos for r in p.reels.values()]
     intro_files, intro_texts, intro_manifest = build_intros(source, goals + photos + photo_extras + films + [x for x in games if x.intro] + [
-        x for x in races + ftls if x.intro] + contest_scenes, newest, s2_boot, dlc_scene,
+        x for x in races + ftls if x.intro] + contest_scenes + photo_reels, newest, s2_boot, dlc_scene,
                                                             dlc_packs, native_recipes(native),
                                                             native_cutscene_lines(native), native)
 
@@ -2189,9 +2353,22 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
     files += race.assign_routes(races, s2_routes, 'race') + race.assign_routes(ftls, s2_routes, 'ftl')
     for kind in contest.KINDS:
         files += contest.assign_routes([x for x in contests if x.kind == kind], s2_routes, kind)
+    # Round 414: Elementary S.K.A.T.E.'s route, authored from Skate 2's recorded flatground tricks (none shipped).
+    for x in games:
+        if getattr(x, 'authored_route', False):
+            name = f'{photo.ROUTE_DIR}/AIPATH_Challenge_{skate.authored.STEM}.rx2'
+            if name in s2_routes:
+                raise ValueError(f'{name}: Skate 2 ships it; nothing to author')
+            s2_routes[name] = skate.authored.route_for_game(x, s2_routes, dlc_source)
     files += skate.assign_routes(games, s2_routes)      # S.K.A.T.E. AI paths (round 393)
     photo_local =vault_pair(s3db, f'data/db/challenge_local_data/{photo.TEMPLATE}', f'skate3:{photo.TEMPLATE}')
     ph_files, photo_cells, ph_arenas = photo.photo_files(photos + films + games + races + ftls + contests, arenas)
+    # Skate 2 matched condition volume ids as single floats; the quoted ids Skate 3 reads match exactly (round
+    # 418: Boot Camp's launch gap names a volume id its hull has only under Skate 2's float compare).
+    for x in photos + films:
+        for old, new in photo.resolve_float_volume_ids(x, photo_cells[x.name][1]):
+            x.notes.append(f'condition volume {old:016X} -> {new:016X}: the hull volume Skate 2 matched it to '
+                           '(its single-float compare)')
     ai_characters = {k for c, k in collections.records if c == h64('ai_characters')}
     known = s3_collections(s3db)
     # The goal givers the New San Van package adds (build_nsv_dlc.GIVER_CHARACTERS, when this install has their
@@ -2317,7 +2494,8 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
     fw += zone_fw
     locals_.update(zone_locals)
     fw.append(audio_record(collections))
-    everything = goals + photos + films + games + races + ftls + contests + homs
+    fw += dmo_records(collections)
+    everything =goals + photos + films + games + races + ftls + contests + homs
     port_dmo_reset(main, s2, bank, everything)
     # The DLC maps' goals read theirs through their package's vault (round 393: the DLC contests).
     for archive, pk in dlc_packs.items():
@@ -2355,7 +2533,9 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
         lang_files.append((f'{folder}/LANGUAGE_{lang}_{PACK}_skate3ng-dlc_{PACK}.BIN', label_table(texts[lang], PACK)))
         lang_files.append((f'{folder}/LANGUAGE_{lang}_HISTOGRAM_skate3ng-dlc_{PACK}.BIN',
                            histogram(texts[lang].values())))
-    files = ([(f'./{PACK}.ver', VERSION_FILE), (VAULTLIST, vaultlist)] + db + files + intro_files + lang_files)
+    dmo_files = skate2_dmo_files(source)
+    files = ([(f'./{PACK}.ver', VERSION_FILE), (VAULTLIST, vaultlist)] + db + files + intro_files + lang_files +
+             dmo_files)
 
     for g in goals:
         cell_locs, volumes = hull_cells[g.name]
@@ -2403,6 +2583,8 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
             dlc_content_id=DLC_CONTENT_ID),
         naming_contract='every added collection name starts with nsv_',
         world=dict(name=WORLD, key=f'{WORLD_KEY:016X}'),
+        dmo=dict(world=DMO_WORLD, world_key=f'{h64(DMO_WORLD):016X}', bank=DMO_BANK, set=DMO_SET,
+                 files=len(dmo_files), bytes=sum(len(d) for _, d in dmo_files)),
         groups=dict(root=ROOT, root_key=f'{h64(ROOT):016X}', own_the_spots=TYPE_GROUP,
                     own_the_spots_key=f'{h64(TYPE_GROUP):016X}',
                     state_graph='challenge_stategraph/ownthespot_shared_mlui'),
@@ -2429,7 +2611,8 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
                                description=texts['English'][x.desc].decode('latin1'),
                                hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
                                location=x.location, start_location=x.start_location, intro=x.intro,
-                               parts=len(x.parts), killed_it_points=x.killed, rewards=list(x.rewards),
+                               parts=len(x.parts), killed_it_points=film.kill_target(x),
+                               skate2_killed_it_points=x.killed, rewards=list(x.rewards),
                                stream=x.stream, skate2_dlc_package=x.package or None,
                                boundary=f'{x.boundary[0]:016X}', camera=x.camera, ai_route=photo.route_name(x),
                                notes=x.notes) for x in films],
@@ -2438,7 +2621,8 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
                             goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
                                         title=texts['English'][x.title].decode('latin1'),
                                         description=texts['English'][x.desc].decode('latin1'),
-                                        parts=len(x.parts), killed_it_points=x.killed,
+                                        parts=len(x.parts), killed_it_points=film.kill_target(x),
+                                        skate2_killed_it_points=x.killed,
                                         objectives=[dict(text=x.s2_objective_labels[i], value=x.objective_param(i),
                                                          lua=lua) for i, (lua, _) in enumerate(x.parts)],
                                         notes=x.notes) for x in afilms],
@@ -2751,6 +2935,9 @@ def validate(files, manifest, context):
     (_, _, native_scene), (_, _, native_ice) = context['newest']
     scene, ice = data[SCENE_FILE], data[ICE_FILE]
     added = len({x['scene'] for x in context['intros']['goals'].values()})
+    # Photo reel scenes (log 516) are appended after the intros; Skate 3's own copies are not, its single-shot
+    # copies (round 436) are.
+    added += sum(r['source'] in ('skate2', 'skate3_single_shots') for r in context['intros']['reels'].values())
     intros.verify_superset(native_scene, native_ice, scene, ice, added)
     records, _ = intros.read_scene_table(scene)
     by_name = {intros.scene_name(r): r for r in records}
@@ -2964,6 +3151,7 @@ def race_row(x, texts):
                 location=x.location, start_location=x.start_location, stream=x.stream,
                 heats=[dict(time_limit=h['time'], start=h['start'], gates=[len(l) for l in h['legs']],
                             split_triggers=[len(s) for s in h.get('splits', [])], include321=h.get('include321', False),
+                            follow_limit=h.get('follow_limit'),     # FTL: Skate 2's FollowMeLimit (round 432)
                             cutscenes={race.NIS_LABELS[k]: dict(b.ptrs).get(0, '') for k, b in h.get('nis', {}).items()})
                        for h in x.heats],
                 intro=x.intro,
@@ -3064,6 +3252,9 @@ def goals_txt(manifest):
     # Skate 3 reads degrees: log 406, Appleyard's intro).
     scenes = {intro['id']: intro['scene'] for intro in manifest['intros']['goals'].values()}
     lines += [f's2scene {sid} {scene}' for sid, scene in sorted(scenes.items())]
+    # dmobanks <world key> <world> <set>: the world record whose DMOBanks src/ loads in New San Van in place of
+    # the template district's (Skate 2's movable-object models, round 440).
+    lines.append(f'dmobanks {h64(DMO_WORLD):016X} {DMO_WORLD} {DMO_SET}')
     return '\n'.join(lines) + '\n'
 
 
@@ -3080,7 +3271,7 @@ def uninstall(root):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
+    ap.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo'))
     ap.add_argument('--source', type=Path, default=REPO.parent / 'Skate 2' / 'data')
     ap.add_argument('--native-data', type=Path, help='Skate 3 data directory (default: <root>/game/data)')
     ap.add_argument('--dlc-source', type=Path, help='folder holding the Skate 2 DLC packages (searched '

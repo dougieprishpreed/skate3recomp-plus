@@ -84,13 +84,14 @@ def s2_anywhere_films(s2):
         if not count or title is None or desc is None:
             left_out[source] = 'no objectives, title or description'
             continue
-        parts, labels, params, huds = [], [], [], []
+        parts, labels, params, huds, triggers = [], [], [], [], []
         for i in range(count):
             ocls, ocoll = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             d = P.objective_definition_entry(s2, ocls, ocoll)
             if d is None:
                 break
             huds.append(P.objective_hud(s2, ocls, ocoll))
+            triggers.append(P.objective_triggers(s2, ocls, ocoll))
             ptrs = dict(s2.entry_value(d)[1].ptrs)
             parts.append((P.quote_volume_ids(ptrs.get(0, ''), source), []))
             labels.append(ptrs.get(P.OBJ_TEXT_AT, ''))
@@ -98,13 +99,14 @@ def s2_anywhere_films(s2):
         if len(parts) != count:
             left_out[source] = 'an objective without a condition (none inherited either)'
             continue
+        parts, staggered = F.stagger_unique_parts(parts)  # round 430 (none among the team films found yet)
         killed = attr(coll, h64('KilledItScore'))
         films.append(F.Film(source=source, name=afm_name(source), title_label=s2.string(title.target),
                             desc_label=s2.string(desc.target), location='', start_location='', hull_sources=[],
                             boundary=(0, ''), spawn=None, photographer=None, intro='', indicators=[], lua='',
                             killed=killed.value if killed else 0, parts=parts, s2_objective_labels=labels,
                             s2_objective_params=params, unique_trick_group=P.unique_trick_group(s2, coll),
-                            s2_objective_hud=huds))
+                            s2_objective_hud=huds, s2_triggers=triggers, unique_staggered=staggered))
     return films, left_out
 
 
@@ -126,6 +128,9 @@ def build_anywhere_film_records(main, framework, local_template, films):
     point_type = next(e for e in main.record('challenge_objectives_group', 'ots_dwtn_01_0').entries
                       if e.key == h64('PointRequirement'))
     template_gd = {e.key for e in main.record(G.GD, TEMPLATE).entries}
+    # The template's part events (every frame), plus Skate 2's event 4 per part (round 430, F.part_triggers).
+    base_triggers = main.entry_value(next(e for e in main.record('challenge_objective', TEMPLATE + '_0').entries
+                                          if e.key == P.A_TRIGGERS))[1].raw
     locals_ = {}
     for f in films:
         n = f.name
@@ -152,21 +157,45 @@ def build_anywhere_film_records(main, framework, local_template, films):
         part_keys = [(G.OBJ, h64(f'{n}_p{i}')) for i in range(len(f.parts))]
         bank.append(main.clone('challenge_objectives_group', TEMPLATE + '_0', n + '_0', h64(n), set_={
             h64('Objectives'): F.refspec_keys(part_keys)}))
+        if f.killed <= 0:
+            raise ValueError(f'{f.source}: KilledItScore 0 (Skate 2: no Kill It); give it an empty Kill It list as '
+                             'skate2_film_goals does')
+        target = F.kill_target(f)     # round 439: capped a scoring part as the spot films
         kill_rec = main.record('challenge_objectives_group', TEMPLATE + '_1')
         has_points = any(e.key == h64('PointRequirement') for e in kill_rec.entries)
+        # The 'Killed it: <points> pts' line (round 420, P.kill_target_objective), then the parts (round 421: the
+        # sign-up lists 4 objectives, at P.KILL_TARGET_LABEL).
         bank.append(main.clone('challenge_objectives_group', TEMPLATE + '_1', n + '_1', h64(n), set_={
-            h64('Objectives'): F.refspec_keys(part_keys),
-            **({h64('PointRequirement'): G.v_int(f.killed)} if has_points else {})},
+            h64('Objectives'): F.refspec_keys([(G.OBJ, h64(P.kill_target_name(n)))] + part_keys),
+            **({h64('PointRequirement'): G.v_int(target)} if has_points else {})},
             add=[] if has_points else [(h64('PointRequirement'), point_type.type, point_type.flags,
-                                        G.v_int(f.killed))]))
+                                        G.v_int(target))]))
+        bank.append(P.kill_target_objective(main, n, target))
         for i, (lua, _) in enumerate(f.parts):
+            # Skate 2's own events where it did not evaluate the part every frame (round 432, F.part_triggers).
+            triggers = F.part_triggers(base_triggers, f.s2_triggers[i], lua, f'{n}_p{i}')
+            # One line per objective (round 423, P.one_line_points).
+            lua, part_hud = P.one_line_points(lua, f.s2_objective_hud[i], f'{n}_p{i}',
+                                              every_frame=not F.own_events(f.s2_triggers[i], lua))
             # Skate 2's DisplayInHUD / FractionTotal (round 405); without them each part took anywhere_films'
             # DisplayInHUD true.
-            hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', f.s2_objective_hud[i])
+            hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', part_hud)
             bank.append(main.clone('challenge_objective', TEMPLATE + '_0', f'{n}_p{i}', h64(n), set_={
                 h64('Name'): G.v_str(f'{n}_p{i}'),
                 G.A_OBJ_DEF: P.objective_definition(main, TEMPLATE + '_0', lua, f.objective_label(i),
-                                                    f.objective_param(i)), **hud_set}, add=hud_add))
+                                                    f.objective_param(i)),
+                P.A_TRIGGERS: ('blob', G.Blob(triggers)), **hud_set},
+                add=hud_add))
+        if f.unique_staggered:
+            f.notes.append('Skate 2 parts read as meant (identical NumUniqueTrickDone checks all met by one new '
+                           f'trick; part k needs k different tricks): {f.unique_staggered}')
+        own = [i for i, (lua, _) in enumerate(f.parts) if F.own_events(f.s2_triggers[i], lua)]
+        if own:
+            f.notes.append(f"parts {own} evaluated on Skate 2's own events (line lands / air completed), not every "
+                           'frame (round 432)')
+        if any(t[F.EVENT_OBJECTIVE_COMPLETED] for t in f.s2_triggers):
+            f.notes.append('Skate 2 objective-completed pass (event 4) kept on parts '
+                           f'{[i for i, t in enumerate(f.s2_triggers) if t[F.EVENT_OBJECTIVE_COMPLETED]]}')
         # Skate 2's unique-trick group (Inversion Conversion 6p_13, Grab Blaster 6p_14; round 404).
         utg_set, utg_add = P.unique_trick_local(framework, local_template, TEMPLATE, f.unique_trick_group)
         if f.unique_trick_group is not None:

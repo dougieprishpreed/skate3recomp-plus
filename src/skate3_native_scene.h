@@ -363,6 +363,11 @@ struct DrawItem {
   // 11 = authoritative packed palette serve (including player pieces),
   // 12 = rigid-world clone rescue. Copies preserve the original tag.
   uint8_t dbg_src = 0;
+  // Round 434 diagnosis (skate3_native_photo_sequence_log): g_draw_seq of the GPU draw a deferred capture
+  // (dbg_src 2) paired this item with; 0 = none.
+  uint32_t dbg_draw = 0;
+  // Round 435: that pairing came from the sort-list dispatcher's own MeshContext (exact), not position / order.
+  bool dbg_exact = false;
   // Diagnosis: where this item's character-lighting/paint rows came from
   // this frame (recorded by the actor-history capture, flags bits 16-23):
   // 0 = none, 1 = this frame's capture, 2 = per-instance cache, 3 = entity
@@ -877,8 +882,8 @@ uint32_t CaptureClothDraw(uint8_t* base, uint32_t r4, uint32_t r5, uint32_t r6,
 // the item's transform/palette must come from the post-draw fixup.
 uint64_t DrawSequence();
 
-// Called from the RenderMesh hook (dynamic entities) and the world per-mesh
-// draw hook (sub_827FAEA8), AFTER the original call returns (the mesh's
+// Called from the RenderMesh hook (dynamic entities) and the sort-list
+// capture (OnSceneDrawList), AFTER the original call returns (the mesh's
 // constants are only flushed to the shadow bank by its own draws). Builds
 // the complete DrawItem: geometry from the transient per-frame arena plus
 // world matrix / bone palette read live from the shadow bank. drew_inside

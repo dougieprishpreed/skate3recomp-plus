@@ -13,7 +13,8 @@ import unittest
 import numpy as np
 
 from navpower_resource import read_rw_object, read_resource, write_resource
-from skate2_navigation import bake_cell, read_bake, exclude_water_polygons
+from skate2_navigation import (bake_cell, read_bake, exclude_water_polygons, forbidden_floors, remove_islands,
+                               nav_pieces)
 from skate2_pedestrian_areas import pedestrian_floors, rain_footprints, area_material, sidewalk_shoulders
 from skate2_collision import clustered_mesh
 
@@ -287,6 +288,134 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(area_material(channels('environment.default','obj_road_roadsidefresh_03_sm_d')), 'shoulder')
         self.assertIsNone(area_material(channels('environment.default','ot_roadb_alley_d')))
         self.assertIsNone(area_material(channels('environment.default','obj_road_concreteramp_01_sm_d')))
+
+    def test_forbidden_surfaces_name_pools_ramps_sails_and_keep_walkable_ramps(self):
+        def kind(diffuse, family='environment.default', classic=False):
+            return area_material({'AttribulatorMaterialName':{'text':family},'diffuse':{'text':diffuse}}, classic)
+        for diffuse in ('sur_concrete_poolbottom_01_rs_d_0x1', 'sur_concrete_70poolbottom_01_pj_d',
+                        'sur_concrete_purepoolbttm_01_wf_d', 'poolfloor_d', 'sur_concrete_70snakerunbottom_02_pj_d',
+                        'sur_concrete_70snakerunwall_02_pj_d', 'fe_obj_other_plywoodpipe_01_pr_d',
+                        'obj_other_gvrskateramp_01_nis_d', 'megapark_wood_oldramp_01_d', 'wood_plywoodramp01_d',
+                        'sur_wood_bemasonite_01_be_d', 'obj_roof_sailfabric_03_wf_d', 'waterfront_sails_d',
+                        'sur_metal_slappyscontainer_01_pj_d', 'obj_other_container_01_sm_d',
+                        'sur_fabric_slappytarps_01_pj_d', 'obj_awning_redfabric_01_ad_d', 'tile_roof01_d',
+                        'obj_window_greenglass_02_wf_d', 'obj_other_busshelter_01_sh_a_d'):
+            self.assertEqual(kind(diffuse), 'forbidden', diffuse)
+            self.assertEqual(kind(diffuse, classic=True), 'forbidden', diffuse)
+        self.assertEqual(kind('communitycenter_rampconcrete5_d', classic=True), 'forbidden')
+        # Pool walls and pool concrete also floor decks (the Projects' vending machine stands on purepoolwall).
+        for diffuse in ('concrete_skateparkdark01_d', 'sur_concrete_pooltrim_01_rs_d', 'pooltile_d',
+                        'sur_concrete_purepoolwall_02_wf_d', 'sur_concrete_poolwall_01_rs_d', 'poolconcrete_d'):
+            self.assertEqual(kind(diffuse), 'forbidden_slope', diffuse)
+        # Driveways, grooved access and parkade ramps, grass cards, ground decals and pool water stay as they were.
+        for diffuse, family in (('obj_road_concreteramp_01_sm_d', 'environment.default'),
+                                ('concrete_groovedramp02_d', 'environment.decal'),
+                                ('org_grass_drybusha_01_d', 'animated.tree'),
+                                ('decal_debris_trashglass_01_sh_a_d', 'decal.default'),
+                                ('megapark_wood_olddeck_01_d', 'environment.default'),
+                                ('bowl_steps_02', 'environment.default')):
+            self.assertIsNone(kind(diffuse, family), diffuse)
+        self.assertEqual(kind('pool_d_interior', 'water.default'), 'water')
+
+    def test_forbidden_floors_need_most_of_a_floor_and_its_height(self):
+        triangles = np.array(floor(0,0,10,10) + floor(20,0,22,2) + floor(30,0,32,2,1.)
+                             + [((40,0,0),(40,0,4),(44,2.31,4)), ((40,0,0),(44,2.31,4),(44,2.31,0))], np.float64)
+        # A pool bottom render surface exactly over the 2 m floor, a 1 m patch in the middle of the 10 m
+        # floor, a ramp surface 1 m under the raised floor; a skate park bank (30 degrees) over the
+        # sloped collision and a flat skate park floor over the 10 m floor.
+        forbidden = np.array(floor(20,0,22,2,.05) + floor(4.5,4.5,5.5,5.5,.05) + floor(30,0,32,2,0.), np.float64)
+        slope = np.array([((40,0,0),(40,0,4),(44,2.31,4)), ((40,0,0),(44,2.31,4),(44,2.31,0))]
+                         + floor(0,0,10,10,.02), np.float64)
+        result = forbidden_floors(triangles, forbidden, slope)
+        self.assertEqual(result.tolist(), [1,1, 0,0, 1,1, 0,0])
+        self.assertEqual(forbidden_floors(triangles, forbidden[:0], None).tolist(), [1]*8)
+
+    def test_walk_mesh_islands_go_unless_they_hold_a_destination(self):
+        # Ground 40 x 40 m with two 4 x 4 m boxes 2.6 m high (containers); walk mesh: two linked ground
+        # polygons, two linked polygons on the first box, one on the second box holding a bench point.
+        collision = floor(-20,-20,20,20) + box(8,8,12,12,2.6) + box(-12,8,-8,12,2.6)
+        triangles = np.array(collision, np.float64)
+        def quad(x0,z0,x1,z1,y):
+            return [(x0,y,z0),(x0,y,z1),(x1,y,z1),(x1,y,z0)]
+        quads = [quad(-15,-15,-5,5,0), quad(-5,-15,5,5,0), quad(9,9,10,11,2.6), quad(10,9,11,11,2.6),
+                 quad(-11,9,-9,11,2.6)]
+        vertices = np.array([p for q in quads for p in q], np.float32)
+        polys = [list(range(4*i, 4*i+4)) for i in range(len(quads))]
+        # Edge j runs from vertex j to j+1: edge 2 of a quad is x1 (z1..z0), edge 0 is x0.
+        links = [[-1,-1,1,-1], [0,-1,-1,-1], [-1,-1,3,-1], [2,-1,-1,-1], [-1,-1,-1,-1]]
+        cells = [((0,0), vertices, polys, links)]
+        bench = np.array([(-10, 2.6, 10, 1)], np.float32)
+        stats = remove_islands(cells, triangles, bench)
+        _, _, kept, kept_links = cells[0]
+        self.assertEqual(kept, [polys[0], polys[1], polys[4]])
+        self.assertEqual(kept_links, [[-1,-1,1,-1], [0,-1,-1,-1], [-1,-1,-1,-1]])
+        self.assertEqual((stats['pieces'], stats['islands'], stats['removed_pieces'], stats['kept_for_waypoints'],
+                          stats['removed_polygons']), (3, 2, 1, 1, 2))
+        # Without the bench both box tops go; the ground stays.
+        cells = [((0,0), vertices, polys, links)]
+        remove_islands(cells, triangles, None)
+        self.assertEqual(cells[0][2], [polys[0], polys[1]])
+
+    def test_island_walk_takes_pedestrian_floor_only(self):
+        # A 6 x 6 m deck (walk mesh eroded 0.4 m) whose one way off is a skate plate (forbidden floor) or a
+        # 50 degree bank is an island; the same deck running on into walkable floor or a gentle slope stays.
+        def quad(x0,z0,x1,z1,y):
+            return [(x0,y,z0),(x0,y,z1),(x1,y,z1),(x1,y,z0)]
+        vertices = np.array(quad(-2.6,-2.6,2.6,2.6,0), np.float32)
+        def run(collision, floors=None):
+            cells = [((0,0), vertices, [[0,1,2,3]], [[-1,-1,-1,-1]])]
+            stats = remove_islands(cells, np.array(collision, np.float64), None, floors)
+            return stats['islands'], len(cells[0][2])
+        def bank(rise):
+            return [((3,0,-3),(3,0,3),(6,rise,3)), ((3,0,-3),(6,rise,3),(6,rise,-3))]
+        plate = floor(-3,-3,3,3) + floor(3,-3,7,3)
+        self.assertEqual(run(plate), (0, 1))
+        self.assertEqual(run(plate, np.array([1,1,0,0], np.uint8)), (1, 0))
+        self.assertEqual(run(floor(-3,-3,3,3) + bank(3*np.tan(np.radians(50)))), (1, 0))
+        self.assertEqual(run(floor(-3,-3,3,3) + bank(1.)), (0, 1))
+        with self.assertRaises(ValueError):
+            run(plate, np.array([1,1,0], np.uint8))
+
+    def test_raised_flat_pieces_go_and_hillsides_stay(self):
+        # A ground piece of two linked quads (the street network). A 10 x 10 m roof piece 8 m up that runs on into
+        # more roof (it passes the walking probe) goes; a 10 x 10 m hillside piece climbing from 5 to 13 m stays (its
+        # height spans its rise); a roof piece holding a bench stays.
+        import skate2_navigation as nav
+        def quad(x0,z0,x1,z1,y0,y1=None):
+            y1 = y0 if y1 is None else y1
+            return [(x0,y0,z0),(x0,y0,z1),(x1,y1,z1),(x1,y1,z0)]
+        hill = [((52,5,-10),(52,5,10),(62,13,10)), ((52,5,-10),(62,13,10),(62,13,-10))]
+        triangles = np.array(floor(-60,-60,70,60) + box(-1,-1,30,10,8) + hill, np.float64)
+        quads = [quad(-50,-50,60,-8,0), quad(-50,-8,-2,50,0), quad(0,0,10,10,8), quad(52,-5,62,5,5,13)]
+        vertices = np.array([p for q in quads for p in q], np.float32)
+        polys = [list(range(4*i, 4*i+4)) for i in range(len(quads))]
+        # Edge 1 of a quad is its z1 side, edge 3 its z0 side: the two ground quads share z = -8.
+        links = [[-1,1,-1,-1], [-1,-1,-1,0], [-1,-1,-1,-1], [-1,-1,-1,-1]]
+        saved = nav.RAISED_GROUND_AREA
+        nav.RAISED_GROUND_AREA = 1000.
+        try:
+            cells = [((0,0), vertices, polys, [list(l) for l in links])]
+            stats = remove_islands(cells, triangles, None)
+            self.assertEqual(cells[0][2], [polys[0], polys[1], polys[3]])
+            self.assertEqual((stats['pieces'], stats['islands'], stats['raised'], stats['removed_pieces']), (3, 0, 1, 1))
+            cells = [((0,0), vertices, polys, [list(l) for l in links])]
+            stats = remove_islands(cells, triangles, np.array([(5, 8, 5, 1)], np.float32))
+            self.assertEqual(cells[0][2], polys)
+            self.assertEqual((stats['raised'], stats['kept_for_waypoints']), (1, 1))
+        finally:
+            nav.RAISED_GROUND_AREA = saved
+
+    def test_walk_mesh_pieces_join_across_cell_seams(self):
+        # One floor split at the x = 100 cell seam: one piece, no island; the island probe skips seam edges.
+        def quad(x0,z0,x1,z1,y):
+            return [(x0,y,z0),(x0,y,z1),(x1,y,z1),(x1,y,z0)]
+        left = ((0,0), np.array(quad(90,0,100,10,0), np.float32), [[0,1,2,3]], [[-1,-1,-1,-1]])
+        right = ((200,0), np.array(quad(100,0,110,10,0), np.float32), [[0,1,2,3]], [[-1,-1,-1,-1]])
+        owner, roots = nav_pieces([left, right])
+        self.assertEqual(len(set(roots)), 1)
+        cells = [left, right]
+        stats = remove_islands(cells, np.array(floor(80,-10,120,20), np.float64), None)
+        self.assertEqual((stats['pieces'], stats['islands']), (1, 0))
 
     def test_authored_lane_width_and_curvature_and_bad_ranges(self):
         data = bytearray(64+160+224)

@@ -61,6 +61,7 @@ import mmap
 import shutil
 import struct
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -368,7 +369,7 @@ def main():
     parser.add_argument('--skate2', type=Path, default=REPO.parent / 'Skate 2' / 'data')
     parser.add_argument('--dlc-source', type=Path)
     parser.add_argument('--native-data', type=Path)
-    parser.add_argument('--root', type=Path, default=REPO / 'out' / 'build' / 'relwithdebinfo')
+    parser.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out' / 'build' / 'relwithdebinfo'))
     parser.add_argument('--uninstall', action='store_true')
     args = parser.parse_args()
     dest = args.root / 'mods' / 'skate2' / FOLDER

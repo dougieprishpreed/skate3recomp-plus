@@ -38,6 +38,7 @@ import hashlib
 import json
 import struct
 import sys
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -320,7 +321,7 @@ def build(root, source):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--root', type=Path, default=REPO / 'out/build/relwithdebinfo')
+    ap.add_argument('--root', type=Path, default=Path(os.environ.get('SKATE3_DEV_ROOT') or REPO / 'out/build/relwithdebinfo'))
     ap.add_argument('--source', type=Path, default=REPO.parent / 'Skate 2' / 'data')
     # The installation holding the city cells (mods/skate2/world-support-gvr-v1; default --root): the
     # installer's stage holds them only when it rebuilds the city.

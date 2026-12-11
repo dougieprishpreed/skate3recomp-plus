@@ -58,6 +58,12 @@ A_OUTRO = h64('OutroNIS')
 A_INTRO_NIS = h64('IntroNIS')
 A_ONLINE_OUTRO = h64('OnlineOutroNIS')
 A_MAP_START = h64('MapStartLocation')
+# Skate 2 scores a whole contest cumulatively when its challenge chain says so (ContestCumulativeScoring: every jam,
+# bowl series and demo, and the street GvR); Skate 3 reads the flag per round (contest_shared UpdateScore:
+# CurRound.CumulativeScoring adds every landed line to the round score, else only the best line counts). Round 429:
+# San Van-A-Slamma's solo runs kept one line, so the pros' 10500-17500 could not be beaten.
+A_S2_CUMULATIVE = h64('ContestCumulativeScoring')
+A_CUMULATIVE = h64('CumulativeScoring')
 # Skate 2 contest values copied onto the goal's local data when its template has them.
 LD_COPY = (h64('OutOfBoundsTime'), 0xFAF18C29FE10A934, 0x232D684A392208D4, 0x16BD53ABB0F7D19D)
 # Template round attributes that place it in Downtown (crowd, its props hull, the AI out-of-bounds volume).
@@ -71,6 +77,42 @@ COMPETITOR_ALIASES = {'johnson_general': 'johnson', 'brown_general': 'brown'}
 # contest has no place of its own (no hull: the mega park's GVR world stream), the online one is played with
 # the single-player version's pros, title and description (the GvR online description label has no text).
 ONLINE_PROS_FROM = {'c_3a_01_jam_mega_ol': 'c_3a_01_jam_mega', 'c_3a_01_besttrick_street_gvr_ol': 'c_3a_01_street_gvr'}
+# Round 436 (user, TEST 435: "Am I meant to be the only contestant in round 1?"): Skate 2's six online-only contests
+# carry no Competitors, AI paths or solo-run values (Skate 2 played them against other players online). Skate 2's
+# own single-player contests turn such rounds into solo runs: c_2a_03_jam_branded round 3 is its online twin's
+# timed round as a SoloRun (3 runs, AI 2000-5000 a run), c_3a_01_jam_mega round 1 the online TimedRunMulti (3 runs,
+# 120 s) as a SoloRunCycle (4 runs, 45 s each, AI 10500-17500). Skate 3's contest_shared plays a solo run in single
+# player without AI paths (IsAIActive false): at the run's start each pro gets
+# Random.GetRandomNumberRange(SoloRunAIScoreMin, SoloRunAIScoreMax) on the leaderboard and waits, pinned, at the
+# round's WaitLocation (here its start locators, as Skate 3's street_univ_01 / vert_univ_01 solo rounds); the
+# player's best run (BestSoloRunScore) is their round score. So each online-only round becomes a solo run: a timed
+# round one run of its own length, the TimedRunMulti round (Fun Track Jam round 3) a SoloRunCycle of its runs, the
+# round time shared out as the Mega Jam's. The pros are those of the Skate 2 contest of the same kind in the same
+# district (Old Town has none: the street best trick contest the other two leave).
+ONLINE_SOLO_PROS = {
+    'ol_bt_01_dt_atthemovies': 'c_2a_02_besttrick_street',      # Downtown
+    'ol_bt_02_ot_cityhall': 'c_1a_05_besttrick_street',         # Old Town: none there
+    'ol_bt_03_svm_oldspillway': 'c_2a_01_besttrick_street',     # San Van Mountain
+    'ol_jam_01_pj_jamslappy': 'c_1a_03_bowl_series',            # Projects
+    'ol_jam_02_svm_junglejam': 'c_2a_01_jam_branded',           # San Van Mountain
+    'ol_jam_03_svm_newmega': 'c_1a_01_bowl_series',             # San Van Mountain (the other one there)
+}
+# The pros' score range a run (no Skate 2 value exists for these rounds), from the solo round of the same shape:
+SOLO_BEST_LINE = (1450, 2050)    # best line (best trick): Skate 3 vert_mmcp_01's best-line solo round, its only one
+SOLO_JAM_90S = (4000, 6000)      # one long run, every line adds (jams): Skate 3 vert_univ_01's 90 s run, scaled
+SOLO_JAM_RUN = (2000, 5000)      # 45 s jam runs into an end volume: Skate 2 c_2a_03_jam_branded round 3
+# Round 438 (user, TEST 437: Fun Track Jam's pros "too easy to beat ... maybe 2.5x the current numbers. So if the score
+# was ~6000 it would become ~15000"): every range above times SOLO_SCORE_SCALE, to the nearest 50.
+SOLO_SCORE_SCALE = 2.5
+
+
+def solo_score(lo_hi, scale=1.0):
+    """A solo round's pro score range (SoloRunAIScoreMin / Max, int16 values): lo_hi times scale (the round's share of
+    a 90 s run) times SOLO_SCORE_SCALE, each to the nearest 50."""
+    return tuple(int(v * scale * SOLO_SCORE_SCALE / 50 + 0.5) * 50 for v in lo_hi)
+RUN_TIMED, RUN_SOLO, RUN_SOLO_CYCLE, RUN_TIMED_MULTI = 0, 1, 2, 4      # Contest.eRunType as both games' data key it
+A_RUN_TYPE, A_SOLO_RUNS = h64('RunType'), h64('SoloRunNum')
+A_SOLO_MIN, A_SOLO_MAX, A_ROUND_TIME = h64('SoloRunAIScoreMin'), h64('SoloRunAIScoreMax'), h64('RoundTime')
 
 
 @dataclass
@@ -89,6 +131,8 @@ class Contest(P.Photo):
     path_names: list = field(default_factory=list)  # every Skate 2 path name its rounds use
     locators: list = field(default_factory=list)    # round start locators (validated against hulls/arenas)
     online: bool = False
+    cumulative: bool = False                        # Skate 2's ContestCumulativeScoring (rounds add every line)
+    solo_runs: list = field(default_factory=list)   # round 436: online-only rounds as solo runs [dict per round]
     dlc: str = 'contest'
 
 
@@ -209,6 +253,40 @@ def s2_contests(s2, missions, kind, online=False, package='', roots=None):
 
     present = {n.split('/')[3].lower(): n.split('/')[3] for n in missions}
     goals, left_out = [], {}
+    solo_types = {}
+
+    def solo_type(key):
+        """(type, flags) of a round value Skate 2's own solo rounds carry (ONLINE_SOLO_PROS)."""
+        if not solo_types:
+            keys = {A_RUN_TYPE, A_SOLO_RUNS, A_SOLO_MIN, A_SOLO_MAX, A_ROUND_TIME}
+            for r in s2.records.values():
+                for e in r.entries:
+                    if e.key in keys:
+                        solo_types.setdefault(e.key, (e.type, e.flags))
+        return solo_types[key]
+
+    def solo_runs(g):
+        """The online-only contest's rounds as solo runs (ONLINE_SOLO_PROS); returns one dict a round."""
+        out = []
+        for i, rd in enumerate(g.rounds):
+            time_e = rd.get(A_ROUND_TIME) or g.round_root.get(A_ROUND_TIME)
+            seconds = time_e[2][1] >> 16
+            kind = rd[A_RUN_TYPE][2][1] if A_RUN_TYPE in rd else RUN_TIMED
+            if kind == RUN_TIMED_MULTI:
+                runs = rd[A_SOLO_RUNS][2][1] >> 16
+                run = dict(run_type=RUN_SOLO_CYCLE, runs=runs, seconds=seconds // runs, score=solo_score(SOLO_JAM_RUN))
+            elif kind == RUN_TIMED and A_SOLO_RUNS not in rd:
+                score = solo_score(SOLO_JAM_90S, seconds / 90) if g.cumulative else solo_score(SOLO_BEST_LINE)
+                run = dict(run_type=RUN_SOLO, runs=1, seconds=seconds, score=score)
+            else:
+                raise ValueError(f'{g.source} round {i}: run type {kind} has no solo form')
+            rd[A_RUN_TYPE] = (*solo_type(A_RUN_TYPE), G.v_int(run['run_type']))
+            rd[A_SOLO_RUNS] = (*solo_type(A_SOLO_RUNS), G.v_int(run['runs'] << 16))
+            rd[A_SOLO_MIN] = (*solo_type(A_SOLO_MIN), G.v_int(run['score'][0] << 16))
+            rd[A_SOLO_MAX] = (*solo_type(A_SOLO_MAX), G.v_int(run['score'][1] << 16))
+            rd[A_ROUND_TIME] = (time_e[0], time_e[1], G.v_int(run['seconds'] << 16))
+            out.append(dict(run, score=list(run['score'])))
+        return out
     roots = [c for root in (k['roots'] if roots is None else roots) for c in leaves(root)]
     by_name = {names.get(c, ''): c for c in roots}
     ported = set()
@@ -372,6 +450,9 @@ def s2_contests(s2, missions, kind, online=False, package='', roots=None):
         if (comp is None or comp.target is None) and source in ONLINE_PROS_FROM:
             comp = attr(by_name[ONLINE_PROS_FROM[source]], A_COMPETITORS)
             notes.append(f'online-only: competitors of {ONLINE_PROS_FROM[source]}')
+        elif (comp is None or comp.target is None) and source in ONLINE_SOLO_PROS:
+            comp = attr(by_name[ONLINE_SOLO_PROS[source]], A_COMPETITORS)
+            notes.append(f'online-only: solo runs against the pros of {ONLINE_SOLO_PROS[source]}')
         comps = [s for _, s in s2.entry_value(comp)[1].ptrs] if comp is not None and comp.target is not None else []
         comps = [COMPETITOR_ALIASES.get(c, c) for c in comps]
         ld = {}
@@ -394,6 +475,10 @@ def s2_contests(s2, missions, kind, online=False, package='', roots=None):
                     locators=[s for s in dict.fromkeys(starts) if s], online=is_online)
         g.volumes = [v for v in dict.fromkeys(volumes) if v != boundary[0]]
         g.notes += notes
+        ce = attr(coll, A_S2_CUMULATIVE, classes=(G.CH,))
+        g.cumulative = ce is not None and s2.entry_value(ce)[1] != 0
+        if source in ONLINE_SOLO_PROS:
+            g.solo_runs = solo_runs(g)
         if package:
             fe = attr(coll, G.A_FE_LOCATION, classes=(G.GD,))
             key = (struct.unpack_from('>Q', s2.owner(fe).bin, fe.target + 8)[0]
@@ -657,6 +742,8 @@ def build_contest_records(main, framework, local_template, goals, kind, ai_chara
                     v = G.hull_array([g.hulls[g.hull_sources.index(s)] for s in names if s in g.hull_sources])
                 elif key == A_ROUND_INTRO:
                     continue
+                elif key == A_INDICATORS:            # round 441: Skate 2's 'default' markers in Skate 3's orange
+                    v = ('blob', G.Blob(G.skate2_marker_colours(v[1].raw), list(v[1].ptrs)))
                 out.append((key, t, f, v))
             return out
         # The goal's round root holds Skate 2's per-contest round values (Skate 3's own keys; Danny's jam keeps
@@ -672,6 +759,10 @@ def build_contest_records(main, framework, local_template, goals, kind, ai_chara
             start = rd.get(A_START) or g.round_root.get(A_START)
             if start is not None and A_WAIT in round_types and A_WAIT not in have:
                 entries.append((A_WAIT, *round_types[A_WAIT], start[2]))
+            # Skate 2's contest-wide scoring on every round (A_CUMULATIVE above).
+            if A_CUMULATIVE in have:
+                raise ValueError(f'{g.source} round {i}: a CumulativeScoring of its own (Skate 2 scores per contest)')
+            entries.append((A_CUMULATIVE, *round_types[A_CUMULATIVE], G.v_int(1 << 24 if g.cumulative else 0)))
             recs.append(G.Rec(CLS_ROUND, f'{n}_r{i}', h64(n), entries, source=f'Skate 2 {g.source} round {i}'))
         locals_[n] = [local_template.clone(G.LD, T, n, h64(GROUP), set_=lset, drop=ldrop, add=ladd)] + recs
     return bank, fw, locals_
@@ -684,12 +775,12 @@ def contest_row(x, texts):
                 description=texts['English'][x.desc].decode('latin1'),
                 hulls=[dict(name=h, skate2_hull=s) for h, s in zip(x.hulls, x.hull_sources)],
                 location=x.location, start_location=x.start_location, stream=x.stream, online=x.online,
-                skate2_dlc_package=x.package or None,
+                cumulative=x.cumulative, skate2_dlc_package=x.package or None,
                 rounds=len(x.rounds), round_cutscenes=x.round_scenes, intro_cutscenes=x.intro_scenes,
                 intro_events=[list(e) for e in x.intro_events],
                 round_events=[None if e is None else [list(v) for v in e] for e in x.round_events],
                 intro_entries=dict(intro_entry_names(x)),
                 outro=dict(x.outro.ptrs).get(0, '') if x.outro is not None else '',
-                boundary=f'{x.boundary[0]:016X}', competitors=x.s2_competitors,
+                boundary=f'{x.boundary[0]:016X}', competitors=x.s2_competitors, solo_runs=x.solo_runs,
                 ai_route=f"ch_{KINDS[x.kind]['route']}_dwtn_{x.route_index:02d}" if x.route_index else None,
                 camera=x.camera, notes=x.notes)
