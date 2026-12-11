@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace skate3::native_scene { struct FrameScene; struct DrawItem; }
