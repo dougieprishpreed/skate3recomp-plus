@@ -2,7 +2,6 @@
 
 <p align="center">
   <b>Welcome to New San Vanelona.</b><br>
-  Visit Skate 2's iconic city from the in-game Locations menu of Skate 3.
 </p>
 
 <p align="center">
@@ -21,9 +20,9 @@
 
 ---
 
-## What's new in v0.8.0
+## What's new in v0.8
 
-The biggest update yet, and a version number to match: **Skate 2's goals have come to New San Vanelona.** Own the
+The biggest update yet: **Skate 2's goals have come to New San Vanelona.** Own the
 Spots, photos with magazine covers, films, S.K.A.T.E., races, follow-the-leader and contests are all here, on the
 city and the DLC maps, with their original intros, voices and the pros who give them. The city's people act like
 Skate 2's again, security guards are back on patrol, you can play as more of Skate 2's pros and every pedestrian of
