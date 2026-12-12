@@ -51,24 +51,22 @@ both games, and every map, Skate 3's included, looks better and runs smoother.
 
 ### New San Vanelona
 
-- **Teleports:** into S.V. Stadium (with its ramp elevators) and up the lighthouse tower, as in Skate 2.
+- **Teleports:** into S.V. Stadium (with its ramp elevators) and the training facility, as in Skate 2, as well as an extra teleport up the lighthouse tower.
 - **The Training Facility** has its own spot in Locations, with its indoor lighting and a working exit.
 - **40 places in Locations** (was 25), with New San Vanelona at the top.
-- **Pedestrians act like Skate 2's:** they sit on benches again, get angry, warn you, chase you, greet each other and
-  chat, and use the city's benches, bus shelters, ATMs and bins.
+- **Pedestrians act like Skate 2's:** they sit on benches again, get angry, warn you, chase you and use tasers. They also greet each other and
+  chat, and use the city's benches, bus shelters, ATMs and trash cans.
 - **Pedestrians stay where they belong:** no more walking onto skate ramps, pool bottoms, rooftops or containers.
-- **Security guards patrol** their no-skate zones, warn you first, radio for backup, chase you and use their tasers.
+- **MongoCorp security guards patrol** their no-skate zones, warn you first, radio for backup, chase you and use their tasers. Regular guards also react to skating in other areas.
 - **Every area has its own look:** colour, fog, sky and brightness change as you skate from area to area, like
   Skate 2 (for example the haze over Lake Sherwin). Switch it under Settings > World > Area Looks.
-- **Windows no longer sparkle** with flickering "snow".
-- **Cars honk with Skate 2's horns.**
 
 ### More skaters
 
 - **Pro Skaters:** Jake Brown, Marc Johnson and Alex Chalmers.
 - **Other Skaters:** Big Black, Sammy and Mike.
 - **New Pedestrians section:** every pedestrian of Skate 3 and Skate 2 (Businessman, Granny, Security Guard and many
-  more), each with a board. Their arms no longer stretch in a Hall of Meat bail.
+  more).
 
 ### Looks better on every map
 
