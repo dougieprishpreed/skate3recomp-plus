@@ -16,7 +16,7 @@
 </p>
 
 > [!NOTE]
-> **Up to date with Skate 3 Recomp v2.1.1.** This release includes the latest [Skate 3 Recomp](https://github.com/mchughalex/skate3recomp) fixes by [mchughalex](https://github.com/mchughalex) and its contributors. It also includes more than 20 fixes and improvements to Skate 3 itself that are being prepared as pull requests for Skate 3 Recomp, such as particles and contest crowds in the native renderer, Skate 3's water and flags, cars no longer changing paint at the edge of the screen, and smoother camera and frame pacing.
+> **Up to date with Skate 3 Recomp v2.1.1.** This release includes the latest [Skate 3 Recomp](https://github.com/mchughalex/skate3recomp) changes by [mchughalex](https://github.com/mchughalex) and its contributors. It also includes more than 20 fixes and improvements to Skate 3 itself that are being prepared as pull requests for Skate 3 Recomp, such as particles and contest crowds in the native renderer, Skate 3's water and flags, cars no longer changing paint at the edge of the screen, and smoother camera and frame pacing.
 
 ---
 
