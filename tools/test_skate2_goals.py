@@ -942,6 +942,15 @@ def check_conditions(bank, records):
     unquoted = [f'{k:016X}' for k, v in conditions.items()
                 if photo.UNQUOTED_VOLUME_ID.search(photo.strip_lua_comments(v))]
     assert not unquoted, f'objective conditions pass volume ids as Lua numbers: {unquoted}'
+    # Round 456 (log 544.1: Just Get Up There completed on the push-off): Skate 3's DMOs calls take a uint64 guid
+    # (DMOs.CreateGuid("<decimal>")) and a quoted volume id; Skate 2's bare numbers made AddDMOVolumeTester error,
+    # which counts as met.
+    assert photo.dmo_guid_args('x = DMOs.AddDMOVolumeTester(11020444654411825821);\n'
+                               'DMOs.IsDMOInVolume(vars.T, 2051882036201222, "A|b")') == \
+        'x = DMOs.AddDMOVolumeTester(DMOs.CreateGuid("11020444654411825821"));\nDMOs.IsDMOInVolume(vars.T, ' \
+        '"2051882036201222", "A|b")'
+    bare_dmo = [f'{k:016X}' for k, v in conditions.items() if photo.UNQUOTED_DMO_ID.search(photo.strip_lua_comments(v))]
+    assert not bare_dmo, f'objective conditions pass DMO guids or volume ids as Lua numbers: {bare_dmo}'
     # Round 412: 'not X >= k' is '(not X) >= k' in Lua, an error counted as met (Gonz Gap's three parts completed
     # together); the converters read it as 'not (X >= k)', and no packaged condition keeps one.
     assert photo.fix_not_precedence('if( not O.N() >= 3 )then x = not a == b end') == \
@@ -1068,13 +1077,70 @@ def check_photo_sequences(files, manifest):
             keys = [struct.unpack_from('>QQ', bank.bin, e.target + 8 + stride * i)[1] for i in range(cnt)]
             line = [h64(n + '_kt')] if sfx == '_2' else []      # round 420: the Kill It target line (421: first)
             assert keys == line + [h64(n + sfx)] + [h64(f'{n}{sfx}_p{i}') for i in range(1, k + 1)], (n, sfx)
+        # Round 453 (user: Remember This Pool? owned on two one-foot airs past 1750 together): Skate 2 kills a photo
+        # on the group's accumulated points, so the killed-it objectives keep Skate 2's conditions (no per-line
+        # points check) and a counter there leaves out the 'Killed it' line (parts_completed).
+        for name0, name2 in [(n + '_0', n + '_2')] + [(f'{n}_0_p{i}', f'{n}_2_p{i}') for i in range(1, k + 1)]:
+            own, killed = lua(name0), lua(name2)
+            assert 'own_it' not in own and 'own_it' not in killed and 'GetSequencePoints' not in killed, name2
+            want = photo.count_parts(own, n) if photo.counts_objectives(own) else own
+            assert killed == want, f'{name2}: not Skate 2\'s condition'
         for i in range(1, k + 1):
-            own, killed = lua(f'{n}_0_p{i}'), lua(f'{n}_2_p{i}')
-            assert 'own_it' not in own and ('own_it' in killed) != photo.counts_objectives(own), (n, i)
             assert not any(e.key == photo.A_SHOT_CAMERA for e in recs[(goals.OBJ, h64(f'{n}_0_p{i}'))].entries), n
-        if photo.counts_objectives(lua(n + '_0')):
-            assert 'own_it' not in lua(n + '_2'), f'{n}: the killed-it counter must count, not need points'
     return len(rows)
+
+
+def check_photo_kill_points(files, manifest):
+    """Round 453 (user: Remember This Pool? ended Owned It on two one-foot airs that passed its 1750 together; an
+    owned replay never ticked either air): its built objectives (own it [_0 counter, p1, p2]; killed it [kt, _2
+    counter, p1, p2], PointRequirement 1750) and their events and PointsValid run through the game's passes under
+    Lua 5.1 (ONE_AWARD_LUA): two lines of 1000 and 900 kill it with the second; 2000 then 300 tick the 'Killed it'
+    line with the first and the counter only with the second air; 600 and 700 complete every part but not the
+    'Killed it' line (Own It only). Returns the runs, or 0 without lupa."""
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+    import skate2_photo_goals as photo
+    A_POINTS_VALID = 0x41CBF3F0889DE6B3
+
+    def text(name, key):
+        e = next(e for e in recs[(goals.OBJ, h64(name))].entries if e.key == key)
+        t = bank.pointers[('bin', e.target)]
+        return bank.bin[t:bank.bin.find(b'\0', t)].decode('latin1')
+
+    def events(name):
+        e = next(e for e in recs[(goals.OBJ, h64(name))].entries if e.key == photo.A_TRIGGERS)
+        return ','.join(str(i) for i in range(16) if bank.bin[e.target + i])
+
+    n = 'nsv_pho_2e03_tm_burnett'
+    need = next(x for x in manifest['photos']['goals'] if x['name'] == n)['killed_it_points']
+    assert need == 1750, need
+    try:
+        import lupa.lua51 as lua51
+    except ImportError:
+        print('skip: lupa (Lua 5.1) not installed, photo Kill It points not run')
+        return 0
+    runs = 0
+    cases = [((1000, 'a'), '1000 p1 | 1000 p1'), ((900, 'b'), '1900 kt,c,p1,p2 | 1900 c,p1,p2')], \
+        [((2000, 'a'), '2000 kt,p1 | 2000 p1'), ((300, 'b'), '2300 kt,c,p1,p2 | 2300 c,p1,p2')], \
+        [((600, 'a'), '600 p1 | 600 p1'), ((700, 'b'), '1300 c,p1,p2 | 1300 c,p1,p2')]
+    for lines in cases:
+        rt = lua51.LuaRuntime()
+        rt.execute(ONE_AWARD_LUA)
+        rt.execute('TAIL = 1\nTricks = { DidSpecificTrickGroup = function() return S.done == true end }\n'
+                   'ObjectiveTrigger = { EnteredVolumesInOrder = function() return S.done == true end }\n'
+                   'ObjectivePoints.GetSequencePoints = function() return S.line or 0 end')
+        g = rt.globals()
+        killed, owned = g.new_group(need), g.new_group(0)
+        g.add(killed, 'kt', text(n + '_kt', goals.A_OBJ_DEF), text(n + '_kt', A_POINTS_VALID), events(n + '_kt'))
+        for group, sfx in ((killed, '_2'), (owned, '_0')):
+            for label, name in (('c', n + sfx), ('p1', f'{n}{sfx}_p1'), ('p2', f'{n}{sfx}_p2')):
+                g.add(group, label, text(name, goals.A_OBJ_DEF), text(name, A_POINTS_VALID), events(name))
+        groups = rt.eval('function(a, b) return {a, b} end')(killed, owned)
+        for (line, trick), expect in lines:
+            got = g.land(groups, line, trick, False)
+            assert got == expect, (n, line, got, expect)
+        runs += 1
+    return runs
 
 
 def check_photo_triggers(files, manifest):
@@ -1122,6 +1188,101 @@ def check_photo_triggers(files, manifest):
         events = [i for i in range(16) if bank.bin[e.target + i]]
         assert events == [photo.EV_SEQUENCE_COMPLETE], f'The Bank Job{sfx}: events {events}'
     return tuple(counts)
+
+
+def check_photo_activation(files, manifest):
+    """Round 456 (user, log 544: Train Hopping never completed; Bowels Of MongoCorp completed late with a reel of
+    the landing alone; The Poop Deck Pool owned on 66 points): each photo objective (own it _0, killed it _2 and
+    their parts) carries its Skate 2 objective's activation in Skate 3's numbering (Skate 2 1-4 = Skate 3 2-5) and,
+    for the boundary modes, its ScoringBoundary; the own-it group carries Skate 2's PointRequirement where set.
+    Returns {Skate 3 mode: photos whose objective 0 uses it}."""
+    import skate2_photo_goals as photo
+    bank = vault(files, f'data/db/challengebanks/{goals.BANK_VAULT}')
+    recs = {(r.cls, r.collection): r for r in bank.records()}
+
+    def entry(cls, name, key):
+        return next((e for e in recs[(cls, h64(name))].entries if e.key == key), None)
+
+    assert photo.S2_ACTIVATION_TO_S3 == {0: 0, 1: 2, 2: 3, 3: 4, 4: 5}
+    rows = manifest.get('photos', {}).get('goals', [])
+    modes = {}
+    for x in rows:
+        n, k = x['name'], x.get('sequence', 0)
+        acts, sbs = x['activation'], x['scoring_boundaries']
+        assert len(acts) == k + 1 == len(sbs), (n, acts, k)
+        modes.setdefault(acts[0], []).append(n)
+        for sfx in ('_0', '_2'):
+            for i, name in enumerate([n + sfx] + [f'{n}{sfx}_p{j}' for j in range(1, k + 1)]):
+                e = entry(goals.OBJ, name, photo.A_ACTIVATION)
+                assert e is not None and e.value == acts[i], f'{name}: activation {e and e.value}, Skate 2 {acts[i]}'
+                b = entry(goals.OBJ, name, photo.A_SCORING_BOUNDARY)
+                if acts[i] in photo.BOUNDARY_MODES:
+                    assert b is not None and f'{struct.unpack_from(">Q", bank.bin, b.target + 8)[0]:016X}' == sbs[i], \
+                        f'{name}: ScoringBoundary for activation {acts[i]}'
+        req = entry(goals.OG, n + '_0', h64('PointRequirement'))
+        own = x.get('own_it_points', 0)
+        if own:
+            assert req is not None and req.value == own, f'{n}: own it PointRequirement {req and req.value}, Skate 2 {own}'
+        else:
+            assert req is None or req.value == 0, f'{n}: own it PointRequirement {req.value} without Skate 2 one'
+    by_source = {x['source']: x for x in rows}
+    for source, want in (('m_6p_03_photo_pool_thrasher_3', 2), ('m_7c_03_photo_cover_sm_3', 0),
+                         ('m_1a_06_photo_puzzle', 0), ('m_5b_04_photo_sbm_appleyard', 5)):
+        assert by_source[source]['activation'][0] == want, (source, by_source[source]['activation'])
+    assert by_source['m_2e_06_photo_tm_burnette']['own_it_points'] == 750
+    # Round 457 (user, log 545: Train Hopping completed on one gap, its other volumes left from tries ended by a
+    # session-marker return): each photo's local data carries Skate 2's 'the session marker restarts the
+    # objectives' flag (objectives_shared: every photo), which Skate 3's photos leave off.
+    for x in rows:
+        assert x['marker_resets'] == 16777216, (x['name'], x['marker_resets'])
+        lv = vault(files, f'data/db/challenge_local_data/{x["name"]}')
+        rec = next(r for r in lv.records() if r.cls == goals.LD)
+        e = next((e for e in rec.entries if e.key == photo.A_MARKER_RESETS), None)
+        assert e is not None and e.value == 16777216, f'{x["name"]}: local data marker flag {e and e.value}'
+    # Round 458 (user): Trees Are Your Friend's Kill It at 1500 (Skate 2 3000; the rewards keep Skate 2's tier) and
+    # its Own It objective text naming the 700 (label _OWN_0, the requirement as its text parameter); its Kill It
+    # objective keeps Skate 2's text. No other photo changes its score.
+    trees = by_source['m_1x_25_photo_scho']
+    assert (trees['killed_it_points'], trees['skate2_killed_it_points'], trees['own_it_points']) == (1500, 3000, 700)
+    assert trees['rewards'] == [3125, 12500], trees['rewards']
+    for x in rows:
+        assert x['killed_it_points'] == x['skate2_killed_it_points'] or x is trees, x['name']
+    tn = trees['name']
+    own_def, kill_def = entry(goals.OBJ, tn + '_0', goals.A_OBJ_DEF), entry(goals.OBJ, tn + '_2', goals.A_OBJ_DEF)
+    assert bank.string(bank.pointers[('bin', own_def.target + 12)]) == f'ID_CHALLENGE_{tn.upper()}_OWN_0'
+    assert bank.string(bank.pointers[('bin', own_def.target + 16)]) == '700'
+    assert bank.string(bank.pointers[('bin', kill_def.target + 12)]) == f'ID_CHALLENGE_{tn.upper()}_OBJ_0'
+    tables = {p.split('/')[3]: goals.read_label_table(d) for p, d in files.items()
+              if p.startswith('data/fe/languages/') and 'HISTOGRAM' not in p and p.endswith('.BIN')}
+    texts = {lang: tables[lang.lower()].get(dlc.label_id(f'ID_CHALLENGE_{tn.upper()}_OWN_0')) for lang in photo.G.EUROPEAN}
+    assert texts['English'] == b'Grind the Rail past the Tree in a {0:points} pt Line', texts['English']
+    assert all(t and b'{0:points}' in t for t in texts.values()), texts
+    # Round 457 (user: port the films too): film and team film parts carry their Skate 2 objective's activation.
+    film_modes = {}
+    for kind in ('films', 'anywhere_films'):
+        for x in manifest[kind]['goals']:
+            acts, sbs = x['activation'], x['scoring_boundaries']
+            assert len(acts) == x['parts'] == len(sbs) == len(x['skate2_activation']), (x['name'], acts)
+            # Skate 2's, but parts the one-line rule evaluates past a line end (P.film_part_activation): 5 -> 0
+            for i, (m, s2m) in enumerate(zip(acts, x['skate2_activation'])):
+                assert m == s2m or (s2m == 5 and m == 0 and any(f'{i}' in n and 'keep activation 0' in n for n in x['notes'])), (x['name'], i)
+            for i, m in enumerate(acts):
+                name = f'{x["name"]}_p{i}'
+                e = entry(goals.OBJ, name, photo.A_ACTIVATION)
+                assert e is not None and e.value == m, f'{name}: activation {e and e.value}, Skate 2 {m}'
+                b = entry(goals.OBJ, name, photo.A_SCORING_BOUNDARY)
+                if m in photo.BOUNDARY_MODES:
+                    assert b is not None and f'{struct.unpack_from(">Q", bank.bin, b.target + 8)[0]:016X}' == sbs[i], \
+                        f'{name}: ScoringBoundary for activation {m}'
+                film_modes[m] = film_modes.get(m, 0) + 1
+    haslam = next(x for x in manifest['films']['goals'] if x['source'].startswith('m_4k_01'))
+    assert haslam['activation'] == [2, 2, 2], haslam['activation']
+    # Around The Outside: its two manual-hold parts stay 0, its line parts 5; Hit And Bounce's counter stays 0
+    outside = next(x for x in manifest['films']['goals'] if x['source'].startswith('m_2x_04'))
+    assert outside['activation'] == [5, 0, 0, 5] and outside['skate2_activation'] == [5, 5, 5, 5], outside
+    bounce = next(x for x in manifest['films']['goals'] if x['source'].startswith('m_4e_01'))
+    assert bounce['activation'] == [0, 5, 5, 5], bounce['activation']
+    return {m: len(v) for m, v in sorted(modes.items())}, dict(sorted(film_modes.items()))
 
 
 def check_unique_trick_groups(files, manifest):
@@ -2759,11 +2920,19 @@ def main():
     texts = check_objectives(files, manifest)
     n_afilms = check_anywhere_films(files, manifest)
     print(f'{n_afilms} anywhere team films (Skate 3 team film parts, Team filter)')
-    print(f'{check_photo_sequences(files, manifest)} multi-objective photos (each objective in own it and killed it)')
+    print(f'{check_photo_sequences(files, manifest)} multi-objective photos (each objective in own it and killed it, '
+          'Skate 2\'s conditions in both)')
+    if check_photo_kill_points(files, manifest):
+        print('Remember This Pool?: Kill It on the two airs\' lines together (1000 + 900 of 1750), the Killed it '
+              'line kept out of the counter (Lua 5.1 run of the built objectives)')
     t_land, t_frame, t_other = check_photo_triggers(files, manifest)
     print(f'photo objectives evaluated on Skate 2\'s own events: {t_land} when the line lands, {t_frame} every frame '
           f'(each checks SequenceCompleted or volumes), {t_other} on other events (The Bank Job: the line lands '
           'only)')
+    photo_modes, film_modes = check_photo_activation(files, manifest)
+    print(f'photo objectives in Skate 2\'s activation (Skate 3 mode: photos) {photo_modes}; Train Hopping inside its '
+          f'boundary, Bowels always, Poop Deck Pool own it at 750 points; session marker restarts every photo\'s '
+          f'objectives; film / team film parts by mode {film_modes}')
     print(f'{check_unique_trick_groups(files, manifest)} photos/films carry their Skate 2 unique-trick group')
     print(f'{check_film_markers(files, manifest)} films carry their Skate 2 challenge markers (local data)')
     print(f'{check_marker_colours(files)} named markers in a Skate 2 colour (none in Skate 3\'s blue default)')

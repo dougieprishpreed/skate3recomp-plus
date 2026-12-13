@@ -16,7 +16,8 @@
 REXCVAR_DEFINE_INT32(skate3_settings_revision, 0, "Skate 3",
                      "One-time settings corrections already applied to this settings.toml "
                      "(managed by the game; 1 = v0.2a present-mode reset, 2 = v0.2b menu "
-                     "skater portraits off, 3 = v0.8.0 New San Van features on)")
+                     "skater portraits off, 3 = v0.8.0 New San Van features on, 4 = v0.8.1 Skate 3 car "
+                     "horns)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace skate3 {
@@ -102,7 +103,7 @@ void EnsureDiagnosticSettings(const std::filesystem::path& path) {
 }
 
 void ApplySettingsRevisions(const std::filesystem::path& path) {
-  constexpr int32_t kCurrentRevision = 3;
+  constexpr int32_t kCurrentRevision = 4;
   const int32_t revision = REXCVAR_GET(skate3_settings_revision);
   if (revision >= kCurrentRevision) {
     return;
@@ -141,6 +142,12 @@ void ApplySettingsRevisions(const std::filesystem::path& path) {
     set("skate3_skate2_guard_patrols", "true");
     set("skate3_skate2_goal_arrows", "true");
     set("skate3_native_render_scene_photo_nsv_native_shot", "true");
+  }
+  // 4 (v0.8.1): New San Van car horns back to Skate 3's own (v0.8.0 saved
+  // Skate 2's on): they sound better and the odd doubled horn comes up less
+  // often. Skate 2's stay one setting away.
+  if (revision < 4) {
+    set("skate3_skate2_original_horns", "false");
   }
   REXCVAR_SET(skate3_settings_revision, kCurrentRevision);
   names.push_back("skate3_settings_revision");

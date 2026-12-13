@@ -1,21 +1,25 @@
 """Stage the three runner packages as GitHub release assets the in-game updater recognises.
 
-  python tools/stage_release.py --tag v0.2a --artifacts <folder> [--output out/release/v0.2a]
+  python tools/stage_release.py --tag v0.8a --artifacts <folder> [--output out/release/v0.8.1]
 
 <folder> holds the downloaded runner artifacts: Skate3Recomp-Plus-<platform>.zip
 (+ .zip.sha256) and <platform>-build.json for win-amd64, linux-amd64 and
 macos-arm64. Each package is verified against its runner checksum and build
 record, then copied byte-for-byte as
   Skate3Recomp-Plus-<tag>-Windows-x64.zip / -Linux-x64.zip / -macOS-arm64.zip
-with .sha256 files and SHA256SUMS.txt. Upload those three ZIPs to a GitHub
-release whose tag is <tag> (not a pre-release): players running an older
-version are then offered the update at startup.
+with .sha256 files and SHA256SUMS.txt (<version> below). Upload those three ZIPs
+to a GitHub release whose tag is <tag> (not a pre-release): players running an
+older version are then offered the update at startup.
 
 The tag's letter is the patch number of the build's numeric version
-(v0.2 = 0.2.0, v0.2a = 0.2.1; v0.8.0 is tagged v0.8 so v0.2e's updater offers it;
-v0.8.1-style tags are read from v0.8.0 on); the runner builds must carry that version and a
-release (non -dev) display name, so set SKATE3_FULL_VERSION in CMakeLists.txt
-first. Nothing is uploaded or published by this script.
+(v0.2 = 0.2.0, v0.2a = 0.2.1, v0.8a = 0.8.1); v0.8.1-style tags are read from
+v0.8.0 on. The updaters up to v0.2e read only v<major>.<minor>[letter], so
+v0.8.0 was tagged v0.8 and v0.8.1 is tagged v0.8a (titled v0.8.1) to bring
+v0.2e players onto it; from v0.8.2 on tags are v0.8.2 (user, round 453). From
+0.3 on the ZIPs and the output folder carry the numeric version (v0.8.1), the
+name players see in the v0.8.0+ updater. The runner builds must carry that
+version and a release (non -dev) display name, so set SKATE3_FULL_VERSION in
+CMakeLists.txt first. Nothing is uploaded or published by this script.
 """
 from __future__ import annotations
 
@@ -44,6 +48,12 @@ def tag_version(tag: str) -> str:
     return f'{int(m[1])}.{int(m[2])}.{patch}'
 
 
+def version_name(tag: str, numeric: str) -> str:
+    """The release's player-facing name: v<numeric> from 0.3 on (update_version::Display), else the tag."""
+    major, minor, _ = (int(x) for x in numeric.split('.'))
+    return f'v{numeric}' if (major, minor) >= (0, 3) else tag
+
+
 def sha256(path: Path) -> str:
     with path.open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
@@ -56,7 +66,8 @@ def main():
     ap.add_argument('--output', type=Path)
     a = ap.parse_args()
     numeric = tag_version(a.tag)
-    output = a.output or ROOT / 'out/release' / a.tag
+    release_name = version_name(a.tag, numeric)
+    output = a.output or ROOT / 'out/release' / release_name
     if output.exists():
         raise SystemExit(f'{output} exists; existing releases are preserved')
     staged = []
@@ -82,7 +93,7 @@ def main():
             tops = {n.split('/')[0] for n in z.namelist()}
             if tops != {f'Skate3Recomp-Plus-{platform}'} or z.testzip() is not None:
                 raise SystemExit(f'{package.name} has an unexpected layout')
-        staged.append((package, f'Skate3Recomp-Plus-{a.tag}-{label}.zip', digest, record))
+        staged.append((package, f'Skate3Recomp-Plus-{release_name}-{label}.zip', digest, record))
     output.mkdir(parents=True)
     sums = []
     for package, name, digest, record in staged:
@@ -93,9 +104,12 @@ def main():
         shutil.copyfile(record, output / record.name)
         sums.append(f'{digest}  {name}')
     (output / 'SHA256SUMS.txt').write_text('\n'.join(sums) + '\n')
-    print(f'Staged {a.tag} ({numeric}) in {output}:')
+    print(f'Staged {release_name} ({numeric}) in {output}:')
     for line in sums:
         print('  ' + line)
+    print(f'Release: tag {a.tag}, title {release_name}' + (
+        f' (the v0.2e and older updaters show it as {a.tag})'
+        if release_name != a.tag and re.search('[a-z]$', a.tag) else ''))
 
 
 if __name__ == '__main__':

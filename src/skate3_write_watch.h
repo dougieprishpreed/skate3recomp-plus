@@ -12,6 +12,11 @@ void Start();
 // request: every write is logged like the animation runtime watch, labelled with `label` (a string literal).
 void WatchGuestWord(uint32_t address, const char* label);
 
+// Watches up to two guest words (DR0, and DR1 when `second` is not 0) for a diagnostic its caller gates on its own
+// switch, replacing the previous request: every write is logged with `label` (a string literal), the writer and the
+// guest caller chain. The watcher picks the request up at once.
+void WatchGuestWords(uint32_t first, uint32_t second, const char* label);
+
 // Crash report (round 380): an unhandled-exception filter that, before Windows writes its minidump (which holds no
 // guest memory), writes logs/crash_guest_<tick>.txt next to the executable: the fault, the host registers, the
 // crashing guest thread's registers and call chain (back chain from r1, saved lr at caller sp - 8), and the guest

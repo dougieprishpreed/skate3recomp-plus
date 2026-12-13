@@ -20,6 +20,7 @@
 #include "skate3_native_scene.h"
 
 REXCVAR_DECLARE(bool, skate3_native_render_scene_capture_log);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_stretch_guard_dump);
 
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_palette_serve, true, "Skate 3",
                     "Serve character bone palettes from the game's own packed "
@@ -128,6 +129,8 @@ std::atomic<uint64_t> c_pal_serve_ident_skip{0};
 // m_matrices snapshotted around instance teardown/transition serves rows
 // the game would never upload (weighted verts collapse to the origin).
 std::atomic<uint64_t> c_pal_serve_bad_rows{0};
+// Candidates refused for holding fewer rows than the mesh's vertices use.
+std::atomic<uint64_t> c_pal_serve_short{0};
 // Entity-exact primary picks: serves where the winning candidate carried the
 // item's own entity stamp / serves of a mapped item that had to fall back to
 // content matching / picks where the entity-exact candidate and the
@@ -322,10 +325,16 @@ void SnapshotLwEntity(uint8_t* base, uint32_t entity) {
     if (!PlausiblePtr(model) || !PlausiblePtr(actx) || !PlausiblePtr(matrices)) {
       continue;
     }
-    // Model walk mirrors the writer's own: mesh table at +0x24 (ptr array,
-    // stride 4), mesh count u16 at +0x32, bone-count gate u16 at +0x34
-    // (<= 80, same gate the writer applies). Every bone count must land in
-    // 1..96; a wrong table shape fails here and the instance is skipped.
+    // Model walk mirrors the writer's own (sub_827C1D38): mesh table at
+    // +0x24 with 8-byte entries {mesh, word} (`addi r27,r27,8`; the same
+    // shape AddRenderInstance walks, PlausibleRModel), mesh count u16 at
+    // +0x32, bone-count gate u16 at +0x34 (<= 80, same gate the writer
+    // applies). A 0-bone mesh writes no rows; every count must land in
+    // 0..96. Round 455: this walk stepped the table by 4 bytes, so mesh 1
+    // read its bone count through the entry's second word (a pointer in the
+    // character/prop form) and every later slice sat at the wrong rows: the
+    // 1- and 7-row "slices" served to 34-bone pedestrian bodies (dev log 541)
+    // and the cars with rows of other meshes (dev log 542).
     uint32_t count_w = 0, table = 0, gate_w = 0;
     if (!LoadU32(base, model + 0x30, &count_w) ||
         !LoadU32(base, model + 0x24, &table) ||
@@ -341,8 +350,8 @@ void SnapshotLwEntity(uint8_t* base, uint32_t entity) {
     bool ok = true;
     for (uint32_t k = 0; k < nmesh && ok; ++k) {
       uint32_t mesh = 0, bc = 0;
-      ok = LoadU32(base, table + k * 4, &mesh) && PlausiblePtr(mesh) &&
-           LoadU32(base, mesh + 0x48, &bc) && bc >= 1 && bc <= 96;
+      ok = LoadU32(base, table + k * 8, &mesh) && PlausiblePtr(mesh) &&
+           LoadU32(base, mesh + 0x48, &bc) && bc <= 96;
       if (ok) {
         bones[k] = bc;
         total += bc;
@@ -371,6 +380,9 @@ void SnapshotLwEntity(uint8_t* base, uint32_t entity) {
     std::memcpy(g_pack_rows.data() + ofs, host, size_t(total) * 12 * sizeof(float));
     uint32_t row = 0;
     for (uint32_t k = 0; k < nmesh; ++k) {
+      if (bones[k] == 0) {
+        continue;  // no rows written for it; its ctx has no LW slice
+      }
       PackSnap snap;
       snap.inst = rec;
       snap.entity = entity;
@@ -541,6 +553,14 @@ uint32_t ServeAuthoritativePalettesImpl(uint8_t* base,
     }
     const uint32_t published = uint32_t(item.bones.size() / 12);
     const uint32_t needed = NeededRowsCached(base, item);
+    // Round 450: rows the mesh's vertices use, from ALL of its decoded
+    // vertices (`needed` samples 32). No candidate with fewer rows can be
+    // this mesh's palette: the exact per-piece windows (LW slices, UBT parts)
+    // never checked, so a ctx slot paired with a 1- or 7-bone piece served
+    // its rows to a 34-bone pedestrian body and the zero-filled rest pulled
+    // most of the body to the world origin (dev log 541 stretch dumps).
+    const uint32_t need_min =
+        std::max(needed, skate3::native_scene::MeshSkinRowsNeeded(item.mesh));
     // Identity filter: when the ctx -> entity store maps this item, any
     // candidate stamped with a DIFFERENT owning entity is structurally the
     // wrong character; no containment/content/proximity evidence can
@@ -625,6 +645,32 @@ uint32_t ServeAuthoritativePalettesImpl(uint8_t* base,
       for (const PackSnap& snap : packs) {
         if (ident_mapped && snap.entity != 0 && snap.entity != ident.entity) {
           c_pal_serve_ident_skip.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        if (snap.rows < need_min) {
+          c_pal_serve_short.fetch_add(1, std::memory_order_relaxed);
+          // Name only candidates that would otherwise have been considered:
+          // the item's ctx inside the pack's window (exact slices and
+          // instance windows), or a UBT part whose count the content match
+          // accepts (rows == needed). Round 455: every shorter UBT part of
+          // the same skater used to be named too, so the player's own
+          // sibling pieces spent all 24 lines in the first second (logs
+          // 542-544).
+          const bool in_window =
+              item.ctx >= snap.arr_begin &&
+              item.ctx < snap.arr_begin + snap.arr_bytes &&
+              (item.ctx - snap.arr_begin) % kCtxStride == 0;
+          static std::atomic<uint32_t> s_short_logged{0};
+          if ((in_window || (snap.ubt && snap.rows == needed)) &&
+              REXCVAR_GET(skate3_native_render_scene_stretch_guard_dump) &&
+              s_short_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+            REXLOG_INFO(
+                "native-palette: pack REFUSED mesh={:08X} ctx={:08X} fam={} "
+                "rows={} < mesh needs {} (sampled {}) window={} ubt={} ent={:08X}",
+                item.mesh, item.ctx, item.char_family, snap.rows, need_min, needed,
+                snap.arr_bytes == kCtxStride ? "exact" : "instance", snap.ubt ? 1 : 0,
+                snap.entity);
+          }
           continue;
         }
         const bool contains =
@@ -773,6 +819,12 @@ uint32_t ServeAuthoritativePalettesImpl(uint8_t* base,
       continue;
     }
     uint32_t n = std::min(published, pick->rows);
+    if (n < need_min) {
+      // The item's own palette holds fewer rows than its mesh uses: serving
+      // would zero-fill rows the vertices read.
+      c_pal_serve_short.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
     float conv[96 * 12];  // loop-scoped: pick_rows may alias it below
     if (pick->ubt) {
       // UpdateBoneTransforms writes rw::math::vpu::Matrix44 (64-byte 4x4)
@@ -917,10 +969,11 @@ void MaybeLog() {
   };
   REXLOG_INFO(
       "native-palette: frame {} srv[hit={} miss={} hyst={} ident_skip={} "
-      "bad_rows={} eprim={}/{}/{} unread={}] ubt[48={} 44={} o={} lay={} "
+      "bad_rows={} short={} eprim={}/{}/{} unread={}] ubt[48={} 44={} o={} lay={} "
       "snap={} arr={} rej={}]",
       g_frames, x(c_pal_served), x(c_pal_serve_miss), x(c_pal_hyst),
-      x(c_pal_serve_ident_skip), x(c_pal_serve_bad_rows), x(c_pal_ident_exact),
+      x(c_pal_serve_ident_skip), x(c_pal_serve_bad_rows), x(c_pal_serve_short),
+      x(c_pal_ident_exact),
       x(c_pal_ident_fallback), x(c_pal_ident_prim_div), x(c_pal_unreadable),
       g_ubt_vote48.load(std::memory_order_relaxed),
       g_ubt_vote44.load(std::memory_order_relaxed),

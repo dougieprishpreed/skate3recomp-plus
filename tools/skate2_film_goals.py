@@ -254,6 +254,7 @@ def s2_films(s2, missions, roots=None, package='', inherit=None):
             left_out[source] = 'no challenge boundary, intro or locator'
             continue
         parts, volumes, labels, params, scoring, huds, fixes, triggers = [], [], [], [], [], [], [], []
+        activations = []
         part_kinds = {}
         for i in range(count):
             ocls, ocoll = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
@@ -265,6 +266,7 @@ def s2_films(s2, missions, roots=None, package='', inherit=None):
                 break
             huds.append(P.objective_hud(inherit, ocls, ocoll))
             triggers.append(P.objective_triggers(inherit, ocls, ocoll))
+            activations.append(P.objective_activation(inherit, ocls, ocoll))
             ptrs = dict(s2.entry_value(definition)[1].ptrs)
             lua = P.quote_volume_ids(ptrs.get(0, ''), source)
             fixes += P.misparsed_not(P.strip_lua_comments(ptrs.get(0, '')))
@@ -311,6 +313,7 @@ def s2_films(s2, missions, roots=None, package='', inherit=None):
         f.lua_fixes = fixes
         f.unique_staggered = staggered
         f.s2_triggers = triggers
+        f.s2_activation = activations
         f.volumes = volumes
         f.spot_volumes = scoring
         if competitors := attr(coll, P.A_COMPETITORS):
@@ -435,11 +438,16 @@ def build_film_records(main, framework, local_template, films, ai_characters=fro
                 add=[] if has_points else [(h64('PointRequirement'), point_type.type, point_type.flags,
                                             G.v_int(target))]))
             bank.append(P.kill_target_objective(main, n, target))
+        f.part_activation, kept_zero = [], []
         for i, (lua, indicators) in enumerate(f.parts):
             triggers = part_triggers(union, f.s2_triggers[i], lua, f'{n}_p{i}')
+            every_frame = not own_events(f.s2_triggers[i], lua)
+            activation, kept = P.film_part_activation(f.s2_activation[i], lua, every_frame)
+            f.part_activation.append(activation)
+            if kept:
+                kept_zero.append(i)
             # One line per objective (round 423, P.one_line_points).
-            lua, part_hud = P.one_line_points(lua, f.s2_objective_hud[i], f'{n}_p{i}',
-                                              every_frame=not own_events(f.s2_triggers[i], lua))
+            lua, part_hud = P.one_line_points(lua, f.s2_objective_hud[i], f'{n}_p{i}', every_frame=every_frame)
             obj_set = {h64('Name'): G.v_str(f'{n}_p{i}'),
                        G.A_OBJ_DEF: P.objective_definition(main, TEMPLATE + '_0', lua, f.objective_label(i),
                                                            f.objective_param(i)),
@@ -452,8 +460,16 @@ def build_film_records(main, framework, local_template, films, ai_characters=fro
             # Skate 2's DisplayInHUD / FractionTotal (round 405: helper objectives listed as empty rows).
             hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', part_hud)
             obj_set.update(hud_set)
+            # Skate 2's activation in Skate 3's numbering and its ScoringBoundary where the mode reads it (round
+            # 457, P.S2_ACTIVATION_TO_S3; every part had the template's 0), but for parts our one-line rule
+            # evaluates past a line end (P.film_part_activation).
+            act_set, act_add = P.activation_set_add(main, TEMPLATE + '_0', activation)
+            obj_set.update(act_set)
             bank.append(main.clone('challenge_objective', TEMPLATE + '_0', f'{n}_p{i}', h64(n),
-                                   set_=obj_set, drop=drop, add=hud_add))
+                                   set_=obj_set, drop=drop, add=hud_add + act_add))
+        if kept_zero:
+            f.notes.append(f'parts {kept_zero} keep activation 0 (Skate 2: during a line): the one-line rule '
+                           'evaluates them past a line end (manual hold / completed-part count)')
         local_set = {P.A_BOUNDARY: G.trigger(*f.boundary), h64('StartLocation'): G.v_str(f.start_location),
                      h64('IntroPresentationEvents'): G.intro_event(intro_template, f.intro)}
         if f.photographer is not None:

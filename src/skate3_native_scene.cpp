@@ -1250,7 +1250,9 @@ REXCVAR_DEFINE_BOOL(skate3_native_render_scene_stretch_guard_dump, false, "Skate
                     "On a stretch veto, dump the full bone palette and probe "
                     "verts to logs/stretch_f<family>_<n>_<mesh>.txt (first 6 "
                     "trips of each character family) for offline diagnosis "
-                    "of which rows are junk")
+                    "of which rows are junk; also log palette sources refused "
+                    "for having fewer rows than the mesh's vertices use and "
+                    "skin probe sweeps")
     .debug_only()
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(skate3_native_render_scene_lm_dump, false, "Skate 3",
@@ -8650,6 +8652,8 @@ bool CornersOutsideFrustum(const float (&corners)[8][3], const float vp[16],
   return false;
 }
 
+uint32_t MeshSkinRowsNeeded(uint32_t mesh) { return SkinProbeRowsNeeded(mesh); }
+
 // The item's world-space bbox against the frustum (statics: bbox is
 // mesh-local, world transforms it; fmt-57 absolute geometry carries an
 // identity world with world-space bounds).
@@ -13546,7 +13550,25 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         float rows[96 * 12];
         const uint32_t n =
             skate3::native_lw::LookupLwPalette(item.ctx, rows, 96 * 12);
-        if (n != 0 && size_t(n) * 12 <= item.bones.size()) {
+        // Round 450: the slice must hold every row the drawn mesh's vertices
+        // use. A shorter slice was packed for another mesh of the entity
+        // (ctx slot paired with a different piece); copying it replaced only
+        // its first rows and left the rest on the guessed caster-bank pose,
+        // which skinned parts of the car hundreds of meters away (dev log
+        // 541: rows of a parked car 220-680 m off inside moving cars).
+        const uint32_t need = SkinProbeRowsNeeded(item.mesh);
+        if (n != 0 && need != 0 && n < need) {
+          g_lw_pal_short.fetch_add(1, std::memory_order_relaxed);
+          static std::atomic<uint32_t> s_short_logged{0};
+          if (REXCVAR_GET(skate3_native_render_scene_stretch_guard_dump) &&
+              s_short_logged.fetch_add(1, std::memory_order_relaxed) < 24) {
+            REXLOG_INFO(
+                "native-scene: LW palette REFUSED ctx={:08X} mesh={:08X} fam={} "
+                "src={} rows={} < mesh needs {}",
+                item.ctx, item.mesh, item.char_family, item.dbg_src, n, need);
+          }
+        } else if (n != 0 && size_t(n) * 12 <= item.bones.size()) {
+          // need == 0: not decoded yet, nothing is drawn for it this frame.
           std::memcpy(item.bones.data(), rows, size_t(n) * 12 * sizeof(float));
           item.caster_bank = false;
           item.dbg_src = 10;  // lw palette substitution
@@ -14821,6 +14843,8 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
         if (pit == g_skin_probe.end()) {
           continue;  // not decoded yet: nothing will be drawn either
         }
+        // Drawn this frame: the decode's overflow sweep must keep it.
+        pit->second.last_frame = g_guest_frame;
         probe = pit->second;
       }
       const float bind_diag = BindDiag(item);
@@ -14859,11 +14883,11 @@ void BuildFrameScene(uint8_t* base, const SubmitRecord* records, size_t count) {
       if (ln < 24 || (ln & 255u) == 0) {
         REXLOG_INFO(
             "native-scene: STRETCH veto mesh={:08X} fam={} ropa={} src={} "
-            "caster={} spread={:.1f} bind={:.2f} n={} fp_match={} "
+            "caster={} spread={:.1f} bind={:.2f} n={} fp_match={} need={} "
             "bone0_t=({:.1f},{:.1f},{:.1f})",
             item.mesh, item.char_family, item.ropa ? 1 : 0, item.dbg_src,
             item.caster_bank ? 1 : 0, spread, bind_diag, n,
-            probe.fp == item.fingerprint ? 1 : 0, item.bones[3],
+            probe.fp == item.fingerprint ? 1 : 0, probe.bone_hi + 1, item.bones[3],
             item.bones[7], item.bones[11]);
       }
       // Dump quota per character family (round 428: the select screen's fam 3

@@ -176,7 +176,10 @@ def build_hom_records(main, framework, homs):
             if triggers is not None and A_TRIGGERS in t_obj:
                 set_[A_TRIGGERS] = ('blob', G.Blob(bytes(triggers.raw)))
             if activation is not None and G.A_ACTIVATION in t_obj:
-                set_[G.A_ACTIVATION] = G.v_int(activation)
+                # Skate 2's activation in Skate 3's numbering (round 456, skate2_photo_goals.S2_ACTIVATION_TO_S3:
+                # Skate 3 inserted a mode at 1, so Skate 2's wipeout mode 3 is Skate 3's 4).
+                import skate2_photo_goals as P
+                set_[G.A_ACTIVATION] = G.v_int(P.S2_ACTIVATION_TO_S3[activation])
             bank.append(main.clone('challenge_objective', TEMPLATE_OBJECTIVE, g.objective_name(i), h64(n), set_=set_))
         locals_[n] = G.Rec('challenge_local_data', n, h64(GROUP), [], source=f'Skate 3 {TEMPLATE} (empty)')
     return bank, fw, locals_

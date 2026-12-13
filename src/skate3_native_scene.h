@@ -746,6 +746,11 @@ float CharFadeAlpha(const DrawItem& item);
 // per-item profiling attribution.
 bool ItemOutsideFrustum(const DrawItem& it, const float vp[16], float margin);
 
+// Bone rows a skinned mesh's own vertices use (highest weighted blend index +
+// 1, from its GPU-resident decode); 0 = not decoded yet. Palette sources with
+// fewer rows were packed for another mesh and must not be served to this one.
+uint32_t MeshSkinRowsNeeded(uint32_t mesh);
+
 // Occlusion-cull handoff for the guest-side dispatch filter (defined in
 // skate3_native_scene_gpu.cpp): copies the most recent render frame's
 // culled-static MeshContext set (sorted ascending) into `out`, clearing it

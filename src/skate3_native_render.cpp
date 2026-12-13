@@ -1028,7 +1028,7 @@ extern "C" REX_FUNC(sub_827C1188) {
   const uint32_t entity = ctx.r3.u32;
   __imp__sub_827C1188(ctx, base);
   if (skate3::native_render::Enabled()) {
-    skate3::native_lw::OnLwEntityTick(base, entity);
+    skate3::native_lw::OnLwEntityTick(base, entity, false);
   }
   skate3::world_loading::GiverPresTick(ctx, base, entity);
 }
@@ -1582,6 +1582,10 @@ extern "C" REX_FUNC(sub_827C1D38) {
   __imp__sub_827C1D38(ctx, base);
   if (skate3::native_render::Enabled()) {
     skate3::native_palette::OnLwPack(base, entity);
+    // Round 455: the LW store's palette slices come from here, right after
+    // the writer filled m_matrices (cLivingWorldPresEntity::Update runs
+    // earlier in the tick and may already have switched the LOD).
+    skate3::native_lw::OnLwEntityTick(base, entity, true);
   }
 }
 

@@ -45,7 +45,7 @@ const std::vector<NsvComponent>& NsvComponents() {
       {"guard_patrols", {"guard-patrols-v1/GUARD_PATROLS_COMPLETE_V1"}, true, false, {}},
       {"area_looks", {"area-looks-v1/AREA_LOOKS_COMPLETE_V1"}, true, false, {}},
       {"goals",
-       {"goals-v1/GOALS_COMPLETE_V1",
+       {"goals-v1/GOALS_COMPLETE_V2",
         "CONTENT/00000002/4E53564D4F442D474F414C532D534B322D4F545345/nsvgoals_00000000.big"},
        true, true, {}},
   };

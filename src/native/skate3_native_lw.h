@@ -20,10 +20,16 @@
 
 namespace skate3::native_lw {
 
-// sub_827C1188 EXIT (sim thread): read the entity's fresh opacity and map
-// it onto every MeshContext the entity binds. Cheap (a dozen guarded loads
-// per entity); called only while the native renderer is enabled.
-void OnLwEntityTick(uint8_t* base, uint32_t entity);
+// sub_827C1188 EXIT (sim thread, packed = false): read the entity's fresh
+// opacity and map it onto every MeshContext the entity binds. Cheap (a
+// dozen guarded loads per entity); called only while the native renderer is
+// enabled. sub_827C1D38 EXIT (the pack writer, packed = true): the same, plus
+// the palette slices, read right after the writer filled m_matrices for the
+// entity's current LOD. Round 455: Update runs before the manager's pack
+// loop and may switch the LOD (e+16), so a slice read there came from an
+// instance the writer had not packed this tick (rows from an earlier tick or
+// an earlier life of the pooled entity).
+void OnLwEntityTick(uint8_t* base, uint32_t entity, bool packed);
 
 // Fresh (<= 500 ms) store entry for a MeshContext. Returns false when the
 // ctx is unknown or stale (despawned entity / reused arena memory). Guest

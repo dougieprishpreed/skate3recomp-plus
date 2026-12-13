@@ -99,7 +99,7 @@ uint64_t NowMs() {
 
 }  // namespace
 
-void OnLwEntityTick(uint8_t* base, uint32_t entity) {
+void OnLwEntityTick(uint8_t* base, uint32_t entity, bool packed) {
   // Fresh opacity first: an unreadable/insane alpha means teardown or a
   // non-conforming subclass; skip the entity, never store garbage.
   uint32_t alpha_u = 0;
@@ -118,7 +118,7 @@ void OnLwEntityTick(uint8_t* base, uint32_t entity) {
     return;
   }
   const uint64_t now = NowMs();
-  {
+  if (!packed) {
     uint64_t win = g_ents_win_start.load(std::memory_order_relaxed);
     if (now - win >= 1000) {
       if (g_ents_win_start.compare_exchange_strong(win, now,
@@ -129,7 +129,7 @@ void OnLwEntityTick(uint8_t* base, uint32_t entity) {
     }
     g_ents_window.fetch_add(1, std::memory_order_relaxed);
   }
-  const bool want_pal = REXCVAR_GET(skate3_native_render_scene_lw_palette);
+  const bool want_pal = packed && REXCVAR_GET(skate3_native_render_scene_lw_palette);
   struct CtxRec {
     uint32_t ctx;
     uint32_t pal_ofs;   // float offset into pal[] (UINT32_MAX = no slice)
@@ -155,10 +155,14 @@ void OnLwEntityTick(uint8_t* base, uint32_t entity) {
       continue;
     }
     // The entity's own packed palette (m_matrices): per-mesh bone counts
-    // from the model walk (mesh table +0x24, count u16 +0x32, bone-count
-    // gate u16 +0x34 <= 80, mesh bone count +0x48 - the verified
-    // SnapshotLwEntity conventions); mesh k's slice starts after the
-    // preceding meshes' rows and pairs with ctx slot k.
+    // from the model walk the writer itself does (sub_827C1D38: mesh table
+    // +0x24 with 8-byte entries {mesh, word}, count u16 +0x32, gate u16
+    // +0x34 <= 80, mesh bone count +0x48, a 0-bone mesh writes no rows);
+    // mesh k's slice starts after the preceding meshes' rows and pairs with
+    // ctx slot k. Round 455: this walk stepped the table by 4 bytes, so every
+    // mesh after the first took its bone count from the entry's second word
+    // (a pointer in the character/prop form): misplaced slices that mixed
+    // rows of other meshes or past the written rows into the drawn mesh.
     uint32_t bones[16];
     uint32_t nmesh = 0;
     uint32_t inst_pal_ofs = UINT32_MAX;
@@ -176,8 +180,8 @@ void OnLwEntityTick(uint8_t* base, uint32_t entity) {
           bool ok = true;
           for (uint32_t k = 0; k < nm && ok; ++k) {
             uint32_t mesh = 0, bc = 0;
-            ok = LoadU32(base, table + k * 4, &mesh) && PlausiblePtr(mesh) &&
-                 LoadU32(base, mesh + 0x48, &bc) && bc >= 1 && bc <= 96;
+            ok = LoadU32(base, table + k * 8, &mesh) && PlausiblePtr(mesh) &&
+                 LoadU32(base, mesh + 0x48, &bc) && bc <= 96;
             if (ok) {
               bones[k] = bc;
               total += bc;
@@ -202,7 +206,7 @@ void OnLwEntityTick(uint8_t* base, uint32_t entity) {
     for (uint32_t k = 0; k < slots && nctx < 8 * 64; ++k) {
       CtxRec& c = ctxs[nctx++];
       c.ctx = cbegin + k * kCtxStride;
-      if (k < nmesh && inst_pal_ofs != UINT32_MAX) {
+      if (k < nmesh && inst_pal_ofs != UINT32_MAX && bones[k] != 0) {
         c.pal_ofs = inst_pal_ofs + row * 12;
         c.pal_rows = bones[k];
         row += bones[k];

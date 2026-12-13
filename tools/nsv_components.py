@@ -68,7 +68,7 @@ COMPONENTS: tuple[Component, ...] = (
     # Skate 2's goals (New San Van and the DLC maps): records package, intros, cameras, routes.
     Component('goals', ('goals-v1', f'CONTENT/00000002/{GOALS_PACKAGE}',
                         f'CONTENT/Headers/00000002/{GOALS_PACKAGE}.header'),
-              ('goals-v1/GOALS_COMPLETE_V1', f'CONTENT/00000002/{GOALS_PACKAGE}/nsvgoals_00000000.big'),
+              ('goals-v1/GOALS_COMPLETE_V2', f'CONTENT/00000002/{GOALS_PACKAGE}/nsvgoals_00000000.big'),
               needs_skate2=True, needs_skate2_dlc=True),
 )
 BY_ID = {c.id: c for c in COMPONENTS}

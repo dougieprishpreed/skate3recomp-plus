@@ -45,7 +45,7 @@ named nsv_*: nsv_goals, nsv_goals_own_the_spots and nsv_ots_<number>_<spot>
 (goal_name(); hull folder names must stay within 30 characters).
 
 Staging (mods/skate2/goals-v1): manifest.json, goals.txt (collection keys for
-the runtime), loose/ (the package files as loose data) and GOALS_COMPLETE_V1.
+the runtime), loose/ (the package files as loose data) and GOALS_COMPLETE_V2.
 
 Usage (repository root):
   python tools/build_skate2_goals.py [--root out/build/relwithdebinfo]
@@ -83,7 +83,7 @@ PACKAGE_DIR = PACKAGE_ID.hex().upper() + '45'
 DISPLAY_NAME = 'New San Van Goals (Skate 2)'
 VERSION_FILE = b'692631:sk8build'
 STAGE = 'goals-v1'
-MARKER = 'GOALS_COMPLETE_V1'
+MARKER = 'GOALS_COMPLETE_V2'  # V2 (v0.8.1): photo / film / team film goal fixes since v0.8.0
 ROOT = 'nsv_goals'
 TYPE_GROUP = 'nsv_goals_own_the_spots'
 PREFIX = 'nsv_ots_'
@@ -2599,10 +2599,16 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
                                 location=x.location, start_location=x.start_location, intro=x.intro,
                                 intro_events=[list(e) for e in x.intro_events],
                                 intro_extras={e.name: e.intro for e in x.extra_intros},
-                                killed_it_points=x.killed, rewards=list(x.rewards), stream=x.stream,
+                                killed_it_points=x.killed, skate2_killed_it_points=x.s2_killed or x.killed,
+                                rewards=list(x.rewards), stream=x.stream,
                                 skate2_dlc_package=x.package or None,
                                 boundary=f'{x.boundary[0]:016X}', indicators=x.indicators, camera=x.camera,
-                                ai_route=photo.route_name(x), sequence=len(x.sequence), notes=x.notes)
+                                ai_route=photo.route_name(x), sequence=len(x.sequence), notes=x.notes,
+                                activation=[m for m, _ in x.s2_activation],
+                                scoring_boundaries=[f'{struct.unpack_from(">Q", bytes(sb.raw), 8)[0]:016X}'
+                                                    if m in photo.BOUNDARY_MODES else None
+                                                    for m, sb in x.s2_activation],
+                                own_it_points=x.own_points, marker_resets=x.marker_resets)
                            for x in photos],
                     left_out=photos_left_out),
         films=dict(group=film.GROUP, group_key=f'{h64(film.GROUP):016X}', template=film.TEMPLATE,
@@ -2615,7 +2621,11 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
                                skate2_killed_it_points=x.killed, rewards=list(x.rewards),
                                stream=x.stream, skate2_dlc_package=x.package or None,
                                boundary=f'{x.boundary[0]:016X}', camera=x.camera, ai_route=photo.route_name(x),
-                               notes=x.notes) for x in films],
+                               notes=x.notes, activation=[m for m, _ in x.part_activation],
+                               skate2_activation=[m for m, _ in x.s2_activation],
+                               scoring_boundaries=[f'{struct.unpack_from(">Q", bytes(sb.raw), 8)[0]:016X}'
+                                                   if m in photo.BOUNDARY_MODES else None
+                                                   for m, sb in x.part_activation]) for x in films],
                    left_out=films_left_out),
         anywhere_films=dict(group=anyw.GROUP, group_key=f'{h64(anyw.GROUP):016X}', template=anyw.TEMPLATE,
                             goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',
@@ -2625,7 +2635,11 @@ def build_package(source, native, root=None, dlc_source=None, inputs=None):
                                         skate2_killed_it_points=x.killed,
                                         objectives=[dict(text=x.s2_objective_labels[i], value=x.objective_param(i),
                                                          lua=lua) for i, (lua, _) in enumerate(x.parts)],
-                                        notes=x.notes) for x in afilms],
+                                        notes=x.notes, activation=[m for m, _ in x.part_activation],
+                                        skate2_activation=[m for m, _ in x.s2_activation],
+                                        scoring_boundaries=[f'{struct.unpack_from(">Q", bytes(sb.raw), 8)[0]:016X}'
+                                                            if m in photo.BOUNDARY_MODES else None
+                                                            for m, sb in x.part_activation]) for x in afilms],
                             left_out=afilms_left_out),
         skate=dict(group=skate.GROUP, group_key=f'{h64(skate.GROUP):016X}', template=skate.TEMPLATE,
                    goals=[dict(source=x.source, name=x.name, collection_key=f'{h64(x.name):016X}',

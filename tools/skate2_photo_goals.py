@@ -8,7 +8,8 @@ under the type group nsv_goals_photos (cloned from Skate 3's 'photos'):
 
   objectives group <goal>_0 (own it)    <- the Skate 2 condition (volume IDs quoted)
   objectives group <goal>_1             <- 'sequence points >= KilledItScore' (Skate 3's _1 shape)
-  objectives group <goal>_2 (killed it) <- the Skate 2 condition and that points check
+  objectives group <goal>_2 (killed it) <- the Skate 2 condition and that points check (one objective; with several,
+                                           Skate 2's conditions and the group's PointRequirement, round 453)
 
 Left out for now (listed in the manifest): photos without a hull (their volumes are in the world
 stream), photos with several objectives (Skate 2 runs them in sequence), test and DLC photos.
@@ -193,6 +194,17 @@ class Photo:
     s2_objective_hud: list = field(default_factory=list)
     # Per objective, Skate 2's tObjectiveTriggers (20 bytes, objective_triggers): the events it is evaluated on.
     s2_triggers: list = field(default_factory=list)
+    # Per objective, (Skate 3 activation mode, ScoringBoundary Blob or None) from Skate 2's (objective_activation).
+    s2_activation: list = field(default_factory=list)
+    # The film parts' activation as built (film_part_activation; photos: unused).
+    part_activation: list = field(default_factory=list)
+    # Skate 2's challenge PointRequirement: its MakeObjectives (82B2BF70) appends the points objective to the
+    # Objectives list when it is set (Poop Deck Pool 750), so Own It also needs that many points (0 = none).
+    own_points: int = 0
+    # Skate 2's session-marker restart flag (A_MARKER_RESETS; None = not set in its chain).
+    marker_resets: object = None
+    # Skate 2's KilledItScore where KILLED_IT_TARGETS sets killed (0 = killed is Skate 2's).
+    s2_killed: int = 0
     # Skate 2's whole intro list [(type, str, str)] (G.presentation_events): intro is its last scene, every
     # earlier scene an ExtraIntro (m_2a_01: '09_Shut_Down_of_SanVan', wait 0.5, its photo intro).
     intro_events: list = field(default_factory=list)
@@ -228,8 +240,14 @@ class Photo:
 
     @property
     def rewards(self):
-        own = 1875 if self.killed <= 1100 else 2500 if self.killed <= 1600 else 3125
+        kill = self.s2_killed or self.killed           # the tier of Skate 2's score (KILLED_IT_TARGETS)
+        own = 1875 if kill <= 1100 else 2500 if kill <= 1600 else 3125
         return own, own * 4
+
+    @property
+    def own_points_label(self):
+        """Our label for the Own It objective's text naming its point requirement ('' = Skate 2's text)."""
+        return f'ID_CHALLENGE_{self.name.upper()}_OWN_0' if self.source in OWN_POINTS_TEXTS else ''
 
 
 def photo_name(source):
@@ -299,6 +317,106 @@ def strip_lua_comments(text):
 
 
 UNQUOTED_VOLUME_ID = re.compile(r'ObjectiveTrigger\s*\.\s*\w+\s*\([^()]*(?<!["\w])\d{6,}')
+# Round 456 (user, log 544.1: Just Get Up There completed as soon as the skater pushed off): Skate 2 hands the DMO
+# calls bare numbers (m_1a_06: DMOs.AddDMOVolumeTester(11020444654411825821), the goal's movable ramp
+# 98F07C063D11C29D; DMOs.IsDMOInVolume(tester, 2051882036201222, 'DIST_Projects|...spotvolume05')). Skate 3's
+# AddDMOVolumeTester takes a uint64 guid ('bad argument #1 to AddDMOVolumeTester (uint64_tMetaTable expected,
+# got number)') and its scripts build it with DMOs.CreateGuid("<decimal>") and quote IsDMOInVolume's volume id; a
+# condition that errors counts as met (sub_82C75EC8 returns the definition's default), so the error completed the
+# goal. dmo_guid_args writes Skate 3's form.
+UNQUOTED_DMO_ID = re.compile(r'DMOs\s*\.\s*\w+\s*\([^()]*(?<!["\w])\d{6,}(?!["\w])')
+
+
+def dmo_guid_args(text):
+    """Skate 2's DMOs calls in Skate 3's argument form: AddDMOVolumeTester(N) -> AddDMOVolumeTester(
+    DMOs.CreateGuid("N")), IsDMOInVolume(tester, N, name) -> IsDMOInVolume(tester, "N", name)."""
+    text = re.sub(r'(DMOs\s*\.\s*AddDMOVolumeTester\s*\(\s*)(\d{6,})(\s*\))', r'\1DMOs.CreateGuid("\2")\3', text)
+    return re.sub(r'(DMOs\s*\.\s*IsDMOInVolume\s*\([^,()]*,\s*)(\d{6,})(?=\s*[,)])', r'\1"\2"', text)
+
+
+# Round 456 (user, log 544: Train Hopping and Trees Are Your Friend never completed; The Bowels Of MongoCorp
+# completed late and its reel held only the landing). Objective activation (challenge_objective attribute
+# D7332063BE5CC0EB, read by sub_82C5FA58 / Skate 2 82B22798) says when an objective is evaluating (state 4) and
+# collecting the volumes it enters (EnteredVolume / EnteredVolumesInOrder, list +1696). Skate 3 inserted a mode at 1,
+# so Skate 2's numbers are one lower from 1 on (both games' handlers read, same layout):
+#   Skate 3 0 = Skate 2 0  always evaluating (restart sub_82C75850 / 82B34A28: state 4, else state 2)
+#   Skate 3 1 = (none)     the script turns it on (sub_82C61158)
+#   Skate 3 2 = Skate 2 1  while inside the objective's ScoringBoundary (enter sub_82C74290 / 82B337FC, exit
+#                          sub_82C74450: back to state 2, the list starting again)
+#   Skate 3 3 = Skate 2 2  from entering the ScoringBoundary on
+#   Skate 3 4 = Skate 2 3  from a wipeout (sub_82C71BD8 / 82B31490) to its end (sub_82C6D890 / 82B2D658)
+#   Skate 3 5 = Skate 2 4  during a line: SequenceBegin (sub_82C6DA68 / 82B2D72C) to SequenceComplete
+#                          (sub_82C6DB50 / 82B2D9FC), which also clears the volume list
+# Every photo kept its template's 5 (photo_dwtn_01_0) on own it and 0 on killed it: Train Hopping (Skate 2 1:
+# inside its trolley-bay boundary) needed all three gap volumes inside one line, and the line had ended by the
+# second; Bowels (Skate 2 0) counts three frames after SequenceCompleted(), which under 5 ran in the NEXT line, so
+# the goal completed there and the reel (latest SequenceBegin to the completion) held only that landing.
+S2_ACTIVATION_TO_S3 = {0: 0, 1: 2, 2: 3, 3: 4, 4: 5}
+A_ACTIVATION = G.A_ACTIVATION
+A_SCORING_BOUNDARY = 0xFC7C6353408B885C          # 'ScoringBoundary' (tTriggerVolumeInstanceID; sub_82C5FCB0 / 82B22AD0)
+BOUNDARY_MODES = (2, 3)                          # the Skate 3 modes that read ScoringBoundary
+
+
+def objective_activation(s2, cls, coll):
+    """(Skate 3 activation mode, Skate 2 ScoringBoundary Blob or None) of a Skate 2 objective, each from the nearest
+    record of its parent chain that sets it (no record sets the mode: 0, the default both games read)."""
+    mode, boundary, seen = None, None, set()
+    while coll and coll not in seen:
+        seen.add(coll)
+        r = s2.records.get((cls, coll))
+        if r is None:
+            break
+        for e in r.entries:
+            if e.key == A_ACTIVATION and mode is None:
+                mode = e.value
+            elif e.key == A_SCORING_BOUNDARY and boundary is None and e.target is not None:
+                boundary = s2.entry_value(e)[1]
+        coll = r.parent
+    mode = 0 if mode is None else mode
+    if mode not in S2_ACTIVATION_TO_S3:
+        raise ValueError(f'{coll:016X}: Skate 2 activation {mode} has no Skate 3 mode')
+    return S2_ACTIVATION_TO_S3[mode], boundary
+
+
+def own_point_requirement(s2, coll):
+    """Skate 2's challenge PointRequirement through its parent chain (0 when none sets it or it is 0)."""
+    seen = set()
+    while coll and coll not in seen:
+        seen.add(coll)
+        r = s2.records.get((G.CH, coll))
+        if r is None:
+            break
+        e = next((e for e in r.entries if e.key == h64('PointRequirement')), None)
+        if e is not None:
+            return max(int(e.value), 0)
+        coll = r.parent
+    return 0
+
+
+def activation_set_add(main, template, activation):
+    """(set_, add) giving a clone of Skate 3 objective record <template> a Skate 2 objective's activation, and its
+    ScoringBoundary where the mode reads it, typed as Skate 3's records declare them."""
+    mode, boundary = activation
+    want = {A_ACTIVATION: G.v_int(mode)}
+    if mode in BOUNDARY_MODES:
+        if boundary is None:
+            raise ValueError(f'{template}: activation {mode} needs a ScoringBoundary')
+        want[A_SCORING_BOUNDARY] = ('blob', G.Blob(bytes(boundary.raw), list(boundary.ptrs)))
+    own = {e.key for e in main.record('challenge_objective', template).entries}
+    types = getattr(main, '_activation_types', None)
+    if types is None:
+        types = main._activation_types = {}
+        for r in main.records.values():
+            for e in r.entries:
+                if r.cls == G.OBJ and e.key in (A_ACTIVATION, A_SCORING_BOUNDARY):
+                    types.setdefault(e.key, (e.type, e.flags))
+    set_, add = {}, []
+    for key, value in want.items():
+        if key in own:
+            set_[key] = value
+        else:
+            add.append((key, *types[key], value))
+    return set_, add
 
 _LUA_TOKEN = re.compile(r'\s*(?:(?P<num>\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)|(?P<name>[A-Za-z_]\w*)'
                         r'|(?P<str>"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')'
@@ -448,6 +566,9 @@ def quote_volume_ids(text, source):
     text = re.sub(r'(ObjectiveTrigger\s*\.\s*\w+\s*\()([^()]*)', call, text)
     if UNQUOTED_VOLUME_ID.search(text):
         raise ValueError(f'{source}: unquoted volume ID left in {text!r}')
+    text = dmo_guid_args(text)
+    if UNQUOTED_DMO_ID.search(text):
+        raise ValueError(f'{source}: DMOs call with a bare number left in {text!r}')
     return text
 
 
@@ -602,6 +723,42 @@ def unique_trick_group(s2, coll):
     return None
 
 
+# Round 457 (user, log 545: Train Hopping completed on one trolley-bay gap; the other two volumes were entered on
+# earlier tries that had ended in a session-marker return): both games' objective managers answer the session
+# marker message (Skate 3 sub_82C722A0, Skate 2 82B31A60) by restarting every evaluating objective of the goal
+# (clearing its entered-volume list: Skate 3 sub_82C6D460 -> sub_82C73EB8(objective, 1, 0), Skate 2 82B33408)
+# when this flag is set. Skate 2 sets it in objectives_shared, which every photo and film inherits; Skate 3 sets it
+# on the challenge_local_data of own_the_spots, hall_of_meats, films and anywhere_films but not on its photos, so
+# our photos (photo_dwtn_01's local data) kept every volume entered since the start across marker returns.
+A_MARKER_RESETS = 0xA2A0A85FD02759BF
+
+
+def marker_resets(s2, coll):
+    """Skate 2's 'a session marker restarts the objectives' flag for challenge <coll> (its parent chain)."""
+    seen = set()
+    while coll and coll not in seen:
+        seen.add(coll)
+        r = s2.records.get((G.CH, coll))
+        if r is None:
+            break
+        e = next((e for e in r.entries if e.key == A_MARKER_RESETS), None)
+        if e is not None:
+            return e.value
+        coll = r.parent
+    return None
+
+
+def marker_resets_local(framework, local_template, template, value):
+    """(set_, add) giving a goal's local data clone Skate 2's flag value (None: nothing), typed as Skate 3's
+    framework declares it (films' local data)."""
+    if value is None:
+        return {}, []
+    decl = next(e for r in framework.records.values() if r.cls == G.LD for e in r.entries if e.key == A_MARKER_RESETS)
+    if any(e.key == A_MARKER_RESETS for e in local_template.record(G.LD, template).entries):
+        return {A_MARKER_RESETS: G.v_int(value)}, []
+    return {}, [(A_MARKER_RESETS, decl.type, decl.flags, G.v_int(value))]
+
+
 def unique_trick_local(framework, local_template, template, raw):
     """(set_, add) for a goal's local data clone carrying Skate 2's trick group (raw RefSpec, None = nothing),
     typed as Skate 3's framework declares A_UNIQUE_TRICK_GROUP (Attrib::RefSpec)."""
@@ -621,6 +778,27 @@ def counts_objectives(lua):
     """A condition that only counts the group's completed objectives (TM Burnette's objective 0:
     ObjectiveInfo.GetTotalNumCompletedObjectives counts within the calling objective's group, sub_82C6F5A8)."""
     return 'GetTotalNumCompletedObjectives' in lua
+
+
+# Round 458 (user, Trees Are Your Friend: "change the points required to kill it to 1500 rather than 3000. 3000
+# feels impossible for a single grind, 1500 is a good challenge"): Kill It targets the user set over Skate 2's
+# KilledItScore. The rewards keep the tier of Skate 2's score.
+KILLED_IT_TARGETS = {'m_1x_25_photo_scho': 1500}
+# Round 458 (user, Trees Are Your Friend: "change the owned it objective text to mention the 700 point
+# requirement"): Own It objective texts for photos whose Skate 2 text leaves out the Own It PointRequirement, made
+# from Skate 2's own wording of the objective and of its line-scoring tutorial (ID_PRO_TUTORIAL_LINESCORING_OBJ2,
+# 'Get {0:points} pts in a Line', French 'Marque {0:points}\u00a0pts en une ligne', German 'Hol mit einer Line
+# {0:points} Punkte', Italian 'in una linea', Spanish 'en una l\u00ednea', Dutch 'in een lijn'); {0:points} is the
+# objective's text parameter, the requirement. The Kill It objective keeps Skate 2's text (its page lists the
+# 'Killed it' line).
+OWN_POINTS_TEXTS = {'m_1x_25_photo_scho': {
+    'English': 'Grind the Rail past the Tree in a {0:points} pt Line',
+    'French': "Grinde le rail au-del\u00e0 de l'arbre en une ligne de {0:points}\u00a0pts",
+    'German': 'Grinde die Rail bis hinter den Baum in einer {0:points}-Punkte-Line',
+    'Italian': "Grinda il corrimano oltre l'albero in una linea da {0:points} punti",
+    'Spanish': 'Grinda en el rail tras el \u00e1rbol en una l\u00ednea de {0:points}',
+    'Dutch': 'Grind over de rail langs de boom in een lijn van {0:points}',
+}}
 
 
 def killed_lua(own, points, source):
@@ -675,10 +853,34 @@ _PARTS_COMPLETED = ('\tlocal function parts_completed( n )\n'
                     '\t\t\tn = n - 1\n\t\tend\n\t\treturn n\n\tend\n')
 
 
+def count_parts(lua, source):
+    """A counting condition (Skate 2's 'x / 2' objective of a multi-objective photo) with every count wrapped in
+    parts_completed, so that in the Kill It group it leaves out the 'Killed it' line once that completed (round 453;
+    the film counters' rule since round 431)."""
+    body = _COUNT_CALL_WHOLE.sub(lambda m: f'parts_completed( {m.group(0)} )', lua)
+    if len(_COUNT_CALL.findall(body)) != len(_COUNT_CALL_WHOLE.findall(body)):
+        raise ValueError(f'{source}: GetTotalNumCompletedObjectives call with nested arguments')
+    return f'do\n{_PARTS_COMPLETED}\tlocal function condition()\n{body}\n\tend\n\treturn condition()\nend'
+
+
 def counts_only(lua):
     """True when a condition only counts the group's completed objectives (and shows the count)."""
     calls = {f'{a}.{b}' for a, b in _LUA_CALL.findall(strip_lua_comments(lua))}
     return 'ObjectiveInfo.GetTotalNumCompletedObjectives' in calls and calls <= _COUNTER_CALLS
+
+
+def film_part_activation(activation, lua, every_frame):
+    """(activation as built, kept at 0) for a film part with Skate 2's activation (mode, ScoringBoundary) and its
+    condition lua (before one_line_points). Round 457: Skate 3's 5 (during a line) puts the objective to sleep at
+    each line end, after that line end's evaluation (sub_82C6DB50 -> sub_82C75740 -> sub_82C73FC8 state 2), and
+    wakes it at the next line's start (sub_82C6DA68 -> state 4). A part our one-line rule has to evaluate after a
+    line end keeps 0: the manual hold (every_frame and not a counter: it looks past Skate 3's line end into a
+    manual for 15 frames) and a part reading the group's completed-objective count (it rises when the other parts
+    complete at their line ends); under 5 either would complete only once another line began."""
+    mode, _ = activation
+    if mode == 5 and ((every_frame and not counts_only(lua)) or _COUNT_CALL.search(lua)):
+        return (0, None), True
+    return activation, False
 # Round 425 (user, log 515: Boot Camp's 'Manny both pads in sequence' never completed): Skate 3's engine ends a
 # line at the touchdown of an ollie and engages a manual held through the landing 7 frames (0.116 s) later, as a
 # new line (log 515, every attempt: 'SequenceComplete' at the landing on the second pad, 'Manual.IsManualing -> 1'
@@ -931,6 +1133,7 @@ def s2_photos(s2, missions, roots=None, package='', inherit=None):
         sequence = []
         huds = [objective_hud(inherit, ocls, ocoll)]
         triggers = [objective_triggers(inherit, ocls, ocoll)]
+        activations = [objective_activation(inherit, ocls, ocoll)]
         for i in range(1, count):
             c2, k2 = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             d2 = objective_definition_entry(s2, c2, k2)
@@ -938,6 +1141,7 @@ def s2_photos(s2, missions, roots=None, package='', inherit=None):
                 break
             huds.append(objective_hud(inherit, c2, k2))
             triggers.append(objective_triggers(inherit, c2, k2))
+            activations.append(objective_activation(inherit, c2, k2))
             p2 = dict(s2.entry_value(d2)[1].ptrs)
             sequence.append((quote_volume_ids(p2.get(0, ''), source), p2.get(OBJ_TEXT_AT, ''),
                              p2.get(OBJ_PARAM_AT, '')))
@@ -984,6 +1188,8 @@ def s2_photos(s2, missions, roots=None, package='', inherit=None):
             s2_shot=next((bytes(s2.bin[e.target:e.target + 144]) for e in orec.entries
                           if e.key == A_SHOT_CAMERA and e.target is not None), None))
         p.extra_intros = [ExtraIntro(f'{p.name}_c{j}', s, s) for j, s in enumerate(scenes[:-1])]
+        if source in KILLED_IT_TARGETS:
+            p.s2_killed, p.killed = p.killed, KILLED_IT_TARGETS[source]
         p.indicator_kinds = G.indicator_kinds(s2, vis)
         p.volumes = [int(v) for v in re.findall(r'Volume\w*\("(\d+)"', lua)]
         p.sequence = sequence
@@ -999,6 +1205,9 @@ def s2_photos(s2, missions, roots=None, package='', inherit=None):
         p.unique_trick_group = unique_trick_group(s2, coll)
         p.s2_objective_hud = huds
         p.s2_triggers = triggers
+        p.s2_activation = activations
+        p.own_points = own_point_requirement(inherit, coll)
+        p.marker_resets = marker_resets(inherit, coll)
         p.package = package
         if package:
             fe = attr(coll, G.A_FE_LOCATION, (G.GD,))
@@ -1047,6 +1256,8 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
                       if e.key == h64('PointRequirement'))
     kill_has_points = any(e.key == h64('PointRequirement')
                           for e in main.record('challenge_objectives_group', TEMPLATE + '_2').entries)
+    own_has_points = any(e.key == h64('PointRequirement')
+                         for e in main.record('challenge_objectives_group', TEMPLATE + '_0').entries)
     competitor_type = None
     for r in main.records.values():
         e = next((e for e in r.entries if e.key == A_COMPETITORS), None)
@@ -1093,8 +1304,19 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
         points = f'do\n\treturn ObjectivePoints.GetSequencePoints() >= {p.killed};\nend;'
 
         def killed(lua):
-            # A counting objective stays as it is: in the killed-it group it counts the killed-it shots.
-            return lua if counts_objectives(lua) else killed_lua(lua, p.killed, p.source)
+            # Round 453 (user: Remember This Pool? ended Owned It on two one-foot airs whose lines passed its 1750
+            # together, and an owned replay never ticked either air): Skate 2 kills a photo when its objective
+            # group's accumulated points reach KilledItScore (objectives_shared, round 419 / 420: one Objectives
+            # list), so a photo with several objectives keeps Skate 2's own conditions in the killed-it group and
+            # the group's PointRequirement / 'Killed it' line decide; the points check on every part asked each
+            # line for the whole target. A single objective's line is the group's points: its points check
+            # (Skate 3's photo shape) stays and lets an owned replay try line after line. A counting objective
+            # counts the killed-it parts and leaves the 'Killed it' line out (round 431's film rule).
+            if counts_objectives(lua):
+                return count_parts(lua, p.source) if p.killed > 0 else lua
+            if p.sequence and p.killed > 0:
+                return lua
+            return killed_lua(lua, p.killed, p.source)
         conditions = {'_0': p.lua, '_1': points, '_2': killed(p.lua)}
         for sfx, lua in conditions.items():
             # Multi-objective photos (round 392): own it (_0) and killed it (_2) list every Skate 2 objective,
@@ -1106,6 +1328,16 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
             # The condition's own GetSequencePoints check stays (Skate 2's kill shot itself reaches the score).
             members = [n + sfx] + extra
             group_set, group_add = {}, []
+            # Round 456 (user, log 544: The Poop Deck Pool owned on the first drop-in's 66 points): Skate 2's
+            # MakeObjectives (82B2BF70) appends the points objective with the challenge's PointRequirement to the
+            # Objectives list, so its Own It also needs that many points; Skate 3 appends it to a group that
+            # carries PointRequirement (sub_82C60920 -> sub_82C6D4D8). Only m_2e_06 (750) and m_1x_25 (700) set one.
+            if sfx == '_0' and p.own_points > 0:
+                if own_has_points:
+                    group_set[h64('PointRequirement')] = G.v_int(p.own_points)
+                else:
+                    group_add.append((h64('PointRequirement'), point_type.type, point_type.flags,
+                                      G.v_int(p.own_points)))
             if sfx == '_2' and p.killed > 0:
                 members.insert(0, kill_target_name(n))       # first (round 421, at KILL_TARGET_LABEL)
                 if kill_has_points:
@@ -1131,13 +1363,19 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
                     part_drop.add(A_SHOT_CAMERA)
                 hud_set, hud_add = hud_set_add(main, TEMPLATE + sfx, p.s2_objective_hud[i])
                 part_set.update(hud_set)
+                act_set, act_add = activation_set_add(main, TEMPLATE + sfx, p.s2_activation[i])
+                part_set.update(act_set)
                 bank.append(main.clone('challenge_objective', TEMPLATE + sfx, name, h64(n), set_=part_set,
-                                       drop=part_drop, add=hud_add))
+                                       drop=part_drop, add=hud_add + act_add))
             # Every one shows Skate 2's objective text (own it, the points step, killed it: the same spot
             # with more points); the template's said 'Gap the Entrance Ramp'.
+            label, param = p.objective_label(0), p.objective_param(0)
+            if sfx == '_0' and p.own_points_label:            # round 458: Own It names its requirement
+                if p.own_points <= 0:
+                    raise ValueError(f'{p.source}: Own It text with {{0:points}} but no PointRequirement')
+                label, param = p.own_points_label, str(p.own_points)
             obj_set = {h64('Name'): G.v_str(n + sfx),
-                       G.A_OBJ_DEF: objective_definition(main, TEMPLATE + sfx, lua, p.objective_label(0),
-                                                         p.objective_param(0))}
+                       G.A_OBJ_DEF: objective_definition(main, TEMPLATE + sfx, lua, label, param)}
             obj_drop = set()
             if sfx != '_1':
                 obj_set[A_TRIGGERS] = own_triggers(p, 0)
@@ -1156,6 +1394,11 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
             if sfx != '_1':
                 hud_set, hud_add = hud_set_add(main, TEMPLATE + sfx, p.s2_objective_hud[0])
                 obj_set.update(hud_set)
+                # Skate 2 objective 0's activation (round 456) on own it and killed it alike: Skate 2 kills a
+                # photo with the same objectives it owns it with (one Objectives list, round 419).
+                act_set, act_add = activation_set_add(main, TEMPLATE + sfx, p.s2_activation[0])
+                obj_set.update(act_set)
+                hud_add = hud_add + act_add
             bank.append(main.clone('challenge_objective', TEMPLATE + sfx, n + sfx, h64(n), set_=obj_set,
                                    drop=obj_drop, add=hud_add))
         local_set = {A_BOUNDARY: G.trigger(*p.boundary), h64('StartLocation'): G.v_str(p.start_location),
@@ -1171,6 +1414,9 @@ def build_photo_records(main, framework, local_template, photos, ai_characters=f
             local_drop.add(h64('VisualIndicators'))
         utg_set, utg_add = unique_trick_local(framework, local_template, TEMPLATE, p.unique_trick_group)
         local_set.update(utg_set)
+        mr_set, mr_add = marker_resets_local(framework, local_template, TEMPLATE, p.marker_resets)
+        local_set.update(mr_set)
+        utg_add = utg_add + mr_add
         if p.unique_trick_group is not None:
             p.notes.append(f'Skate 2 unique-trick group {p.unique_trick_group[8:16].hex().upper()} carried (local '
                            'data): NumUniqueTrickDone counts its tricks')
@@ -1667,7 +1913,11 @@ def photo_texts(photos, misc_boot, dlc_packs=None):
                 if not text:
                     raise ValueError(f'{p.source}: objective text {s2_label} missing ({lang})')
                 texts[lang][p.objective_label(i)] = text
-        for label in [p.title, p.desc] + [p.objective_label(i) for i, s in enumerate(p.s2_objective_labels) if s]:
+            if getattr(p, 'own_points_label', ''):
+                texts[lang][p.own_points_label] = OWN_POINTS_TEXTS[p.source][lang].encode('cp1252')
+        own_label = [getattr(p, 'own_points_label', '')] if getattr(p, 'own_points_label', '') else []
+        for label in [p.title, p.desc] + [p.objective_label(i) for i, s in enumerate(p.s2_objective_labels) if s] + \
+                own_label:
             texts['Largest'][label] = max((texts[lang][label] for lang in G.EUROPEAN), key=len)
             texts['Japanese'][label] = b''
             texts['Labels'][label] = label.encode()

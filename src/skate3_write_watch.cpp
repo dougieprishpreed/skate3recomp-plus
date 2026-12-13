@@ -80,8 +80,11 @@ uint32_t g_guest[2] = {};
 DWORD g_watcher_tid = 0;
 // WatchGuestWord: the requested word and its label (taken by the watcher thread).
 std::atomic<uint32_t> g_request{0};
+std::atomic<uint32_t> g_request_second{0};    // WatchGuestWords: DR1's word (0 = DR0 alone)
+std::atomic<bool> g_requested{false};         // a caller-gated WatchGuestWords request was made
 std::atomic<const char*> g_request_label{nullptr};
 const char* g_label = nullptr;
+HANDLE g_wake = nullptr;                      // set by a request: the watcher arms at once
 
 uint32_t ReadGuest(uint32_t address) {
   if (!g_base || address < 0x10000 || address > 0xFFFFFFFCu) return 0;
@@ -99,7 +102,12 @@ LONG CALLBACK OnException(PEXCEPTION_POINTERS info) {
   if (!(dr6 & 0x3)) return EXCEPTION_CONTINUE_SEARCH;
   c->Dr6 = 0;
   const uint32_t index = g_hit_count.fetch_add(1, std::memory_order_relaxed);
-  if (index >= kMaxHits) return EXCEPTION_CONTINUE_EXECUTION;
+  if (index >= kMaxHits) {
+    // Past the record: this thread stops trapping (a hot writer would pay an exception per write); a new
+    // request re-arms every thread.
+    c->Dr7 &= ~0x00FF000Full;
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
   Hit& hit = g_hits[index];
   hit.slot = (dr6 & 1) ? 0 : 1;
   hit.tid = GetCurrentThreadId();
@@ -156,10 +164,13 @@ void Run() {
   uint32_t generation = 0, object = 0, logged = 0;
   bool handler = false, vtable_reported = false;
   for (;;) {
-    Sleep(g_request.load(std::memory_order_relaxed) ? 50 : 500);
+    if (g_request.load(std::memory_order_relaxed)) Sleep(50);
+    else if (g_wake) WaitForSingleObject(g_wake, 500);
+    else Sleep(500);
     const bool ice = REXCVAR_GET(skate3_debug_ice_write_watch);
     const bool proj = REXCVAR_GET(skate3_debug_cutscene_proj_watch);
-    if (!ice && !proj) continue;
+    const bool requested = g_requested.load(std::memory_order_relaxed);
+    if (!ice && !proj && !requested) continue;
     if (!g_base) {
       auto* state = rex::system::kernel_state();
       if (!state || !state->memory()) continue;
@@ -169,20 +180,26 @@ void Run() {
       handler = AddVectoredExceptionHandler(1, OnException) != nullptr;
       if (!handler) continue;
     }
-    // A requested word (cutscene projection) takes DR0 alone; the hit log restarts with it.
-    if (const uint32_t request = g_request.exchange(0, std::memory_order_acq_rel); proj && request >= 0x10000) {
+    // A requested word (cutscene projection, save table) takes DR0 (and DR1 for a second word); the hit log
+    // restarts with it. The request functions check their own switches.
+    if (const uint32_t request = g_request.exchange(0, std::memory_order_acq_rel); request >= 0x10000) {
+      const uint32_t second = g_request_second.exchange(0, std::memory_order_acq_rel);
       g_label = g_request_label.load(std::memory_order_relaxed);
       g_guest[0] = request;
-      g_guest[1] = 0;
+      g_guest[1] = second >= 0x10000 ? second : 0;
       g_host[0] = reinterpret_cast<uint64_t>(g_base + request);
-      g_host[1] = 0;
+      g_host[1] = g_guest[1] ? reinterpret_cast<uint64_t>(g_base + g_guest[1]) : 0;
       object = request;
       for (Hit& hit : g_hits) hit.ready.store(0, std::memory_order_relaxed);
       g_hit_count.store(0, std::memory_order_relaxed);
       logged = 0;
       ++generation;
       vtable_reported = true;
-      REXLOG_INFO("write-watch: watching {} at {:08X}", g_label ? g_label : "guest word", request);
+      if (g_guest[1])
+        REXLOG_INFO("write-watch: watching {} at {:08X} and {:08X}", g_label ? g_label : "guest words", request,
+                    g_guest[1]);
+      else
+        REXLOG_INFO("write-watch: watching {} at {:08X}", g_label ? g_label : "guest word", request);
     }
     const uint32_t current = ice && !g_label ? ReadGuest(kIceGlobal) : 0;
     if (current >= 0x10000 && current != object && ReadGuest(current) == kIceVtable) {
@@ -253,13 +270,24 @@ void Run() {
 void Start() {
   static std::atomic<bool> started{false};
   if (started.exchange(true)) return;
+  g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   std::thread(Run).detach();
 }
 
 void WatchGuestWord(uint32_t address, const char* label) {
   if (!REXCVAR_GET(skate3_debug_cutscene_proj_watch)) return;
   g_request_label.store(label, std::memory_order_relaxed);
+  g_request_second.store(0, std::memory_order_relaxed);
   g_request.store(address, std::memory_order_release);
+  if (g_wake) SetEvent(g_wake);
+}
+
+void WatchGuestWords(uint32_t first, uint32_t second, const char* label) {
+  g_request_label.store(label, std::memory_order_relaxed);
+  g_request_second.store(second, std::memory_order_relaxed);
+  g_requested.store(true, std::memory_order_relaxed);
+  g_request.store(first, std::memory_order_release);
+  if (g_wake) SetEvent(g_wake);
 }
 namespace {
 LPTOP_LEVEL_EXCEPTION_FILTER g_previous_filter = nullptr;
@@ -373,7 +401,21 @@ void WriteCrashReport(EXCEPTION_POINTERS* info) {
   } else {
     fprintf(f, "no guest thread state on this thread\n");
   }
-  for (size_t i = 0; i < dumps.size() && i < 40; ++i)
+  // Round 458 (log 546: the career photo save's chunk table held a foreign pointer; the report showed the save
+  // object but not the table it points to): one level of pointees, the heap pointers (0x40000000..0x7FFFFFFF) in
+  // the first 8 words of each object a guest register points to, unless an earlier dump already covers them.
+  const size_t direct = dumps.size();
+  for (size_t i = 0; i < direct; ++i) {
+    if (dumps[i].first.rfind("guest r", 0) != 0) continue;
+    for (uint32_t off = 0; off < 32; off += 4) {
+      uint32_t word = 0;
+      if (!GuestWord(dumps[i].second + off, word) || word < 0x40000000u || word >= 0x80000000u) continue;
+      bool covered = false;
+      for (const auto& d : dumps) covered |= word + 64 >= d.second && word < d.second + 192;
+      if (!covered) dumps.emplace_back(dumps[i].first + fmt::format(" +{:X} ->", off), word);
+    }
+  }
+  for (size_t i = 0; i < dumps.size() && i < 96; ++i)
     DumpGuest(f, dumps[i].first.c_str(), dumps[i].second, i == 0 && IsGuest(fault) ? 512 : 64,
               i == 0 && IsGuest(fault) ? 512 : 192);
   fclose(f);
@@ -394,6 +436,7 @@ void InstallCrashReport() {
 #else
 void Start() {}
 void WatchGuestWord(uint32_t, const char*) {}
+void WatchGuestWords(uint32_t, uint32_t, const char*) {}
 void InstallCrashReport() {}
 #endif
 }  // namespace skate3::write_watch

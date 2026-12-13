@@ -108,12 +108,13 @@ class ComponentTableTest(unittest.TestCase):
                     'CONTENT/00000002/4E53564D4F442D4E455753414E56414E2D534B3245/newsanvan_00000000.big'}
         # Since then the navigation build changed (V5: interaction waypoints reachable) and round 393 added
         # the Training Facility stream (a new component: existing installs prepare only it). v0.8.0 rebuilt
-        # the living world (V2) and added ped animations, guard patrols, area looks and the goals package.
+        # the living world (V2) and added ped animations, guard patrols, area looks and the goals package;
+        # v0.8.1 rebuilds the goals (V2).
         current = {m.replace('NAVIGATION_COMPLETE_V4', 'NAVIGATION_COMPLETE_V5') for m in previous}
         current.remove('livingworld-v1/LIVINGWORLD_COMPLETE_V1')
         current |= {'training-facility-v1/TRAINING_FACILITY_COMPLETE_V1', 'livingworld-v1/LIVINGWORLD_COMPLETE_V2',
                     'ped-anims-v1/PED_ANIMS_COMPLETE_V1', 'guard-patrols-v1/GUARD_PATROLS_COMPLETE_V1',
-                    'area-looks-v1/AREA_LOOKS_COMPLETE_V1', 'goals-v1/GOALS_COMPLETE_V1',
+                    'area-looks-v1/AREA_LOOKS_COMPLETE_V1', 'goals-v1/GOALS_COMPLETE_V2',
                     f'CONTENT/00000002/{nsv_components.GOALS_PACKAGE}/nsvgoals_00000000.big'}
         self.assertEqual({m for c in nsv_components.COMPONENTS for m in c.markers}, current)
 
@@ -133,6 +134,16 @@ class ComponentTableTest(unittest.TestCase):
                          ['city', 'dlc_maps', 'training_facility', 'livingworld', 'menu', 'ped_anims',
                           'guard_patrols', 'area_looks', 'goals'])
         self.assertEqual(nsv_components.needs(nsv_components.closure(stale)), dict(skate2=True, skate2_dlc=True))
+
+    def test_v080_install_updates_only_the_goals(self):
+        # v0.8.0's markers: the v0.8.1 update rebuilds the goals package alone, from the Skate 2 files
+        # v0.8.0 kept in the installation (nothing to provide).
+        v080 = {m for c in nsv_components.COMPONENTS for m in c.markers}
+        v080.remove('goals-v1/GOALS_COMPLETE_V2')
+        v080.add('goals-v1/GOALS_COMPLETE_V1')
+        stale = [c.id for c in nsv_components.COMPONENTS if any(m not in v080 for m in c.markers)]
+        self.assertEqual(nsv_components.closure(stale), ['goals'])
+        self.assertEqual(nsv_components.needs(['goals']), dict(skate2=True, skate2_dlc=True))
 
     def test_closure_and_needs(self):
         self.assertEqual(nsv_components.parse('dlc_maps'), ['dlc_maps'])

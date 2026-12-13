@@ -84,7 +84,7 @@ def s2_anywhere_films(s2):
         if not count or title is None or desc is None:
             left_out[source] = 'no objectives, title or description'
             continue
-        parts, labels, params, huds, triggers = [], [], [], [], []
+        parts, labels, params, huds, triggers, activations = [], [], [], [], [], []
         for i in range(count):
             ocls, ocoll = struct.unpack_from('>QQ', s2.bin, objectives.target + 8 + 24 * i)
             d = P.objective_definition_entry(s2, ocls, ocoll)
@@ -92,6 +92,7 @@ def s2_anywhere_films(s2):
                 break
             huds.append(P.objective_hud(s2, ocls, ocoll))
             triggers.append(P.objective_triggers(s2, ocls, ocoll))
+            activations.append(P.objective_activation(s2, ocls, ocoll))
             ptrs = dict(s2.entry_value(d)[1].ptrs)
             parts.append((P.quote_volume_ids(ptrs.get(0, ''), source), []))
             labels.append(ptrs.get(P.OBJ_TEXT_AT, ''))
@@ -106,7 +107,8 @@ def s2_anywhere_films(s2):
                             boundary=(0, ''), spawn=None, photographer=None, intro='', indicators=[], lua='',
                             killed=killed.value if killed else 0, parts=parts, s2_objective_labels=labels,
                             s2_objective_params=params, unique_trick_group=P.unique_trick_group(s2, coll),
-                            s2_objective_hud=huds, s2_triggers=triggers, unique_staggered=staggered))
+                            s2_objective_hud=huds, s2_triggers=triggers, unique_staggered=staggered,
+                            s2_activation=activations))
     return films, left_out
 
 
@@ -171,21 +173,31 @@ def build_anywhere_film_records(main, framework, local_template, films):
             add=[] if has_points else [(h64('PointRequirement'), point_type.type, point_type.flags,
                                         G.v_int(target))]))
         bank.append(P.kill_target_objective(main, n, target))
+        f.part_activation, kept_zero = [], []
         for i, (lua, _) in enumerate(f.parts):
             # Skate 2's own events where it did not evaluate the part every frame (round 432, F.part_triggers).
             triggers = F.part_triggers(base_triggers, f.s2_triggers[i], lua, f'{n}_p{i}')
+            every_frame = not F.own_events(f.s2_triggers[i], lua)
+            activation, kept = P.film_part_activation(f.s2_activation[i], lua, every_frame)
+            f.part_activation.append(activation)
+            if kept:
+                kept_zero.append(i)
             # One line per objective (round 423, P.one_line_points).
-            lua, part_hud = P.one_line_points(lua, f.s2_objective_hud[i], f'{n}_p{i}',
-                                              every_frame=not F.own_events(f.s2_triggers[i], lua))
+            lua, part_hud = P.one_line_points(lua, f.s2_objective_hud[i], f'{n}_p{i}', every_frame=every_frame)
             # Skate 2's DisplayInHUD / FractionTotal (round 405); without them each part took anywhere_films'
             # DisplayInHUD true.
             hud_set, hud_add = P.hud_set_add(main, TEMPLATE + '_0', part_hud)
+            # Skate 2's activation (round 457, as the films' parts: F.build_film_records).
+            act_set, act_add = P.activation_set_add(main, TEMPLATE + '_0', activation)
             bank.append(main.clone('challenge_objective', TEMPLATE + '_0', f'{n}_p{i}', h64(n), set_={
                 h64('Name'): G.v_str(f'{n}_p{i}'),
                 G.A_OBJ_DEF: P.objective_definition(main, TEMPLATE + '_0', lua, f.objective_label(i),
                                                     f.objective_param(i)),
-                P.A_TRIGGERS: ('blob', G.Blob(triggers)), **hud_set},
-                add=hud_add))
+                P.A_TRIGGERS: ('blob', G.Blob(triggers)), **hud_set, **act_set},
+                add=hud_add + act_add))
+        if kept_zero:
+            f.notes.append(f'parts {kept_zero} keep activation 0 (Skate 2: during a line): the one-line rule '
+                           'evaluates them past a line end (manual hold / completed-part count)')
         if f.unique_staggered:
             f.notes.append('Skate 2 parts read as meant (identical NumUniqueTrickDone checks all met by one new '
                            f'trick; part k needs k different tricks): {f.unique_staggered}')

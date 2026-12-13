@@ -1709,6 +1709,8 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
     const uint32_t pn = std::min(kProbe, num_verts);
     SkinProbe probe;
     probe.fp = item.fingerprint;
+    probe.bone_hi = int16_t(max_bi);
+    probe.last_frame = g_guest_frame;
     probe.s.reserve(pn);
     for (uint32_t s = 0; s < pn; ++s) {
       const uint32_t v = pn > 1 ? (s * (num_verts - 1) / (pn - 1)) : 0;
@@ -1721,8 +1723,29 @@ bool DecodeMesh(nrhi::Device* device, uint8_t* base, const DrawItem& item,
       probe.s.push_back(ps);
     }
     std::lock_guard<std::mutex> lock(g_skin_probe_mutex);
-    if (g_skin_probe.size() > 4096) {
-      g_skin_probe.clear();
+    static size_t s_sweep_at = 4096;
+    if (g_skin_probe.size() > s_sweep_at) {
+      // Round 450: the old blanket clear() left every mesh decoded before it
+      // unguarded until its next re-decode (resident meshes are rarely
+      // re-decoded), so long sessions silently lost the stretch veto and the
+      // row-count gates. Sweep only meshes not drawn for ~10 s; clear as a
+      // last resort if the drawn set alone outgrows a much larger cap.
+      const size_t before = g_skin_probe.size();
+      const uint64_t now_frame = g_guest_frame;
+      for (auto it = g_skin_probe.begin(); it != g_skin_probe.end();) {
+        it = now_frame > it->second.last_frame + 600 ? g_skin_probe.erase(it)
+                                                     : std::next(it);
+      }
+      if (g_skin_probe.size() > 16384) {
+        g_skin_probe.clear();
+      }
+      s_sweep_at = std::max<size_t>(4096, g_skin_probe.size() + 1024);
+      static std::atomic<uint32_t> s_sweep_logged{0};
+      if (REXCVAR_GET(skate3_native_render_scene_stretch_guard_dump) &&
+          s_sweep_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+        REXLOG_INFO("native-scene: skin probe sweep {} -> {} meshes", before,
+                    g_skin_probe.size());
+      }
     }
     g_skin_probe[item.mesh] = std::move(probe);
   }

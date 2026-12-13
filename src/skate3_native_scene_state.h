@@ -28,6 +28,7 @@
 
 REXCVAR_DECLARE(bool, skate3_native_render_scene);
 REXCVAR_DECLARE(bool, skate3_native_render_scene_ring);
+REXCVAR_DECLARE(bool, skate3_native_render_scene_stretch_guard_dump);
 
 namespace skate3::native_scene {
 
@@ -602,6 +603,14 @@ struct SkinProbeSample {
 struct SkinProbe {
   std::vector<SkinProbeSample> s;
   uint64_t fp = 0;
+  // Highest weighted blend index over ALL decoded vertices (-1 = none). A
+  // palette source with fewer than bone_hi + 1 rows was packed for another
+  // mesh: the rows it lacks would skin those vertices to the world origin or
+  // to a stale pose (the stretched ribbons of round 450).
+  int16_t bone_hi = -1;
+  // Last guest frame this mesh was decoded or judged by the stretch veto; the
+  // overflow sweep keeps every mesh still being drawn.
+  uint64_t last_frame = 0;
 };
 inline std::mutex g_skin_probe_mutex;
 inline std::unordered_map<uint32_t, SkinProbe> g_skin_probe;
@@ -1003,6 +1012,10 @@ inline std::atomic<uint64_t> g_pub_incoherent{0};
 // draws are cleared for the frame (blink, not ribbon) and the first events
 // dump full palette + samples to logs/stretch_*.txt for offline diagnosis.
 inline std::atomic<uint64_t> g_stretch_veto{0};
+// LivingWorld store palettes NOT substituted because the slice holds fewer
+// rows than the drawn mesh's vertices use (SkinProbe::bone_hi): the slice was
+// packed for another mesh of the entity.
+inline std::atomic<uint64_t> g_lw_pal_short{0};
 // skinned/ropa meshes that published after a 1-3 frame publish GAP (was on
 // screen, vanished, came back): the "flickered invisible" telemetry.
 inline std::atomic<uint64_t> g_dyn_gap{0};
@@ -1110,6 +1123,20 @@ struct PerfWindow {
 // Guest frame counter (guest render thread only; incremented at
 // BuildFrameScene entry): paces the world-item cache's revalidation.
 inline uint64_t g_guest_frame = 0;
+
+// Rows the mesh's own vertices use (highest weighted blend index + 1, from
+// its GPU-resident decode); 0 = not decoded yet (nothing is drawn for it).
+// Callers ask for meshes being drawn, so the lookup also keeps the entry out
+// of the decode's overflow sweep (with the stretch guard off too).
+inline uint32_t SkinProbeRowsNeeded(uint32_t mesh) {
+  std::lock_guard<std::mutex> lock(g_skin_probe_mutex);
+  const auto it = g_skin_probe.find(mesh);
+  if (it == g_skin_probe.end() || it->second.bone_hi < 0) {
+    return 0u;
+  }
+  it->second.last_frame = g_guest_frame;
+  return uint32_t(it->second.bone_hi) + 1u;
+}
 
 // Guest render thread: per-frame sums (one Add per guest frame).
 inline PerfWindow g_pw_capture;   // hook-time capture work (sort lists + RenderMesh)
